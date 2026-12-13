@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 import 'package:media_kit/media_kit.dart';
@@ -135,8 +136,23 @@ class MediaKitVideoPlayer extends VideoPlayerPlatform {
 }
 
 class _MediaKitVideo {
-  final Player player = Player();
-  late final VideoController controller = VideoController(player);
+  // Diagnose a black video surface without a rebuild:
+  //   VIDERE_LINUX_VIDEO_DEBUG=1       mp4/mpv logs and player events
+  //   VIDERE_LINUX_SOFTWARE_VIDEO=1    CPU rendering instead of OpenGL
+  //   VIDERE_LINUX_MPV_HWDEC=no       software decoding
+  static final bool _debug =
+      Platform.environment['VIDERE_LINUX_VIDEO_DEBUG'] == '1';
+  static final VideoControllerConfiguration _controllerConfiguration =
+      VideoControllerConfiguration(
+    enableHardwareAcceleration:
+        Platform.environment['VIDERE_LINUX_SOFTWARE_VIDEO'] != '1',
+    hwdec: Platform.environment['VIDERE_LINUX_MPV_HWDEC'],
+  );
+
+  final Player player = Player(
+      configuration: PlayerConfiguration(
+          logLevel: _debug ? MPVLogLevel.debug : MPVLogLevel.error));
+  late final VideoController controller;
   final StreamController<VideoEvent> events =
       StreamController<VideoEvent>.broadcast();
   final List<StreamSubscription<dynamic>> _subscriptions = [];
@@ -146,6 +162,10 @@ class _MediaKitVideo {
   bool _opening = false;
 
   _MediaKitVideo() {
+    // Create the video output before any media is opened so libmpv renders
+    // into the Flutter texture from the first frame.
+    controller =
+        VideoController(player, configuration: _controllerConfiguration);
     _listen(player.stream.duration, (_) => _maybeInitialized());
     _listen(player.stream.width, (_) => _maybeInitialized());
     _listen(player.stream.height, (_) => _maybeInitialized());
@@ -160,7 +180,16 @@ class _MediaKitVideo {
       if (!completed) return;
       events.add(VideoEvent(eventType: VideoEventType.completed, key: _key));
     });
-    _listen(player.stream.error, events.addError);
+    _listen(player.stream.error, (error) {
+      if (_debug) debugPrint('media_kit error: $error');
+      events.addError(error);
+    });
+    if (_debug) {
+      _listen(
+          player.stream.log,
+          (log) =>
+              debugPrint('media_kit ${log.prefix} ${log.level}: ${log.text}'));
+    }
   }
 
   void _listen<T>(Stream<T> stream, void Function(T value) onData) {
@@ -170,6 +199,10 @@ class _MediaKitVideo {
   Future<void> open(DataSource dataSource) async {
     _key = dataSource.key;
     _initialized = false;
+    if (_debug) {
+      debugPrint(
+          'media_kit opening ${dataSource.uri ?? dataSource.asset} (${dataSource.sourceType.name})');
+    }
     final ready = _ready = Completer<void>();
     final headers = <String, String>{
       for (final entry in (dataSource.headers ?? const {}).entries)
@@ -223,6 +256,9 @@ class _MediaKitVideo {
       position: player.state.position,
       isLiveStream: (duration ?? player.state.duration) == Duration.zero,
     ));
+    if (_debug) {
+      debugPrint('media_kit initialized: duration=$duration size=$size');
+    }
     final ready = _ready;
     if (ready != null && !ready.isCompleted) ready.complete();
   }

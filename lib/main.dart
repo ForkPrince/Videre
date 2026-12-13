@@ -54,6 +54,26 @@ import 'music/views/components/music_screen_privacy.dart';
 final scaffoldKey = GlobalKey<ScaffoldMessengerState>();
 bool isTv = false;
 
+/// TV UI is driven by an Android remote's back button. On desktop there is no
+/// such button, so mirror it with the standard back keys.
+bool get _usesDesktopTvBackKeys =>
+    isTv &&
+    !kIsWeb &&
+    (Platform.isLinux || Platform.isWindows || Platform.isMacOS);
+
+void _goBack() {
+  if (appRouter.canPop()) appRouter.maybePop();
+}
+
+Widget _desktopTvShortcuts(Widget child) {
+  if (!_usesDesktopTvBackKeys) return child;
+  return CallbackShortcuts(bindings: {
+    const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): _goBack,
+    const SingleActivator(LogicalKeyboardKey.browserBack): _goBack,
+    const SingleActivator(LogicalKeyboardKey.goBack): _goBack,
+  }, child: child);
+}
+
 late MediaHandler mediaHandler;
 
 final Logger log = Logger('main');
@@ -422,7 +442,7 @@ class _MyAppState extends State<MyApp> {
                 const SliderThemeData(inactiveTrackColor: Colors.blue);
 
             return MaterialApp.router(
-              builder: (context, child) => MotionScope(
+              builder: (context, child) => _desktopTvShortcuts(MotionScope(
                   preference: motionPreference,
                   child: Stack(children: [
                     BlocListener<PlayerCubit, PlayerState>(
@@ -490,7 +510,7 @@ class _MyAppState extends State<MyApp> {
                                   color: Color(0x33000000),
                                   child: Center(
                                       child: CircularProgressIndicator())))),
-                  ])),
+                  ]))),
               routerConfig: appRouter.config(
                   navigatorObservers: () => [MyRouteObserver()],
                   includePrefixMatches: true),
