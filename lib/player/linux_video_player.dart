@@ -167,8 +167,20 @@ class _MediaKitVideo {
     controller =
         VideoController(player, configuration: _controllerConfiguration);
     _listen(player.stream.duration, (_) => _maybeInitialized());
-    _listen(player.stream.width, (_) => _maybeInitialized());
-    _listen(player.stream.height, (_) => _maybeInitialized());
+    _listen(player.stream.width, (width) {
+      if (_debug) debugPrint('media_kit width: $width');
+      _maybeInitialized();
+    });
+    _listen(player.stream.height, (height) {
+      if (_debug) debugPrint('media_kit height: $height');
+      _maybeInitialized();
+    });
+    if (_debug) {
+      _listen(player.stream.videoParams, (params) {
+        debugPrint('media_kit video params: ${params.w}x${params.h} '
+            'display ${params.dw}x${params.dh} rotate=${params.rotate}');
+      });
+    }
     _listen(player.stream.buffering, (buffering) {
       events.add(VideoEvent(
           eventType: buffering
@@ -228,9 +240,15 @@ class _MediaKitVideo {
     }
     _maybeInitialized();
     if (!_initialized) {
-      // Some live or audio-only streams report no size and no duration.
-      await ready.future.timeout(const Duration(seconds: 8), onTimeout: () {});
-      if (!_initialized) _emitInitialized();
+      // Live and audio-only streams may report no size. BetterPlayer needs a
+      // size to mount the video surface, so fall back to 16:9 after a wait.
+      await ready.future.timeout(const Duration(seconds: 5), onTimeout: () {});
+      if (!_initialized) {
+        _emitInitialized(
+            duration: player.state.duration,
+            width: (player.state.width ?? 0) > 0 ? player.state.width : 640,
+            height: (player.state.height ?? 0) > 0 ? player.state.height : 360);
+      }
     }
   }
 
@@ -239,7 +257,8 @@ class _MediaKitVideo {
     final duration = player.state.duration;
     final width = (player.state.width ?? 0) > 0 ? player.state.width : null;
     final height = (player.state.height ?? 0) > 0 ? player.state.height : null;
-    if (duration == Duration.zero && width == null) return;
+    // Duration alone is not enough: the video widget needs both dimensions.
+    if (width == null || height == null) return;
     _emitInitialized(duration: duration, width: width, height: height);
   }
 

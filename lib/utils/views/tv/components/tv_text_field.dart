@@ -66,39 +66,46 @@ class TvTextField extends StatelessWidget {
 
         bool showLabel = controller.text.isEmpty && decoration?.label != null;
 
-        return Padding(
-          padding: const EdgeInsets.all(8.0),
-          child: AnimatedContainer(
-            duration: AppMotion.duration(context, animationDuration ~/ 2),
-            decoration: BoxDecoration(
-                color: hasFocus ? colors.secondaryContainer : colors.surface,
-                borderRadius: hasFocus ? BorderRadius.circular(10) : null),
-            child: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: Row(
-                children: [
-                  leading ?? const SizedBox.shrink(),
-                  Expanded(
-                    child: Container(
-                        decoration: BoxDecoration(
-                            border: Border(
-                                bottom: BorderSide(
-                                    width: 2,
-                                    color: colors.secondaryContainer))),
-                        child: Padding(
-                          padding: const EdgeInsets.all(8.0),
-                          child: showLabel
-                              ? decoration!.label!
-                              : Text(
-                                  (obscureText ?? false)
-                                      ? "************"
-                                      : controller.text,
-                                  style: textTheme.bodyLarge,
-                                ),
-                        )),
-                  ),
-                  trailing ?? const SizedBox.shrink()
-                ],
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            Focus.of(ctx).requestFocus();
+            openTextField(context);
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(8.0),
+            child: AnimatedContainer(
+              duration: AppMotion.duration(context, animationDuration ~/ 2),
+              decoration: BoxDecoration(
+                  color: hasFocus ? colors.secondaryContainer : colors.surface,
+                  borderRadius: hasFocus ? BorderRadius.circular(10) : null),
+              child: Padding(
+                padding: const EdgeInsets.all(8.0),
+                child: Row(
+                  children: [
+                    leading ?? const SizedBox.shrink(),
+                    Expanded(
+                      child: Container(
+                          decoration: BoxDecoration(
+                              border: Border(
+                                  bottom: BorderSide(
+                                      width: 2,
+                                      color: colors.secondaryContainer))),
+                          child: Padding(
+                            padding: const EdgeInsets.all(8.0),
+                            child: showLabel
+                                ? decoration!.label!
+                                : Text(
+                                    (obscureText ?? false)
+                                        ? "************"
+                                        : controller.text,
+                                    style: textTheme.bodyLarge,
+                                  ),
+                          )),
+                    ),
+                    trailing ?? const SizedBox.shrink()
+                  ],
+                ),
               ),
             ),
           ),

@@ -170,6 +170,19 @@ class _TvVideoItemState extends State<TvVideoItem> {
     }
   }
 
+  void _activate(BuildContext context, Video video) {
+    if (video.filtered) {
+      context.read<VideoInListCubit>().showVideoDetails();
+    } else if (widget.onSelect case final onSelect?) {
+      onSelect(context, video);
+    } else if (widget.video.isUpcoming != true) {
+      AutoRouter.of(context).push(TvVideoRoute(
+          videoId: video.videoId,
+          selection: WatchVideoSelection.fromVideo(_watchRecording(video),
+              originatingAccount: context.read<AppCubit?>()?.state.server)));
+    }
+  }
+
   KeyEventResult _handleKey(BuildContext context, Video video, KeyEvent event) {
     final menu = event.logicalKey == LogicalKeyboardKey.contextMenu;
     final select =
@@ -196,15 +209,8 @@ class _TvVideoItemState extends State<TvVideoItem> {
     if (event.synthesized) return KeyEventResult.handled;
     if (press!.held) {
       unawaited(_chooseInstance(context, video));
-    } else if (video.filtered) {
-      context.read<VideoInListCubit>().showVideoDetails();
-    } else if (widget.onSelect case final onSelect?) {
-      onSelect(context, video);
-    } else if (widget.video.isUpcoming != true) {
-      AutoRouter.of(context).push(TvVideoRoute(
-          videoId: video.videoId,
-          selection: WatchVideoSelection.fromVideo(_watchRecording(video),
-              originatingAccount: context.read<AppCubit?>()?.state.server)));
+    } else {
+      _activate(context, video);
     }
     return KeyEventResult.handled;
   }
@@ -295,6 +301,10 @@ class _TvVideoItemState extends State<TvVideoItem> {
                   Widget thumbnail(Widget child) => labeledThumbnail(child,
                       showInstanceHint: hasFocus && canChooseInstance);
                   return GestureDetector(
+                    onTap: () {
+                      focusNode.requestFocus();
+                      _activate(context, state.video!);
+                    },
                     onLongPress: canChooseInstance
                         ? () =>
                             unawaited(_chooseInstance(context, state.video!))

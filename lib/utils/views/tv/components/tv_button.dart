@@ -63,23 +63,32 @@ class TvButton extends StatelessWidget {
               ? child
               : Builder(builder: (context) => buildChild(context, hasFocus));
 
-          return Align(
-            alignment: Alignment.centerLeft,
-            child: AnimatedContainer(
-              duration: AppMotion.duration(context),
-              decoration: BoxDecoration(
-                color: background,
-                borderRadius: BorderRadius.circular(borderRadius ?? 2000),
-              ),
-              child: content == null
-                  ? null
-                  : DefaultTextStyle.merge(
-                      style: TextStyle(color: foreground),
-                      child: IconTheme.merge(
-                        data: IconThemeData(color: foreground),
-                        child: content,
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onPressed == null
+                ? null
+                : () {
+                    Focus.of(ctx).requestFocus();
+                    onPressed!(ctx);
+                  },
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: AnimatedContainer(
+                duration: AppMotion.duration(context),
+                decoration: BoxDecoration(
+                  color: background,
+                  borderRadius: BorderRadius.circular(borderRadius ?? 2000),
+                ),
+                child: content == null
+                    ? null
+                    : DefaultTextStyle.merge(
+                        style: TextStyle(color: foreground),
+                        child: IconTheme.merge(
+                          data: IconThemeData(color: foreground),
+                          child: content,
+                        ),
                       ),
-                    ),
+              ),
             ),
           );
         },

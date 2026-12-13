@@ -30,20 +30,27 @@ class TvExpandableText extends StatelessWidget {
             final FocusNode focusNode = Focus.of(ctx);
             final bool hasFocus = focusNode.hasFocus;
 
-            return AnimatedContainer(
-              duration: AppMotion.duration(context),
-              decoration: BoxDecoration(
-                color: hasFocus
-                    ? colors.primaryContainer
-                    : colors.surface.withValues(alpha: 0),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(10),
-                child: Text(
-                  displayText,
-                  maxLines: maxLines,
-                  overflow: TextOverflow.ellipsis,
+            return GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () {
+                focusNode.requestFocus();
+                AutoRouter.of(ctx).push(TvPlainTextRoute(text: displayText));
+              },
+              child: AnimatedContainer(
+                duration: AppMotion.duration(context),
+                decoration: BoxDecoration(
+                  color: hasFocus
+                      ? colors.primaryContainer
+                      : colors.surface.withValues(alpha: 0),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(10),
+                  child: Text(
+                    displayText,
+                    maxLines: maxLines,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
             );

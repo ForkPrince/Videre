@@ -63,13 +63,19 @@ bool get _usesDesktopTvBackKeys =>
     (Platform.isLinux || Platform.isWindows || Platform.isMacOS);
 
 void _goBack() {
+  final focus = FocusManager.instance.primaryFocus;
+  if (focus?.context?.findAncestorWidgetOfExactType<EditableText>() != null) {
+    // Escape leaves text editing before it leaves the page.
+    focus?.unfocus();
+    return;
+  }
   if (appRouter.canPop()) appRouter.maybePop();
 }
 
 Widget _desktopTvShortcuts(Widget child) {
   if (!_usesDesktopTvBackKeys) return child;
   return CallbackShortcuts(bindings: {
-    const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true): _goBack,
+    const SingleActivator(LogicalKeyboardKey.escape): _goBack,
     const SingleActivator(LogicalKeyboardKey.browserBack): _goBack,
     const SingleActivator(LogicalKeyboardKey.goBack): _goBack,
   }, child: child);
