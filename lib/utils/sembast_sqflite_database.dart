@@ -79,6 +79,7 @@ class SembastSqfDb extends IDbClient {
     skipSslVerificationSettingName,
     'download-folder',
     forceTvUiSettingName,
+    hideDesktopTitleBarSettingName,
     musicLibraryGridViewSettingName,
     musicPublicDiscoverCacheSettingName,
   };

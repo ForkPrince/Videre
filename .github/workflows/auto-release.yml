@@ -89,3 +89,7 @@ jobs:
           files: |
             artifacts/apks/*.apk
             artifacts/videre-linux-x64.tar.gz
+      - name: Mark as the latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "${{ steps.release.outputs.tag }}" --latest

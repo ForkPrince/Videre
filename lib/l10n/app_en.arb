@@ -1838,6 +1838,8 @@
   "localHistoryClearDescription": "Remove watch history, playback progress, and the saved queue from this device? Your server history will stay unchanged.",
   "forceTvUi": "Force TV interface",
   "forceTvUiExplanation": "Force the interface to be the TV experience, can be useful for some devices that do not have the leanback system config. App restart required",
+  "hideTitleBar": "Hide title bar",
+  "hideTitleBarExplanation": "Remove the desktop window title bar.",
   "networkProxy": "Network proxy",
   "networkProxySummary": "SOCKS5 connection with an Orbot preset",
   "networkProxyDescription": "Route internet requests, playback, and downloads from Videre through a SOCKS5 proxy. This is separate from the Invidious video proxy setting.",

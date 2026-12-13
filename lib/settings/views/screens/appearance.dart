@@ -7,6 +7,7 @@ import 'package:clipious/settings/views/screens/settings.dart';
 import 'package:settings_ui/settings_ui.dart';
 
 import '../../../utils/views/components/select_list_dialog.dart';
+import '../../../utils/desktop_window.dart';
 import '../../../utils/motion.dart';
 import '../../models/theme_palette.dart';
 
@@ -162,6 +163,14 @@ class AppearanceSettingsScreen extends StatelessWidget {
                     title: Text(locals.forceTvUi),
                     description: Text(locals.forceTvUiExplanation),
                   ),
+                  if (DesktopWindow.supported)
+                    SettingsTile.switchTile(
+                      leading: const Icon(Icons.title),
+                      initialValue: state.hideDesktopTitleBar,
+                      onToggle: cubit.setHideDesktopTitleBar,
+                      title: Text(locals.hideTitleBar),
+                      description: Text(locals.hideTitleBarExplanation),
+                    ),
                 ],
               ),
             ],

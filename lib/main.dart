@@ -38,6 +38,7 @@ import 'package:clipious/podcasts/services/podcast_background_refresh.dart';
 import 'package:clipious/router.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils.dart';
+import 'package:clipious/utils/desktop_window.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/workmanager.dart';
 import 'package:logging/logging.dart';
@@ -194,6 +195,8 @@ Future<void> main() async {
   WidgetsBinding.instance.addPostFrameCallback((_) {
     unawaited(configureBackgroundService(settings));
     unawaited(startPodcastBackgroundRefresh());
+    unawaited(
+        DesktopWindow.setTitleBarVisible(!settings.state.hideDesktopTitleBar));
     if (!hasActivity && hasServer) {
       unawaited(service.validateCurrentSessionSafely());
     }

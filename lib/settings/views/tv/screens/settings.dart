@@ -9,6 +9,7 @@ import 'package:clipious/home/views/screens/home_tabs_editor.dart';
 import 'package:clipious/extensions.dart';
 import 'package:clipious/router.dart';
 import 'package:clipious/utils.dart';
+import 'package:clipious/utils/desktop_window.dart';
 import 'package:clipious/utils/views/tv/components/tv_button.dart';
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
 import 'package:flutter/material.dart';
@@ -479,6 +480,16 @@ class TVSettingsScreen extends StatelessWidget {
                   trailing:
                       Switch(onChanged: (value) {}, value: state.forceTvUi),
                 ),
+                if (DesktopWindow.supported)
+                  SettingsTile(
+                    title: locals.hideTitleBar,
+                    description: locals.hideTitleBarExplanation,
+                    onSelected: (context) => cubit
+                        .setHideDesktopTitleBar(!state.hideDesktopTitleBar),
+                    trailing: Switch(
+                        onChanged: (value) {},
+                        value: state.hideDesktopTitleBar),
+                  ),
                 SettingsTitle(title: locals.about),
                 SettingsTile(
                   title: locals.releaseNotes,

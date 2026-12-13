@@ -41,6 +41,7 @@ import '../../player/models/video_display_mode.dart';
 import '../../player/states/player.dart';
 import '../../recommendations/recommendation_service.dart';
 import '../../utils.dart';
+import '../../utils/desktop_window.dart';
 import '../../utils/motion.dart';
 import '../../utils/backup.dart';
 import '../../utils/full_backup.dart';
@@ -554,6 +555,11 @@ class SettingsCubit extends Cubit<SettingsState> {
           SettingsValue(videoDisplayModeSettingName, mode.name));
 
   setForceTvUi(bool b) async => await _set(forceTvUiSettingName, b);
+
+  Future<void> setHideDesktopTitleBar(bool hide) async {
+    await _set(hideDesktopTitleBarSettingName, hide);
+    await DesktopWindow.setTitleBarVisible(!hide);
+  }
 
   setSearchHistoryLimit(int b) async =>
       await _set(searchHistoryLimitSettingName, b);
@@ -1093,6 +1099,9 @@ sealed class SettingsState with _$SettingsState {
 
   bool get forceTvUi =>
       (_get(forceTvUiSettingName)?.value ?? 'false') == 'true';
+
+  bool get hideDesktopTitleBar =>
+      (_get(hideDesktopTitleBarSettingName)?.value ?? 'false') == 'true';
 
   List<HomeDataSource> get appLayout {
     var savedLayout = _get(appLayoutSettingName)?.value;
