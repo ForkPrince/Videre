@@ -418,9 +418,17 @@ class DownloadStorage {
   Future<String?> sharedMusicFolder() =>
       _channel.invokeMethod<String>('sharedMusicFolder');
 
-  Future<DownloadFolder?> pickFolder(String? initialUri) async =>
-      DownloadFolder.fromJson(await _channel
+  Future<DownloadFolder?> pickFolder(String? initialUri) async {
+    try {
+      return DownloadFolder.fromJson(await _channel
           .invokeMethod<dynamic>('pickFolder', {'initialUri': initialUri}));
+    } on MissingPluginException {
+      // Desktop platforms have no Android document picker.
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 
   /// Returns the free bytes and backing volume for a local path or a
   /// destination Android can identify. A provider may leave capacity unknown.

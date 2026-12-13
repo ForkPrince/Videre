@@ -1,4 +1,5 @@
 import 'package:flutter/animation.dart';
+import 'package:flutter/foundation.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/utils/file_db.dart';
 import 'package:clipious/utils/interfaces/db.dart';
@@ -18,6 +19,11 @@ const youtubeHosts = [
 
 const animationDuration = Duration(milliseconds: 250);
 const animationCurve = Curves.easeInOutQuad;
+
+/// Linux desktop has no mobile plugin implementations (notifications, audio
+/// service, sharing, picture-in-picture, background work).
+bool get isLinuxDesktop =>
+    !kIsWeb && defaultTargetPlatform == TargetPlatform.linux;
 
 Service service = Service();
 

@@ -95,6 +95,34 @@ Open **Settings → About → Release notes** to read what changed in your insta
 
 Videre and Clipious install separately. Set up Videre before removing Clipious, since Android does not transfer their data and Videre cannot directly import Clipious app storage.
 
+## Linux desktop
+
+Videre also builds for Linux desktop. Install the build dependencies
+(Ubuntu/Debian):
+
+```
+sudo apt-get install clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+  libmpv-dev libepoxy-dev libjson-glib-dev
+```
+
+Then use the repository-pinned SDK:
+
+```
+git submodule update --init
+./submodules/flutter/bin/flutter pub get
+./submodules/flutter/bin/flutter run -d linux
+```
+
+The bundle needs GTK 3, SQLite, libmpv, libepoxy, and json-glib at runtime
+(`libgtk-3-0`, `libsqlite3-0`, `libmpv2`, `libepoxy0`, `libjson-glib-1.0-0`).
+
+Android-only integrations are unavailable on Linux and degrade to no-ops or an
+explanatory message: notifications and background refresh, Android Auto, the TV
+remote, picture-in-picture, Android WebView sign-in, media companion discovery,
+system volume/brightness, and the Android document pickers used by backup and
+folder selection. Playback uses media_kit, and browsing, Music, profiles, and
+local files keep working.
+
 Thanks to weidenwiesel at NerdVPN for bouncing ideas around with me and for running a public Invidious instance that Videre users can connect to over HTTPS with an API key. [NerdVPN](https://nerdvpn.de/) · [weidenwiesel on GitHub](https://github.com/Sommerwiesel)
 
 Send bugs and ideas through **Settings → Bugs and suggestions** in supported builds, or through GitHub Issues. The in-app form works without a GitHub account. Screenshots and diagnostics are optional and off by default. Review the public report before sending. [GitHub Issues](https://github.com/DVBeckwitt/Videre/issues)

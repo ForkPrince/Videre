@@ -5,6 +5,8 @@ import 'package:clipious/app/states/app.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
 import 'package:device_info_plus/device_info_plus.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -260,10 +262,11 @@ DeviceType getDeviceType() {
 
 Future<bool> isDeviceTv() async {
   final forceTv = db.getSettings(forceTvUiSettingName);
+  if (forceTv?.value == 'true') return true;
+  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
   DeviceInfoPlugin deviceInfo = DeviceInfoPlugin();
   AndroidDeviceInfo androidInfo = await deviceInfo.androidInfo;
-  return forceTv?.value == 'true' ||
-      androidInfo.systemFeatures.contains('android.software.leanback');
+  return androidInfo.systemFeatures.contains('android.software.leanback');
 }
 
 int getGridCount(BuildContext context) {

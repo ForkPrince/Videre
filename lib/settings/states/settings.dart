@@ -252,16 +252,21 @@ class SettingsCubit extends Cubit<SettingsState> {
     if (!current()) return EnableBackGroundNotificationResponse.cancelled;
 
     if (enabled) {
-      final notifications = AwesomeNotifications();
-      final alreadyAllowed = await notifications.isNotificationAllowed();
-      if (!current()) return EnableBackGroundNotificationResponse.cancelled;
-      if (!alreadyAllowed) {
-        final allowed =
-            await notifications.requestPermissionToSendNotifications();
+      try {
+        final notifications = AwesomeNotifications();
+        final alreadyAllowed = await notifications.isNotificationAllowed();
         if (!current()) return EnableBackGroundNotificationResponse.cancelled;
-        if (!allowed) {
-          return EnableBackGroundNotificationResponse.notificationsNotAllowed;
+        if (!alreadyAllowed) {
+          final allowed =
+              await notifications.requestPermissionToSendNotifications();
+          if (!current()) return EnableBackGroundNotificationResponse.cancelled;
+          if (!allowed) {
+            return EnableBackGroundNotificationResponse.notificationsNotAllowed;
+          }
         }
+      } catch (error) {
+        // Notifications have no Linux desktop implementation.
+        return EnableBackGroundNotificationResponse.notificationsNotAllowed;
       }
     } else {
       EasyDebounce.cancel(_backgroundRestartDebounce);

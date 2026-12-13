@@ -74,36 +74,53 @@ enum NotificationTypes {
       this.importance = NotificationImportance.Default});
 }
 
+/// Notifications are best-effort. Linux desktop has no native implementation,
+/// while Android, iOS and web provide one.
+Future<T?> _notificationAction<T>(Future<T> Function() action) async {
+  try {
+    return await action();
+  } catch (error) {
+    log.fine('Notification action unavailable (${error.runtimeType})');
+    return null;
+  }
+}
+
 Future<void> initializeNotifications(AppLocalizations locals) async {
   var defaultIcon = 'resource://drawable/app_icon';
-  await AwesomeNotifications().initialize(
-      defaultIcon,
-      NotificationTypes.values
-          .map((e) => NotificationChannel(
-              icon: defaultIcon,
-              channelKey: e.id,
-              channelName: e == NotificationTypes.musicDownloads
-                  ? locals.downloadNotificationChannel
-                  : e.name,
-              channelDescription: e == NotificationTypes.musicDownloads
-                  ? locals.downloadNotificationChannelDescription
-                  : e.description,
-              playSound: e.playSound,
-              enableVibration: e.playSound,
-              onlyAlertOnce:
-                  e == NotificationTypes.musicDownloads ? true : null,
-              defaultPrivacy: e == NotificationTypes.musicDownloads
-                  ? NotificationPrivacy.Private
-                  : null,
-              importance: e.importance))
-          .toList(),
-      debug: kDebugMode);
+  final initialized = await _notificationAction(() => AwesomeNotifications()
+      .initialize(
+          defaultIcon,
+          NotificationTypes
+              .values
+              .map((e) => NotificationChannel(
+                  icon: defaultIcon,
+                  channelKey: e.id,
+                  channelName:
+                      e ==
+                              NotificationTypes.musicDownloads
+                          ? locals.downloadNotificationChannel
+                          : e.name,
+                  channelDescription:
+                      e == NotificationTypes.musicDownloads
+                          ? locals.downloadNotificationChannelDescription
+                          : e.description,
+                  playSound: e.playSound,
+                  enableVibration: e.playSound,
+                  onlyAlertOnce:
+                      e == NotificationTypes.musicDownloads ? true : null,
+                  defaultPrivacy: e == NotificationTypes.musicDownloads
+                      ? NotificationPrivacy.Private
+                      : null,
+                  importance: e.importance))
+              .toList(),
+          debug: kDebugMode));
+  if (initialized != true) return;
 
-  AwesomeNotifications()
-      .getInitialNotificationAction(removeFromActionEvents: false)
-      .then((value) {
-    log.info('recieved notification ${value?.channelKey}');
-  });
+  await _notificationAction(() => AwesomeNotifications()
+          .getInitialNotificationAction(removeFromActionEvents: false)
+          .then((value) {
+        log.info('recieved notification ${value?.channelKey}');
+      }));
 }
 
 class MusicPlaylistSaveNotification {
@@ -115,17 +132,22 @@ class MusicPlaylistSaveNotification {
 
   static Future<void> show(String title, String ticket) async {
     final notifications = AwesomeNotifications();
-    if (!await notifications.isNotificationAllowed()) return;
-    await notifications.createNotification(
+    if (await _notificationAction(notifications.isNotificationAllowed) !=
+        true) {
+      return;
+    }
+    await _notificationAction(() => notifications.createNotification(
         content: NotificationContent(
             id: _type.idSpace,
             channelKey: _type.id,
             title: title,
-            payload: {_ticketKey: ticket}));
+            payload: {_ticketKey: ticket})));
   }
 
-  static Future<void> dismiss() =>
-      AwesomeNotifications().dismiss(_type.idSpace);
+  static Future<void> dismiss() async {
+    await _notificationAction(
+        () => AwesomeNotifications().dismiss(_type.idSpace));
+  }
 }
 
 class NotificationController {
@@ -284,12 +306,12 @@ Future<void> sendNotification(String title, String message,
     {required NotificationTypes type,
     Map<String, String>? payload,
     int id = 0}) async {
-  await AwesomeNotifications().createNotification(
+  await _notificationAction(() => AwesomeNotifications().createNotification(
       content: NotificationContent(
           id: type.idSpace + id,
           payload: payload,
           channelKey: type.id,
           title: title,
           body: message,
-          actionType: ActionType.Default));
+          actionType: ActionType.Default)));
 }

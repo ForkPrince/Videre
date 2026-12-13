@@ -256,9 +256,13 @@ class _MainScreenState extends State<MainContentScreen> {
           if (initialNotification != null) {
             NotificationController.onActionReceivedMethod(initialNotification);
           }
+        }).catchError((Object error) {
+          log.fine('Notifications unavailable (${error.runtimeType})');
         });
       },
-    );
+    ).catchError((Object error) {
+      log.fine('Notifications unavailable (${error.runtimeType})');
+    });
   }
 
   @override

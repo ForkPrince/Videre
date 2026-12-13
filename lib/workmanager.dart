@@ -28,8 +28,12 @@ var log = Logger('background-task');
 const taskName = "Clipious background refresh task";
 
 Future<void> configureBackgroundService(SettingsCubit settings) async {
-  if (settings.state.backgroundNotifications) {
+  if (!settings.state.backgroundNotifications) return;
+  try {
     await Workmanager().initialize(callbackDispatcher);
+  } catch (error) {
+    // workmanager has no Linux desktop implementation.
+    log.fine('Background work unavailable (${error.runtimeType})');
   }
 }
 
@@ -42,16 +46,24 @@ Future<void> setupTasks(SettingsCubit settings) async {
   }
   // Disabling notifications can finish while cancellation is awaiting Android.
   if (settings.isClosed || !settings.state.backgroundNotifications) return;
-  await Workmanager().registerPeriodicTask(taskName, taskName,
-      frequency: kDebugMode
-          ? const Duration(seconds: 15)
-          : Duration(hours: settings.state.backgroundNotificationFrequency),
-      constraints: Constraints(
-          networkType: NetworkType.connected, requiresBatteryNotLow: true));
+  try {
+    await Workmanager().registerPeriodicTask(taskName, taskName,
+        frequency: kDebugMode
+            ? const Duration(seconds: 15)
+            : Duration(hours: settings.state.backgroundNotificationFrequency),
+        constraints: Constraints(
+            networkType: NetworkType.connected, requiresBatteryNotLow: true));
+  } catch (error) {
+    log.fine('Background work unavailable (${error.runtimeType})');
+  }
 }
 
 Future<void> stopTasks() async {
-  await Workmanager().cancelByUniqueName(taskName);
+  try {
+    await Workmanager().cancelByUniqueName(taskName);
+  } catch (error) {
+    log.fine('Background work unavailable (${error.runtimeType})');
+  }
 }
 
 @pragma(

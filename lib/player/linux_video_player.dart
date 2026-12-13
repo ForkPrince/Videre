@@ -1,0 +1,237 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+import 'package:river_player/river_player.dart';
+
+/// Installs the libmpv-backed video player used on Linux desktop, where
+/// river_player has no native implementation.
+void installMediaKitVideoPlayer() {
+  try {
+    MediaKit.ensureInitialized();
+    VideoPlayerPlatform.instance = MediaKitVideoPlayer();
+  } catch (error) {
+    // libmpv missing: keep the default platform so the app still starts.
+    debugPrint('media_kit video player unavailable: $error');
+  }
+}
+
+class MediaKitVideoPlayer extends VideoPlayerPlatform {
+  final Map<int, _MediaKitVideo> _videos = {};
+  int _nextTextureId = 1;
+
+  _MediaKitVideo? _video(int? textureId) => _videos[textureId];
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<int?> create(
+      {BetterPlayerBufferingConfiguration? bufferingConfiguration}) async {
+    final id = _nextTextureId++;
+    _videos[id] = _MediaKitVideo();
+    return id;
+  }
+
+  @override
+  Future<void> dispose(int? textureId) async {
+    await _videos.remove(textureId)?.dispose();
+  }
+
+  @override
+  Future<void> setDataSource(int? textureId, DataSource dataSource) async {
+    await _video(textureId)?.open(dataSource);
+  }
+
+  @override
+  Stream<VideoEvent> videoEventsFor(int? textureId) =>
+      _video(textureId)?.events.stream ?? const Stream.empty();
+
+  @override
+  Future<void> preCache(DataSource dataSource, int preCacheSize) async {}
+
+  @override
+  Future<void> stopPreCache(String url, String? cacheKey) async {}
+
+  @override
+  Future<void> setLooping(int? textureId, bool looping) async {
+    await _video(textureId)
+        ?.player
+        .setPlaylistMode(looping ? PlaylistMode.single : PlaylistMode.none);
+  }
+
+  @override
+  Future<void> play(int? textureId) async {
+    await _video(textureId)?.player.play();
+  }
+
+  @override
+  Future<void> pause(int? textureId) async {
+    await _video(textureId)?.player.pause();
+  }
+
+  @override
+  Future<void> setVolume(int? textureId, double volume) async {
+    await _video(textureId)?.player.setVolume(volume.clamp(0.0, 1.0) * 100);
+  }
+
+  @override
+  Future<void> setSpeed(int? textureId, double speed) async {
+    await _video(textureId)?.player.setRate(speed);
+  }
+
+  @override
+  Future<void> setPitch(int? textureId, double pitch) async {
+    await _video(textureId)?.player.setPitch(pitch);
+  }
+
+  @override
+  Future<void> seekTo(int? textureId, Duration? position) async {
+    if (position != null) await _video(textureId)?.player.seek(position);
+  }
+
+  @override
+  Future<Duration> getPosition(int? textureId) async =>
+      _video(textureId)?.player.state.position ?? Duration.zero;
+
+  @override
+  Future<DateTime?> getAbsolutePosition(int? textureId) async => null;
+
+  @override
+  Future<void> setAudioTrack(int? textureId, String? name, int? index) async {
+    final player = _video(textureId)?.player;
+    final tracks = player?.state.tracks.audio ?? const <AudioTrack>[];
+    if (player == null || tracks.isEmpty) return;
+    final track = index != null && index >= 0 && index < tracks.length
+        ? tracks[index]
+        : tracks.firstWhere((track) => track.title == name,
+            orElse: () => tracks.first);
+    await player.setAudioTrack(track);
+  }
+
+  @override
+  Future<void> setMixWithOthers(int? textureId, bool mixWithOthers) async {}
+
+  @override
+  Future<void> setTrackParameters(
+      int? textureId, int? width, int? height, int? bitrate) async {}
+
+  @override
+  Future<void> clearCache() async {}
+
+  @override
+  Widget buildView(int? textureId) {
+    final video = _video(textureId);
+    if (video == null) return const SizedBox.shrink();
+    return Video(
+      controller: video.controller,
+      controls: NoVideoControls,
+      fit: BoxFit.contain,
+      // river_player owns the player's screen wake lock.
+      wakelock: false,
+    );
+  }
+}
+
+class _MediaKitVideo {
+  final Player player = Player();
+  late final VideoController controller = VideoController(player);
+  final StreamController<VideoEvent> events =
+      StreamController<VideoEvent>.broadcast();
+  final List<StreamSubscription<dynamic>> _subscriptions = [];
+  Completer<void>? _ready;
+  String? _key;
+  bool _initialized = false;
+  bool _opening = false;
+
+  _MediaKitVideo() {
+    _listen(player.stream.duration, (_) => _maybeInitialized());
+    _listen(player.stream.width, (_) => _maybeInitialized());
+    _listen(player.stream.height, (_) => _maybeInitialized());
+    _listen(player.stream.buffering, (buffering) {
+      events.add(VideoEvent(
+          eventType: buffering
+              ? VideoEventType.bufferingStart
+              : VideoEventType.bufferingEnd,
+          key: _key));
+    });
+    _listen(player.stream.completed, (completed) {
+      if (!completed) return;
+      events.add(VideoEvent(eventType: VideoEventType.completed, key: _key));
+    });
+    _listen(player.stream.error, events.addError);
+  }
+
+  void _listen<T>(Stream<T> stream, void Function(T value) onData) {
+    _subscriptions.add(stream.listen(onData));
+  }
+
+  Future<void> open(DataSource dataSource) async {
+    _key = dataSource.key;
+    _initialized = false;
+    final ready = _ready = Completer<void>();
+    final headers = <String, String>{
+      for (final entry in (dataSource.headers ?? const {}).entries)
+        if (entry.value != null) entry.key: entry.value!,
+    };
+    final media = switch (dataSource.sourceType) {
+      DataSourceType.asset => Media(
+          'asset://${dataSource.package == null ? '' : 'packages/${dataSource.package}/'}${dataSource.asset}',
+          httpHeaders: headers),
+      DataSourceType.network =>
+        Media(dataSource.uri ?? '', httpHeaders: headers),
+      DataSourceType.file => Media(dataSource.uri ?? ''),
+    };
+    _opening = true;
+    try {
+      await player.open(media, play: false);
+      if (dataSource.videoOnly) await player.setAudioTrack(AudioTrack.no());
+      if (dataSource.initialPosition case final position?) {
+        await player.seek(position);
+      }
+    } finally {
+      _opening = false;
+    }
+    _maybeInitialized();
+    if (!_initialized) {
+      // Some live or audio-only streams report no size and no duration.
+      await ready.future.timeout(const Duration(seconds: 8), onTimeout: () {});
+      if (!_initialized) _emitInitialized();
+    }
+  }
+
+  void _maybeInitialized() {
+    if (_opening || _initialized) return;
+    final duration = player.state.duration;
+    final width = (player.state.width ?? 0) > 0 ? player.state.width : null;
+    final height = (player.state.height ?? 0) > 0 ? player.state.height : null;
+    if (duration == Duration.zero && width == null) return;
+    _emitInitialized(duration: duration, width: width, height: height);
+  }
+
+  void _emitInitialized({Duration? duration, int? width, int? height}) {
+    _initialized = true;
+    final size = width != null && height != null
+        ? Size(width.toDouble(), height.toDouble())
+        : null;
+    events.add(VideoEvent(
+      eventType: VideoEventType.initialized,
+      key: _key,
+      duration: duration ?? player.state.duration,
+      size: size,
+      position: player.state.position,
+      isLiveStream: (duration ?? player.state.duration) == Duration.zero,
+    ));
+    final ready = _ready;
+    if (ready != null && !ready.isCompleted) ready.complete();
+  }
+
+  Future<void> dispose() async {
+    for (final subscription in _subscriptions) {
+      await subscription.cancel();
+    }
+    await events.close();
+    await player.dispose();
+  }
+}

@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' show DynamicLibrary;
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:clipious/downloads/models/download_formats.dart';
@@ -26,6 +28,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sembast/sembast_memory.dart';
 import 'package:sembast_sqflite/sembast_sqflite.dart';
 import 'package:sqflite/sqflite.dart' as sqflite;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart' as sqflite_ffi;
+import 'package:sqlite3/open.dart' as sqlite3_open;
 import 'package:uuid/uuid.dart';
 
 import '../settings/states/settings.dart';
@@ -385,11 +389,35 @@ class SembastSqfDb extends IDbClient {
         await setNativeMediaCompanionAccounts(revocations);
       });
 
+  // The sqlite3 package looks for the unversioned libsqlite3.so, which only
+  // ships with the -dev package. Desktop systems provide libsqlite3.so.0.
+  static void _useSystemSqliteOnLinux() {
+    sqlite3_open.open.overrideFor(sqlite3_open.OperatingSystem.linux, () {
+      for (final name in const ['libsqlite3.so.0', 'libsqlite3.so']) {
+        try {
+          return DynamicLibrary.open(name);
+        } on ArgumentError {
+          // Try the next name.
+        }
+      }
+      return DynamicLibrary.open('libsqlite3.so');
+    });
+  }
+
   static Future<SembastSqfDb> _open({bool independent = false}) async {
     final docsDir = await getApplicationDocumentsDirectory();
     final path = p.join(docsDir.path, 'clipious.db');
-    final sqlite =
-        JournalSqliteFactory(sqflite.databaseFactory, independent: independent);
+    // sqflite ships Android/iOS/macOS implementations only; desktop Linux
+    // uses the bundled SQLite through FFI.
+    if (Platform.isLinux) {
+      _useSystemSqliteOnLinux();
+      sqflite_ffi.sqfliteFfiInit();
+    }
+    final sqlite = JournalSqliteFactory(
+        Platform.isLinux
+            ? sqflite_ffi.databaseFactoryFfi
+            : sqflite.databaseFactory,
+        independent: independent);
     try {
       final factory = getDatabaseFactorySqflite(sqlite);
       final client = SembastSqfDb(await _openDatabase(factory, path));

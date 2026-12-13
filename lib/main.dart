@@ -30,6 +30,7 @@ import 'package:clipious/http_overrides.dart';
 import 'package:clipious/media_handler.dart';
 import 'package:clipious/music/views/components/music_library_actions.dart';
 import 'package:clipious/notifications/notifications.dart';
+import 'package:clipious/player/linux_video_player.dart';
 import 'package:clipious/player/models/media_event.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/podcasts/services/podcast_downloads.dart';
@@ -41,6 +42,7 @@ import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/workmanager.dart';
 import 'package:logging/logging.dart';
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 
 import 'settings/models/db/app_logs.dart';
 import 'settings/models/db/server.dart';
@@ -76,6 +78,16 @@ Future<void> main() async {
   HttpOverrides.global = MyHttpOverrides();
 
   VidereWidgetsBinding();
+  if (isLinuxDesktop) {
+    // just_audio and river_player have no native Linux implementations;
+    // media_kit (libmpv) provides both.
+    try {
+      JustAudioMediaKit.ensureInitialized();
+    } catch (error) {
+      log.warning('Audio playback unavailable (${error.runtimeType})');
+    }
+    installMediaKitVideoPlayer();
+  }
   VidereRecommendations.registerLicenses();
   registerUpstreamUiLicenses();
 
@@ -178,6 +190,7 @@ Future<void> main() async {
 }
 
 Future<void> _setHighRefreshRate() async {
+  if (isLinuxDesktop) return;
   try {
     await FlutterDisplayMode.setHighRefreshRate();
   } catch (error) {
@@ -294,14 +307,18 @@ class _MyAppState extends State<MyApp> {
         !app.state.sessionRecoveryRequired;
     app.clearSessionNotifications = () async {
       await widget.downloadNotifications?.clear();
-      await AwesomeNotifications().dismissAllNotifications();
+      if (!isLinuxDesktop) {
+        await AwesomeNotifications().dismissAllNotifications();
+      }
     };
     app.beforeAccountSwitch = () async {
       await widget.downloadNotifications?.clear();
       await PodcastDownloads.forProfile(db, db.profileId).cancelAll();
       await downloads.pauseForProfileSwitch();
       await player.prepareForProfileSwitch();
-      await AwesomeNotifications().dismissAllNotifications();
+      if (!isLinuxDesktop) {
+        await AwesomeNotifications().dismissAllNotifications();
+      }
     };
     app.afterAccountSwitch = () async {
       unawaited(communityFilters.reloadForProfile());

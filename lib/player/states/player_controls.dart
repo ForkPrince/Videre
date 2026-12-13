@@ -332,8 +332,15 @@ class PlayerControlsCubit extends Cubit<PlayerControlsState>
   }
 
   Future<void> startVolumeAdjustments(DragStartDetails details) async {
-    await FlutterVolumeController.updateShowSystemUI(false);
-    final currentVolume = await FlutterVolumeController.getVolume();
+    final double? currentVolume;
+    try {
+      await FlutterVolumeController.updateShowSystemUI(false);
+      currentVolume = await FlutterVolumeController.getVolume();
+    } catch (error) {
+      // flutter_volume_controller has no working Linux implementation.
+      log.fine('System volume unavailable (${error.runtimeType})');
+      return;
+    }
     if (isClosed) return;
     emit(state.copyWith(
         systemVolume: currentVolume ?? 0,
@@ -351,7 +358,12 @@ class PlayerControlsCubit extends Cubit<PlayerControlsState>
     if (movedBy.abs() > 0.05 || state.showVolumeSlider) {
       double volume = min(1, max(0, state.screenControlStartValue + movedBy));
 
-      await FlutterVolumeController.setVolume(volume);
+      try {
+        await FlutterVolumeController.setVolume(volume);
+      } catch (error) {
+        log.fine('System volume unavailable (${error.runtimeType})');
+        return;
+      }
       if (isClosed) return;
       emit(state.copyWith(systemVolume: volume, showVolumeSlider: true));
     }

@@ -129,11 +129,18 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
         onError: _logIntakeError,
       );
     } else {
-      final sharing = ReceiveSharingIntent.instance;
-      intentDataStreamSubscription = sharing.getMediaStream().listen(
-          (shared) => _openSharedContent(shared, fullStack: false),
-          onError: _logIntakeError);
-      unawaited(_receiveInitialShare(sharing));
+      try {
+        final sharing = ReceiveSharingIntent.instance;
+        intentDataStreamSubscription = sharing.getMediaStream().listen(
+            (shared) => _openSharedContent(shared, fullStack: false),
+            onError: _logIntakeError);
+        unawaited(_receiveInitialShare(sharing));
+      } catch (error) {
+        // receive_sharing_intent has no Linux desktop implementation.
+        log.fine('Shared content intake unavailable (${error.runtimeType})');
+        intentDataStreamSubscription =
+            const Stream<void>.empty().listen((_) {});
+      }
     }
     service.syncHistory();
   }

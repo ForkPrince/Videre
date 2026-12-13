@@ -4605,18 +4605,27 @@ class PlayerCubit extends Cubit<PlayerState> with WidgetsBindingObserver {
   }
 
   Future<MediaHandler> _initializeMediaHandler() async {
-    final handler = await (_sharedMediaInitialization ??= AudioService.init(
-      builder: () => MediaHandler(this),
-      cacheManager: !kIsWeb && defaultTargetPlatform == TargetPlatform.android
-          ? notificationArtworkCache.manager
-          : null,
-      config: const AudioServiceConfig(
-        androidNotificationChannelId:
-            'com.github.dvbeckwitt.videre.channel.audio',
-        androidNotificationChannelName: 'Video playback',
-        androidNotificationOngoing: true,
-      ),
-    ));
+    MediaHandler handler;
+    try {
+      handler = await (_sharedMediaInitialization ??= AudioService.init(
+        builder: () => MediaHandler(this),
+        cacheManager: !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+            ? notificationArtworkCache.manager
+            : null,
+        config: const AudioServiceConfig(
+          androidNotificationChannelId:
+              'com.github.dvbeckwitt.videre.channel.audio',
+          androidNotificationChannelName: 'Video playback',
+          androidNotificationOngoing: true,
+        ),
+      ));
+    } catch (error) {
+      // audio_service has no Linux implementation. The handler itself is pure
+      // Dart apart from the native media session, so keep its state plumbing.
+      _sharedMediaInitialization = null;
+      log.fine('Native media session unavailable (${error.runtimeType})');
+      handler = MediaHandler(this);
+    }
     if (!isClosed && !_isDisposing) attachMediaHandler(handler);
     return handler;
   }
