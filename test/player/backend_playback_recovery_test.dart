@@ -177,7 +177,8 @@ class _RetryService extends Service {
   @override
   Future<Video?> retryVideoBackend(Video video,
       {required bool Function() isCurrent,
-      void Function(BackendPlayback request)? onRetry}) async {
+      void Function(BackendPlayback request)? onRetry,
+      MissingMusicPlaybackRecovery? missingMusic}) async {
     retriedVideos.add(video);
     if (!isCurrent()) return null;
     final next = video.backendPlayback?.next();
@@ -249,6 +250,7 @@ void main() {
   late Map<String, bool> failedUrls;
   late Set<String> instanceRetryableUrls;
   late Set<String> blockedInstanceRetryUrls;
+  late Set<String> nadekoRefusedUrls;
   late Map<String, Completer<void>> heldSources;
   late Map<int, Completer<void>> heldSeeks;
   late List<int> seeks;
@@ -264,6 +266,7 @@ void main() {
           bool instanceRetryable = false,
           bool instanceRetryDisallowed = false,
           bool mediaOriginBlocked = false,
+          bool nadekoMediaRefused = false,
           int? errorPositionMs}) =>
       messenger.handlePlatformMessage(
           events.name,
@@ -275,6 +278,7 @@ void main() {
                 'instanceRetryable': instanceRetryable,
                 'instanceRetryDisallowed': instanceRetryDisallowed,
                 'mediaOriginBlocked': mediaOriginBlocked,
+                'nadekoMediaRefused': nadekoMediaRefused,
                 if (errorPositionMs != null) ...{
                   'key': sources.last['key'],
                   'positionMs': errorPositionMs,
@@ -310,6 +314,7 @@ void main() {
     failedUrls = {};
     instanceRetryableUrls = {};
     blockedInstanceRetryUrls = {};
+    nadekoRefusedUrls = {};
     heldSources = {};
     heldSeeks = {};
     seeks = [];
@@ -357,7 +362,8 @@ void main() {
                 instanceRetryable:
                     instanceRetryableUrls.contains(source['uri']),
                 instanceRetryDisallowed:
-                    blockedInstanceRetryUrls.contains(source['uri']));
+                    blockedInstanceRetryUrls.contains(source['uri']),
+                nadekoMediaRefused: nadekoRefusedUrls.contains(source['uri']));
           } else {
             final initialPosition = source['initialPositionMs'] as int?;
             if (initialPosition != null) nativePosition = initialPosition;
@@ -406,6 +412,71 @@ void main() {
             key: GlobalKey()),
         player,
         settings);
+  }
+
+  for (final (duringStartup, listed, marked, knownOrigin) in [
+    (true, true, true, true),
+    (false, false, true, true),
+    (false, true, false, true),
+    (false, true, false, false),
+  ]) {
+    test(
+        'Watch Nadeko advice uses the attempted origin (startup=$duringStartup, listed=$listed, marked=$marked, knownOrigin=$knownOrigin)',
+        () async {
+      final origin = knownOrigin
+          ? preferred.copyWith(url: 'https://inv.nadeko.net')
+          : preferred;
+      await db.upsertServer(origin);
+      await db.useServer(origin);
+      final recording =
+          _video('video', BackendPlayback(origin)).copyWith(isListed: listed);
+      final uri = '${origin.url}/videoplayback?itag=18';
+      recording.formatStreams!.single.url = uri;
+      player.emit(player.state.copyWith(
+          currentlyPlaying: recording, videos: [recording], isHidden: false));
+      final video = _VideoWithoutAutostart(
+          VideoPlayerState(
+              video: recording,
+              colors: ColorScheme.fromSeed(seedColor: Colors.blue),
+              overFlowTextColor: Colors.white,
+              key: GlobalKey()),
+          player,
+          settings);
+      try {
+        if (duringStartup) {
+          failedUrls[uri] = false;
+          blockedInstanceRetryUrls.add(uri);
+          nadekoRefusedUrls.add(uri);
+        }
+        await video.playVideo(false);
+        if (!duringStartup) {
+          expect(nativePlaying, isTrue);
+          await error(
+              retryable: false,
+              instanceRetryDisallowed: true,
+              nadekoMediaRefused: marked);
+        }
+        await _flush();
+        expect(player.playbackFailureReason,
+            marked ? PlaybackFailureReason.nadekoMediaRefused : isNull);
+        final failure = player.recordingPlaybackFailure;
+        if (knownOrigin) {
+          expect(failure?.stage, RecordingFailureStage.video);
+          expect(failure?.instance?.url, origin.url);
+          expect(failure?.showsNadekoAdvice, !marked);
+          expect(failure?.offersNadekoInstanceChoice, isTrue);
+        } else {
+          expect(failure?.showsNadekoAdvice, isNot(true));
+        }
+        expect(player.canChangePlaybackInstance, listed);
+        expect(nativePlaying, isFalse);
+        expect(sources, hasLength(1));
+        expect(player.refreshRequests, isEmpty);
+        expect(retryService.retriedVideos, isEmpty);
+      } finally {
+        await video.close();
+      }
+    });
   }
 
   Future<({Video current, Video remote, String uri})> savedVideo(

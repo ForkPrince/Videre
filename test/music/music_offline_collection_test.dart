@@ -7,15 +7,19 @@ import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/music/services/cached_music.dart';
 import 'package:clipious/music/services/music_offline_collection.dart';
+import 'package:clipious/music/views/components/music_offline_filter.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/adaptive_format.dart';
+import 'package:clipious/videos/models/format_stream.dart';
 import 'package:clipious/videos/models/ided_video.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/watch_video_selection.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 const _server = Server(url: 'https://example.test', id: 'first', inUse: true);
@@ -27,21 +31,30 @@ const _song = Video(
 final _sha = 'a' * 64;
 final _fileIdentity = 'b' * 64;
 
+class _OfflineSession extends Cubit<AppState> implements AppCubit {
+  _OfflineSession(super.initialState);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+AdaptiveFormat _unlabelledAudio() => AdaptiveFormat(
+    null,
+    '128000',
+    null,
+    '${_server.url}/videoplayback?itag=251',
+    '251',
+    'audio/webm; codecs="opus"',
+    '12345',
+    '1700000000000',
+    'RECTANGULAR',
+    'webm',
+    'opus',
+    null,
+    null);
+
 DownloadedVideo _download() {
-  final audio = AdaptiveFormat(
-      null,
-      '128000',
-      null,
-      '${_server.url}/videoplayback?itag=251',
-      '251',
-      'audio/webm; codecs="opus"',
-      '12345',
-      '1700000000000',
-      'RECTANGULAR',
-      'webm',
-      'opus',
-      null,
-      null);
+  final audio = _unlabelledAudio();
   return DownloadedVideo(
     videoId: _song.videoId,
     title: 'Original title',
@@ -108,6 +121,7 @@ void main() {
       };
     });
     messenger.setMockMethodCallHandler(cacheChannel, (call) async {
+      if (call.method == 'musicOpening') return 'missing';
       expect(call.method, 'cachedMusicSongs');
       return cachedSongs;
     });
@@ -221,6 +235,31 @@ void main() {
     expect(downloadProbes, 1);
   });
 
+  test('checks each pinned cache rendition with its playback range policy',
+      () async {
+    final owner = cachedMusicOwner(_server)!;
+    final rendition = 'd' * 64;
+    final legacy =
+        _song.copyWith(playbackSourceId: CachedMusicPlayback(owner, rendition));
+    final guarded = legacy.copyWith(
+        queueEntryId: 'guarded',
+        playbackSourceId:
+            CachedMusicPlayback(owner, rendition, currentRangesOnly: true));
+    final calls = <bool>[];
+    messenger.setMockMethodCallHandler(cacheChannel, (call) async {
+      expect(call.method, 'musicOpening');
+      expect(call.arguments['contentId'], _song.videoId);
+      expect(call.arguments['rendition'], rendition);
+      final currentOnly = call.arguments['currentRangesOnly'] == true;
+      calls.add(currentOnly);
+      return currentOnly ? 'buffered' : 'complete';
+    });
+    final repeat = legacy.copyWith(queueEntryId: 'repeat');
+    expect(
+        await readyQueue([legacy, guarded, repeat]), {_song.videoId, 'repeat'});
+    expect(calls, [false, true]);
+  });
+
   test('without a Music primary, verifies only the exact bound or pinned file',
       () async {
     final file = _download();
@@ -276,6 +315,65 @@ void main() {
     await database
         .upsertDownload(edited.copyWith(sponsorEditSignature: 'c' * 64));
     expect(await resolve([pinned]), [null]);
+  });
+
+  testWidgets(
+      'offline filter keeps the edited file length and rechecks new track labels',
+      (tester) async {
+    final edited = _download().copyWith(sponsorEditSignature: 'd' * 64);
+    await tester.runAsync(() => database.upsertDownload(edited));
+    final app = _OfflineSession(session);
+    addTearDown(app.close);
+    late MusicOfflineView result;
+    Future<void> show(Video song) async {
+      await tester.pumpWidget(BlocProvider<AppCubit>.value(
+        value: app,
+        child: MusicOfflineFilter(
+            videos: [song],
+            builder: (_, view) {
+              result = view;
+              return const SizedBox();
+            }),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    final song = _song.copyWith(lengthSeconds: 30);
+    await show(song);
+    result.toggle();
+    await tester.pumpAndSettle();
+    expect(result.entries!.single!.lengthSeconds, edited.lengthSeconds);
+    expect(downloadProbes, 1);
+
+    final combined = FormatStream('${_server.url}/combined', '18', 'video/mp4',
+        'medium', 'mp4', null, null, null, null,
+        audioTrack: const AudioTrack(
+            id: 'fr.4', displayName: 'French', audioIsDefault: true));
+    await show(song.copyWith(formatStreams: [combined]));
+    expect(result.entries, [null]);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  test(
+      'a labelled original on combined streams excludes older unlabelled audio',
+      () async {
+    final original = FormatStream('${_server.url}/combined', '18', 'video/mp4',
+        'medium', 'mp4', null, null, null, null,
+        audioTrack: const AudioTrack(
+            id: 'fr.4', displayName: 'French', audioIsDefault: true));
+    final file = _download();
+    final song = _song.copyWith(formatStreams: [original]);
+    final withSeparateAudio =
+        song.copyWith(adaptiveFormats: [_unlabelledAudio()]);
+
+    for (final download in [
+      file,
+      file.copyWith(sponsorEditSignature: 'd' * 64),
+    ]) {
+      await database.upsertDownload(download);
+      expect(await resolve([withSeparateAudio, song]), [null, null]);
+      expect(downloadProbes, 0);
+    }
   });
 
   test('drops a device playlist occurrence after its folder grant is revoked',

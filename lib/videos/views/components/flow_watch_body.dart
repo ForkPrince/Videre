@@ -9,6 +9,7 @@ import '../../../comments/views/components/comments_container.dart';
 import '../../../comments/states/comments.dart';
 import '../../../l10n/generated/app_localizations.dart';
 import '../../../player/states/player.dart';
+import '../../../player/views/components/playback_instance_control.dart';
 import '../../../player/views/components/watch_playback_actions.dart';
 import '../../../player/views/components/player_modal_back_handler.dart';
 import '../../../player/views/components/video_queue.dart';
@@ -202,15 +203,12 @@ class FlowWatchBody extends StatelessWidget {
 
     final subscribe = !hasChannel
         ? null
-        : FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: AlignmentDirectional.centerStart,
-            child: SubscribeButton(
-              key: ValueKey(channelId),
-              channelId: channelId,
-              subCount: '',
-              watchStyle: true,
-            ),
+        : SubscribeButton(
+            key: ValueKey(channelId),
+            channelId: channelId,
+            channelName: video.author,
+            subCount: '',
+            watchStyle: true,
           );
 
     final titleLink = InkWell(
@@ -317,6 +315,18 @@ class FlowWatchBody extends StatelessWidget {
                   VideoChannelCommunityLabels(
                       authorId: channelId, authorUrl: video.authorUrl),
                   titleLink,
+                  if (inPlayer)
+                    const Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: PlaybackInstanceButton(
+                        key: ValueKey('watch-instance-quick'),
+                      ),
+                    )
+                  else
+                    Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: WatchDetailsInstanceButton(video: video),
+                    ),
                   LayoutBuilder(builder: (_, constraints) {
                     final trailing = [
                       if (constraints.maxWidth < WatchVideoActions.ratingsWidth)
@@ -351,10 +361,17 @@ class FlowWatchBody extends StatelessWidget {
                     ]);
                   }),
                   LayoutBuilder(builder: (_, constraints) {
-                    final subscribeInline = subscribe != null &&
-                        constraints.maxWidth >= 396 &&
-                        MediaQuery.textScalerOf(context).scale(14) <= 17;
+                    const minimumChannelWidth = 140.0;
+                    const subscriptionWidth = 256.0;
+                    const subscriptionGap = 8.0;
                     final trailing = [actions.save, actions.share];
+                    final inlineWidth = minimumChannelWidth +
+                        subscriptionWidth +
+                        2 * subscriptionGap +
+                        trailing.length * kMinInteractiveDimension;
+                    final subscribeInline = subscribe != null &&
+                        constraints.maxWidth >= inlineWidth &&
+                        MediaQuery.textScalerOf(context).scale(14) <= 17;
                     final actionsFit = constraints.maxWidth >= 160;
                     return Column(
                       key: const ValueKey('watch-channel-line'),
@@ -364,9 +381,10 @@ class FlowWatchBody extends StatelessWidget {
                           Expanded(child: channelLink),
                           if (subscribeInline)
                             Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 8),
-                              child: SizedBox(width: 160, child: subscribe),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: subscriptionGap),
+                              child: SizedBox(
+                                  width: subscriptionWidth, child: subscribe),
                             ),
                           if (actionsFit) ...trailing,
                         ]),

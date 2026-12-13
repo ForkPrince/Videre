@@ -33,6 +33,7 @@ import 'package:clipious/podcasts/services/podcast_downloads.dart';
 
 import '../../music/services/cached_music.dart';
 import '../../music/services/music_prefetch_network_policy.dart';
+import '../../player/models/audio_stream_sources.dart';
 import '../../player/models/backend_playback.dart';
 import '../../player/states/player.dart';
 import '../../network/gateway_http_client.dart';
@@ -1689,12 +1690,91 @@ class DownloadManagerCubit extends Cubit<DownloadManagerState> {
             if (url != null) mediaUrls[format] = url;
           }
           final admitted = mediaUrls.keys.toList();
+          final staging = await video.stagingPath;
+          checkCurrent();
+          final audioPath = '$staging.audio.part';
+          ({int? size, String path, String url, String identity}) mediaPart(
+              AdaptiveFormat format, String path) {
+            final size = int.tryParse(format.clen);
+            final rendition =
+                RenditionIdentity.fromSelection(vid, format, server);
+            // Without immutable rendition proof, a refreshed URL (even on
+            // the same backend) must begin a new file.
+            final identity = rendition == null
+                ? const Uuid().v4()
+                : jsonEncode([
+                    video.profileId,
+                    server.accountId,
+                    Uri.parse(server.url).origin,
+                    video.videoId,
+                    rendition.toJson()
+                  ]);
+            return (
+              size: size != null && size > 0 ? size : null,
+              path: path,
+              url: mediaUrls[format]!,
+              identity: identity,
+            );
+          }
+
+          // Automatic Music jobs can already have staged bytes without a
+          // locked container. Reuse a proven unlabelled rendition before
+          // applying today's default track. Progressive parts use a nonce.
+          AdaptiveFormat? stagedAudio;
+          final automaticMusicRendition = video.storeAsMusic &&
+                  trackId == null &&
+                  lockedRendition == null &&
+                  video.storageUri == null
+              ? parseDownloadRenditionSelection(video.renditionSelection)
+              : null;
+          if (automaticMusicRendition
+              case (
+                container: final priorContainer?,
+                audioTrackId: null,
+                quality: _
+              )) {
+            for (final format in admitted) {
+              if (format.audioTrack != null ||
+                  DownloadContainer.forAudio(format) != priorContainer) {
+                continue;
+              }
+              final part = mediaPart(format, audioPath);
+              if (maximumBytes != null && (part.size ?? 0) > maximumBytes) {
+                continue;
+              }
+              final bytes = await compatibleDownloadBytes(audioPath,
+                  identity: part.identity,
+                  expectedSize: part.size,
+                  maximumBytes: maximumBytes);
+              checkCurrent();
+              if (bytes == 0) continue;
+              stagedAudio = format;
+              break;
+            }
+          }
+          // A locked null track ID represents the unlabelled selection.
+          final lockedUnlabelled =
+              (video.storeAsMusic && previous != null && trackId == null) ||
+                  stagedAudio != null;
+          final musicTrack =
+              video.storeAsMusic && trackId == null && !lockedUnlabelled
+                  ? collectAudioStreamSources(
+                      vid,
+                      (url) => downloadMediaUrl(url, server,
+                          admitsCompanion: canUseCompanion),
+                      music: true)
+                  : null;
           DownloadFormats availableFormats(Set<String> unavailable) =>
-              DownloadFormats(admitted,
-                  audioTrackId: trackId,
-                  musicQuality:
-                      video.storeAsMusic ? video.musicPolicy?.quality : null,
-                  unavailableAudioItags: unavailable);
+              musicTrack == null
+                  ? DownloadFormats(admitted,
+                      audioTrackId: trackId,
+                      musicQuality: video.storeAsMusic
+                          ? video.musicPolicy?.quality
+                          : null,
+                      unavailableAudioItags: unavailable)
+                  : DownloadFormats.musicTrack(musicTrack.adaptive.values,
+                      musicQuality: video.musicPolicy?.quality,
+                      unavailableAudioItags: unavailable);
           final formats = availableFormats(unavailableAudioItags);
           // A saved document already has a container. Old jobs saved WebM.
           final savedContainer = video.container ??
@@ -1705,25 +1785,39 @@ class DownloadManagerCubit extends Cubit<DownloadManagerState> {
               : formats.videoFor(previous?.quality ?? video.quality,
                   container: savedContainer,
                   exactOnly: changedInstance || lockedRendition != null);
-          final automaticAudio =
-              video.audioOnly && video.quality == highestAudioDownloadQuality
+          final reusableAudio =
+              unavailableAudioItags.contains(stagedAudio?.itag)
+                  ? null
+                  : stagedAudio;
+          final automaticAudio = reusableAudio != null
+              ? DownloadContainer.forAudio(reusableAudio)
+              : video.audioOnly && video.quality == highestAudioDownloadQuality
                   ? formats.preferredBitrateAudioContainer
                   : formats.audioContainer;
           final acceptsDefaultMp4 = video.audioOnly &&
               trackId == null &&
               (savedContainer == null ||
                   savedContainer == DownloadContainer.mp4);
-          final combinedAudio = acceptsDefaultMp4 && automaticAudio == null
-              ? progressiveDownloadAudio(vid, server,
-                  admitsCompanion: canUseCompanion)
+          final progressive = acceptsDefaultMp4
+              ? progressiveDownloadAudio(
+                  lockedUnlabelled
+                      ? vid.copyWith(
+                          formatStreams: vid.formatStreams
+                              ?.where((stream) => stream.audioTrack == null)
+                              .toList())
+                      : vid,
+                  server,
+                  admitsCompanion: canUseCompanion,
+                  musicTrackUrls: musicTrack?.combined)
               : null;
-          final container = savedContainer ??
+          final adaptiveContainer = savedContainer ??
               (selectedVideo == null
-                  ? (combinedAudio == null
-                      ? automaticAudio
-                      : DownloadContainer.mp4)
+                  ? automaticAudio
                   : DownloadContainer.forVideo(selectedVideo));
-          final audio = formats.audioFor(container);
+          final audio = reusableAudio ?? formats.audioFor(adaptiveContainer);
+          final combinedAudio = audio == null ? progressive : null;
+          final container =
+              combinedAudio == null ? adaptiveContainer : DownloadContainer.mp4;
           if (container == null ||
               (audio == null && combinedAudio == null) ||
               (!video.audioOnly && selectedVideo == null)) {
@@ -1793,34 +1887,9 @@ class DownloadManagerCubit extends Cubit<DownloadManagerState> {
           // second extractor may offer a different compatible container.
           final outputVideo = video.copyWith(container: container);
           final mediaPath = await outputVideo.downloadPath;
-          final staging = await video.stagingPath;
-          final audioPath = '$staging.audio.part';
           final videoPath = '$staging.video.part';
           final captionPath = '$staging.caption.vtt';
           final chapterPath = '$staging.chapters.ffmetadata';
-          ({int? size, String path, String url, String identity}) mediaPart(
-              AdaptiveFormat format, String path) {
-            final size = int.tryParse(format.clen);
-            final rendition =
-                RenditionIdentity.fromSelection(vid, format, server);
-            // Without immutable rendition proof, a refreshed URL (even on
-            // the same backend) must begin a new file.
-            final identity = rendition == null
-                ? const Uuid().v4()
-                : jsonEncode([
-                    video.profileId,
-                    server.accountId,
-                    Uri.parse(server.url).origin,
-                    video.videoId,
-                    rendition.toJson()
-                  ]);
-            return (
-              size: size != null && size > 0 ? size : null,
-              path: path,
-              url: mediaUrls[format]!,
-              identity: identity,
-            );
-          }
 
           final parts = [
             if (combinedAudio != null)
@@ -1949,12 +2018,9 @@ class DownloadManagerCubit extends Cubit<DownloadManagerState> {
                   ? remaining.audioContainer != null
                   : remaining.audioFor(savedContainer) != null;
               return hasAdaptive ||
-                  (acceptsDefaultMp4 &&
-                      audio.audioTrack?.audioIsDefault != false &&
-                      remaining.audioContainer == null &&
-                      progressiveDownloadAudio(vid, server,
-                              admitsCompanion: canUseCompanion) !=
-                          null);
+                  (progressive != null &&
+                      (musicTrack != null ||
+                          audio.audioTrack?.audioIsDefault != false));
             };
           }
           for (var step = 0; step < parts.length; step++) {

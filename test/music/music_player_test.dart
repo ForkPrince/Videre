@@ -72,6 +72,9 @@ import 'package:clipious/player/models/media_event.dart';
 import 'package:clipious/player/models/music_selection_feedback.dart';
 import 'package:clipious/player/models/music_audio_quality.dart';
 import 'package:clipious/player/models/playback_queue.dart';
+import 'package:clipious/player/models/playback_instance_fallback.dart';
+import 'package:clipious/player/models/playback_recovery.dart';
+import 'package:clipious/player/models/recording_playback_failure.dart';
 import 'package:clipious/player/states/audio_player.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/player/views/components/expanded_player.dart';
@@ -87,6 +90,7 @@ import 'package:clipious/settings/models/theme_palette.dart';
 import 'package:clipious/settings/models/db/settings.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/video_filter.dart';
+import 'package:clipious/settings/views/screens/instances.dart';
 import 'package:clipious/utils/models/image_object.dart';
 import 'package:clipious/utils/motion.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
@@ -370,6 +374,7 @@ class _Player extends TestPlayerCubit {
   Future<void>? localQueueStartup;
   final offlineSelections = <List<DownloadedVideo>>[];
   final musicPlayRequests = <List<Video>>[];
+  List<(Server, int)>? instanceSelections;
   Object? playlistError;
   PlaylistReference? sourcePlaylist;
   String? queueTitle;
@@ -381,6 +386,17 @@ class _Player extends TestPlayerCubit {
   Duration? sleepRemainingOverride;
 
   _Player(super.initialState, super.settings);
+
+  @override
+  Future<void> selectPlaybackInstance(Server choice,
+      {required int expectedGeneration}) async {
+    final selections = instanceSelections;
+    if (selections == null) {
+      return super.selectPlaybackInstance(choice,
+          expectedGeneration: expectedGeneration);
+    }
+    selections.add((choice, expectedGeneration));
+  }
 
   @override
   Duration? get sleepRemaining =>
@@ -1000,6 +1016,87 @@ void main() {
     expect(find.text(locals.playbackSeparateMediaHost), findsNothing);
     expect(find.text(locals.musicPlaybackError), findsOneWidget);
     expect(find.text(locals.playbackBackupInstance), findsNothing);
+  });
+
+  for (final compact in [false, true]) {
+    testWidgets(
+        'failed Music selection opens Instances without replay (compact=$compact)',
+        (tester) async {
+      const primary = Server(id: 'primary', url: 'https://primary.example');
+      await tester.runAsync(() async {
+        await db.upsertServer(primary);
+        await db.useServer(primary);
+      });
+      await pump(tester, child: MusicSelectionNotice(compact: compact));
+      final occurrence = player.musicQueueSelectionOccurrence(next);
+      var attempts = 0;
+      await player.selectMusicOccurrence(occurrence, (_) async {
+        attempts++;
+        throw StateError('No failure evidence');
+      });
+      final failure = player.musicSelectionFeedback.value!;
+      expect(failure.failed, isTrue);
+      expect(failure.failure, isNull);
+      final mounted = player.state.currentlyPlaying;
+      final queue = player.state.playQueue.toList();
+      await tester.pump();
+
+      expect(find.text('Could not play Next.'), findsOneWidget);
+      final action =
+          compact ? find.byTooltip('Instances') : find.text('Instances');
+      expect(action, findsOneWidget);
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+
+      final page = tester.widget<InstancesScreen>(find.byType(InstancesScreen));
+      expect(page.activity, InstanceActivity.music);
+      expect(attempts, 1);
+      expect(player.state.currentlyPlaying, same(mounted));
+      expect(player.state.playQueue, queue);
+      expect(player.musicSelectionFeedback.value, same(failure));
+      expect((await tester.runAsync(db.getCurrentlySelectedServer))!.accountId,
+          primary.accountId);
+      expect(
+          InstanceActivityPreferences.isConfigured(db, InstanceActivity.music),
+          isFalse);
+    });
+  }
+
+  testWidgets(
+      'online Music decoder failure without a picker can open Instances',
+      (tester) async {
+    await pump(tester);
+    expect(player.canChangePlaybackInstance, isFalse);
+    final failure = RecordingPlaybackFailure(
+        error: StateError('Audio open failed'),
+        instance: null,
+        stage: RecordingFailureStage.audio);
+    player.setEvent(MediaEvent(state: MediaState.error, value: failure));
+    await tester.pumpAndSettle();
+    expect(find.text('Details'), findsOneWidget);
+    expect(find.text('Choose instance'), findsNothing);
+    final action = find.text('Instances');
+    await tester.ensureVisible(action);
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+    expect(
+        tester.widget<InstancesScreen>(find.byType(InstancesScreen)).activity,
+        InstanceActivity.music);
+    expect(player.state.currentlyPlaying, song);
+    expect(player.recordingPlaybackFailure, same(failure));
+  });
+
+  testWidgets('local Music selection failures omit Instances', (tester) async {
+    await pump(tester, child: const MusicSelectionNotice(compact: true));
+    final downloaded = next.copyWith(downloadPlaybackOnly: true);
+    final occurrence = player.musicQueueSelectionOccurrence(downloaded);
+    await player.selectMusicOccurrence(
+        occurrence, (_) async => throw StateError('Local file unavailable'));
+    await tester.pump();
+    expect(find.text('Could not play Next.'), findsOneWidget);
+    expect(find.byTooltip('Retry'), findsOneWidget);
+    expect(find.byTooltip('Instances'), findsNothing);
+    expect(find.text('Instances'), findsNothing);
   });
 
   Future<void> openBackupEditor(WidgetTester tester) async {
@@ -5315,12 +5412,129 @@ void main() {
     expect(lyrics.hitTestable(), findsOneWidget);
     expect(find.byTooltip('Lyrics'), findsOneWidget);
     expect(find.byTooltip('Reload playback').hitTestable(), findsOneWidget);
-    expect(find.byTooltip('Switch instance').hitTestable(), findsOneWidget);
+    expect(find.byKey(const ValueKey('music-instance-quick')).hitTestable(),
+        findsOneWidget);
     await tester.tap(lyrics);
     await tester.pumpAndSettle();
     expect(find.text('Enable LRCLIB lyrics?'), findsOneWidget);
     await pressAndroidBack(tester);
     expect(tester.takeException(), isNull);
+  });
+
+  for (final television in [false, true]) {
+    testWidgets(
+        'Music quick control selects from the active profile on ${television ? 'TV' : 'phone'}',
+        (tester) async {
+      const primary = Server(url: 'https://music-first.example', name: 'First');
+      const mounted = Server(url: 'https://music-other.example', name: 'Other');
+      final preference = InstanceActivityPreference(
+          primaryChoice: InstanceActivityPreferences.choiceId(primary));
+      final route = (await tester.runAsync(() async {
+        await db.upsertServer(primary);
+        await db.upsertServer(mounted);
+        await db.useServer(primary);
+        await InstanceActivityPreferences.save(
+            db, InstanceActivity.music, preference);
+        final guest = await db.createProfile('Other listener');
+        final guestOwner = db.forProfile(guest.id);
+        await guestOwner.upsertServer(Server(
+            profileId: guest.id,
+            url: 'https://guest.example',
+            name: 'Guest account'));
+        await PlaybackInstanceFallback.saveSharing(guestOwner, true);
+        return ActivityInstanceRoute.forPlaybackChoice(
+            db, InstanceActivity.music, mounted);
+      }))!;
+      final active = song.copyWith(
+          isListed: true,
+          playbackConnection:
+              BackendPlayback(route.primary, activityRoute: route));
+      final requested = player.instanceSelections = [];
+      await player.seed(player.state
+          .copyWith(currentlyPlaying: active, videos: [active, next]));
+      await pump(tester,
+          size: television ? const Size(960, 640) : const Size(390, 844),
+          child: MusicPlayer(television: television));
+
+      final quick = find.byKey(const ValueKey('music-instance-quick'));
+      final label =
+          find.descendant(of: quick, matching: find.text('Instance: Other'));
+      await tester.ensureVisible(quick);
+      await tester.pump();
+      expect(label.hitTestable(), findsOneWidget);
+
+      Future<void> open() async {
+        if (television) {
+          final focus = Focus.of(tester.element(label));
+          focus.requestFocus();
+          await tester.pump();
+          expect(focus.hasPrimaryFocus, isTrue);
+          await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        } else {
+          await tester.tap(quick);
+        }
+        await tester.pumpAndSettle();
+      }
+
+      await open();
+      final current =
+          find.widgetWithText(ListTile, 'Other · https://music-other.example');
+      final first =
+          find.widgetWithText(ListTile, 'First · https://music-first.example');
+      expect(tester.widget<ListTile>(current).selected, isTrue);
+      expect(find.textContaining('Guest account'), findsNothing);
+      if (television) {
+        final focus = Focus.of(
+            tester.element(find.text('First · https://music-first.example')));
+        focus.requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      } else {
+        await tester.tap(first);
+      }
+      await tester.pumpAndSettle();
+      expect(requested.single.$1.accountId, primary.accountId);
+      expect(requested.single.$2, player.playbackInstanceChoiceGeneration);
+      expect(player.musicPlayRequests, isEmpty);
+      expect(player.state.currentQueueId, song.videoId);
+      expect(player.state.playQueue, [next.videoId]);
+      expect(player.state.position, const Duration(seconds: 30));
+      expect((await tester.runAsync(db.getCurrentlySelectedServer))?.accountId,
+          primary.accountId);
+      expect(
+          InstanceActivityPreferences.preference(db, InstanceActivity.music)
+              .primaryChoice,
+          preference.primaryChoice);
+
+      await open();
+      player.prepareForInstanceSwitch();
+      await tester.pump();
+      await tester.tap(first);
+      await tester.pumpAndSettle();
+      expect(requested, hasLength(1));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('Music quick control explains local playback without switching',
+      (tester) async {
+    final tracks = await seedDeviceQueue(tester);
+    await pump(tester);
+    final quick = find.byKey(const ValueKey('music-instance-quick'));
+    const reason = 'Playing from a file on this device.';
+    expect(find.descendant(of: quick, matching: find.text('On this device')),
+        findsOneWidget);
+    expect(find.descendant(of: quick, matching: find.byTooltip(reason)),
+        findsOneWidget);
+    await tap(tester, 'music-instance-quick');
+    await tester.pumpAndSettle();
+    expect(
+        find.descendant(
+            of: find.byType(AlertDialog), matching: find.text(reason)),
+        findsOneWidget);
+    expect(player.state.currentQueueId, tracks.first.playbackId);
+    expect(player.musicPlayRequests, isEmpty);
+    await pressAndroidBack(tester);
   });
 
   testWidgets('pinned phone controls work independently with large text',

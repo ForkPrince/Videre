@@ -25,6 +25,7 @@ import 'package:clipious/search/models/search_type.dart';
 import 'package:clipious/settings/models/db/settings.dart';
 import 'package:clipious/settings/models/db/video_filter.dart';
 import 'package:clipious/settings/models/errors/cannot_add_server_error.dart';
+import 'package:clipious/settings/models/errors/instance_connection_probe_failure.dart';
 import 'package:clipious/settings/models/errors/invidious_service_error.dart';
 import 'package:clipious/settings/models/errors/missing_software_key.dart';
 import 'package:clipious/utils/request_cookies.dart';
@@ -65,6 +66,7 @@ import 'network/native_proxy_http_client.dart';
 import 'network/network_proxy.dart';
 import 'network/origin_scoped_http_client.dart';
 import 'network/gateway_context.dart';
+import 'network/gateway_http_client.dart';
 import 'network/gateway_session_bridge.dart';
 import 'network/nerdvpn_access.dart';
 import 'network/youtube_privacy.dart';
@@ -132,6 +134,33 @@ enum _MetadataRetry { sameRoute, preferAlternate, none }
 
 typedef _VideoMetadata = ({Video video, int httpStatus, bool authorVerified});
 
+typedef _SubscriptionScope = ({
+  IDbClient database,
+  String profile,
+  int session,
+  int revision,
+  String? preference,
+  int proxyRevision,
+  Server server,
+});
+
+typedef _SubscriptionRoute = ({
+  IDbClient owner,
+  _SubscriptionScope scope,
+  bool Function() current,
+  Future<void> Function(Server) check,
+});
+
+typedef _SubscriptionList = ({List<Subscription> entries, Set<String> ids});
+
+class _SubscriptionRead {
+  final _SubscriptionScope scope;
+  final superseded = Completer<_SubscriptionList?>();
+  late final Future<_SubscriptionList?> result;
+
+  _SubscriptionRead(this.scope);
+}
+
 class _InteractiveVideoRequest {
   final observers = <VideoLoadObserver>{};
   late final Future<_VideoMetadata> result;
@@ -184,6 +213,16 @@ class Service {
   ),
       _InteractiveVideoRequest>{};
   final _browseCache = <String, ({DateTime expires, Response response})>{};
+  static final _subscriptionRevalidationRequired = RegExp(
+      r'(?:^|,)\s*(?:no-cache\b|max-age\s*=\s*"?0+"?\s*(?=,|$))',
+      caseSensitive: false);
+  _SubscriptionRead? _subscriptionRead;
+  ({
+    _SubscriptionScope scope,
+    DateTime expires,
+    _SubscriptionList list
+  })? _subscriptionMembership;
+  int _subscriptionWriteRevision = 0;
   static final _shortPreviewVideoId = RegExp(r'^[A-Za-z0-9_-]{11}$');
   static const _shortPreviewConcurrency = 3;
   static const _shortPreviewCacheSize = 192;
@@ -261,6 +300,7 @@ class Service {
     _getRequests.clear();
     _interactiveVideoRequests.clear();
     _browseCache.clear();
+    _clearSubscriptionReads();
     _shortPreviewDurations.clear();
   }
 
@@ -941,6 +981,89 @@ class Service {
       onCacheableResponse();
     }
     return video;
+  }
+
+  /// A playlist row may omit visibility while still remembering exactly
+  /// which account returned it. Request just enough metadata on that account
+  /// to allow public routing. Any inconclusive response leaves it bound.
+  Future<Video> verifyPlaylistMemberVisibility(Video video,
+      {required bool Function() isCurrent}) async {
+    final source = video.watchSource;
+    if (source?.isProvisionalPlaylistOrigin != true ||
+        video.hasRestrictedWatchVisibility ||
+        video.downloadPlaybackOnly ||
+        video.explicitMusicDownload != null ||
+        _recordingId.stringMatch(video.videoId) != video.videoId ||
+        !isCurrent()) {
+      return video;
+    }
+    final owner = db;
+    final account = source!.resolve(owner);
+    if (account == null || _recordingCooldown(account) != null) return video;
+    final origin = Uri.tryParse(account.url);
+    if (origin == null ||
+        !const {'http', 'https'}.contains(origin.scheme) ||
+        origin.host.isEmpty ||
+        origin.userInfo.isNotEmpty ||
+        origin.hasQuery ||
+        origin.hasFragment ||
+        isOfficialYoutubeUrl(origin)) {
+      return video;
+    }
+    final revision = _sessionRevision;
+    final proxy = NetworkProxy.instance;
+    final proxyRevision = proxy.revision;
+    final connection = BackendPlayback(account);
+    bool current() {
+      if (!isCurrent() ||
+          !identical(owner, db) ||
+          _sessionRevision != revision ||
+          proxy.isChanging ||
+          proxy.revision != proxyRevision) {
+        return false;
+      }
+      final live = source.resolve(owner);
+      return live != null &&
+          live.gatewayEnabled == account.gatewayEnabled &&
+          connection.matchesConnection(live);
+    }
+
+    if (!current()) return video;
+    try {
+      final request = await _buildRequest(urlGetVideo,
+          serverOverride: account,
+          migrateNerdVpnKey: false,
+          pathParams: {':id': video.videoId},
+          query: const {'fields': 'videoId,isListed,title,paid,premium'});
+      if (!current() || request.uri.origin != origin.origin) return video;
+      final probe = Request('GET', request.uri)
+        ..followRedirects = false
+        ..headers.addAll(request.headers)
+        ..headers[HttpHeaders.cacheControlHeader] = 'no-cache';
+      final response = await _sameOriginClient
+          .send(probe)
+          .then(Response.fromStream)
+          .timeout(const Duration(seconds: 10));
+      if (!current() ||
+          response.request != null && response.request!.url != request.uri) {
+        return video;
+      }
+      final proof = _decodeVideoMetadata(response).video;
+      if (proof.videoId != video.videoId) return video;
+      if (proof.hasRestrictedWatchVisibility) {
+        return video.copyWith(isListed: false, watchSource: source.asBound());
+      }
+      return proof.canRoutePublicly
+          ? video.copyWith(isListed: true, watchSource: null)
+          : video;
+    } on InvidiousServiceError catch (error) {
+      if (current() && const {429, 503}.contains(error.statusCode)) {
+        _rememberRecordingCooldown(account, error);
+      }
+      return video;
+    } catch (_) {
+      return video;
+    }
   }
 
   Future<Video> getVideo(String videoId,
@@ -1655,7 +1778,8 @@ class Service {
   /// preference. Instances may still choose a different extraction backend.
   Future<Video?> retryVideoBackend(Video video,
       {required bool Function() isCurrent,
-      void Function(BackendPlayback request)? onRetry}) async {
+      void Function(BackendPlayback request)? onRetry,
+      MissingMusicPlaybackRecovery? missingMusic}) async {
     var playback = video.backendPlayback;
     final database = db;
     final revision = _sessionRevision;
@@ -1685,13 +1809,24 @@ class Service {
                   : _MetadataRetry.sameRoute,
               beforeRequest: () => _requirePlaybackRoute(next, active));
         } catch (error) {
-          if (!isBackendRetryable(error)) rethrow;
+          final missing =
+              missingMusic != null && isUnavailableMusicVideo(error);
+          if (missingMusic != null && !missing) {
+            missingMusic.hasUnconfirmedRoute = true;
+          }
+          if (!missing && !isBackendRetryable(error)) rethrow;
           if (!active() ||
               !await _playbackRouteIsCurrent(next, database) ||
               !active()) {
+            missingMusic?.hasUnconfirmedRoute = true;
             return null;
           }
+          if (missing) continue;
           next.recordFailure(error);
+          // An outage on the last Music backend does not establish that the
+          // recording is missing there. Preserve the metadata error for the
+          // decoder so it can try a saved instance or report the outage.
+          if (video.musicMetadata != null && !next.canRetry) rethrow;
           continue;
         }
         if (!active() || !await _playbackRouteIsCurrent(next, database)) {
@@ -1713,6 +1848,7 @@ class Service {
         _recordPlayableBackend(next, processed);
         return _preservePlaybackVisibility(processed, video);
       }
+      missingMusic?.hasUnconfirmedRoute = true;
       return null;
     } finally {
       original.releaseRecovery();
@@ -1801,15 +1937,18 @@ class Service {
   /// Opens a fresh source for this recording on the profile's opted-in backup.
   /// Only the playback caller can authorize one attempt after primary recovery.
   Future<Video?> fetchPlaybackInstanceFallback(Video original,
-          {required bool Function() isCurrent}) =>
-      _fetchPlaybackInstanceFallback(original, isCurrent: isCurrent);
+          {required bool Function() isCurrent,
+          MissingMusicPlaybackRecovery? missingMusic}) =>
+      _fetchPlaybackInstanceFallback(original,
+          isCurrent: isCurrent, missingMusic: missingMusic);
 
   static final _recordingId = RegExp(r'^[A-Za-z0-9_-]{11}$');
 
   Future<Video?> _fetchPlaybackInstanceFallback(Video original,
       {required bool Function() isCurrent,
       Server? expectedPrimary,
-      Server? expectedTarget}) async {
+      Server? expectedTarget,
+      MissingMusicPlaybackRecovery? missingMusic}) async {
     final source = original.playbackConnection ?? original.backendPlayback;
     if (!isKnownPublicRecording(original) ||
         source?.manualSelection == true ||
@@ -1824,7 +1963,7 @@ class Service {
         return null;
       }
       return _fetchNextPlaybackInstance(original, source!, isCurrent,
-          expectedTarget: expectedTarget);
+          expectedTarget: expectedTarget, missingMusic: missingMusic);
     }
     if (source?.isInstanceFallback == true) return null;
     final owner = db;
@@ -1896,6 +2035,7 @@ class Service {
           loadObserver: VideoLoadObserver(isCurrent: admitted, onRetry: () {}),
           metadataRetry: _MetadataRetry.none);
     } catch (error) {
+      if (missingMusic != null && !admitted()) return null;
       if (isBackendRetryable(error) && admitted()) {
         backendHealth.recordInstanceStartupFailure(target);
         route.recordDecoderOutcome(owner, success: false);
@@ -1912,7 +2052,8 @@ class Service {
 
   Future<Video?> _fetchNextPlaybackInstance(
       Video original, BackendPlayback source, bool Function() isCurrent,
-      {Server? expectedTarget}) async {
+      {Server? expectedTarget,
+      MissingMusicPlaybackRecovery? missingMusic}) async {
     final plan = source.activityRoute!;
     final owner = db;
     final revision = _sessionRevision;
@@ -1927,7 +2068,13 @@ class Service {
         !plan.acquireInstanceRecovery()) {
       return null;
     }
-    bool available(Server account) => _recordingCooldown(account) == null;
+    bool available(Server account) {
+      final eligible = _recordingCooldown(account) == null;
+      if (!eligible) missingMusic?.hasUnconfirmedRoute = true;
+      return eligible;
+    }
+
+    Object? missingFailure;
     try {
       while (active()) {
         if (expectedTarget == null) {
@@ -1938,7 +2085,17 @@ class Service {
         final target = expectedTarget == null
             ? plan.takeNextBackup(eligible: available)
             : plan.takeNamedBackup(expectedTarget, eligible: available);
-        if (target == null) return null;
+        if (target == null) {
+          if (missingFailure != null &&
+              missingMusic?.hasUnconfirmedRoute == false &&
+              active() &&
+              source.isAdmitted(owner) &&
+              plan.hasCurrentPreference &&
+              plan.backups.every(plan.accountIsCurrent)) {
+            throw missingFailure;
+          }
+          return null;
+        }
         if (expectedTarget != null &&
             !_sameRecordingConnection(expectedTarget, target)) return null;
         // Shared playback does not authorize editing its saved credentials.
@@ -1949,6 +2106,7 @@ class Service {
         bool admitted() => active() && route.isAdmitted(owner);
         if (!active()) return null;
         if (!admitted()) {
+          missingMusic?.hasUnconfirmedRoute = true;
           if (expectedTarget != null) return null;
           continue;
         }
@@ -1964,14 +2122,21 @@ class Service {
               metadataRetry: _MetadataRetry.none);
         } catch (error) {
           if (expectedTarget == null && error is RecordingRetryCooldown) {
+            missingMusic?.hasUnconfirmedRoute = true;
             plan.releaseUndispatchedBackup();
             continue;
           }
           if (!active()) return null;
           if (!admitted()) {
+            missingMusic?.hasUnconfirmedRoute = true;
             if (expectedTarget != null) return null;
             continue;
           }
+          if (missingMusic != null && isUnavailableMusicVideo(error)) {
+            missingFailure = error;
+            continue;
+          }
+          missingMusic?.hasUnconfirmedRoute = true;
           if (!isPlaybackMetadataRetryable(error)) rethrow;
           backendHealth.recordInstanceStartupFailure(target);
           route.recordDecoderOutcome(owner, success: false);
@@ -1979,6 +2144,7 @@ class Service {
           continue;
         }
         if (!admitted()) {
+          missingMusic?.hasUnconfirmedRoute = true;
           if (expectedTarget != null) return null;
           continue;
         }
@@ -1987,6 +2153,7 @@ class Service {
           return null;
         }
         if (loaded.isUpcoming == true) {
+          missingMusic?.hasUnconfirmedRoute = true;
           // This instance cannot play the known public recording yet.
           if (expectedTarget != null) return null;
           continue;
@@ -2289,7 +2456,7 @@ class Service {
               (error.retryAfter ?? Duration.zero) > Duration.zero ||
               const {401, 403, 429}.contains(error.statusCode)));
 
-  Future<void> _cancelCaptionRead(Future<void> Function() cancel) async {
+  Future<void> _cancelResponseRead(Future<void> Function() cancel) async {
     try {
       await cancel();
     } catch (_) {
@@ -2319,7 +2486,7 @@ class Service {
       if (expired || refused || sharedPlaybackCurrent?.call() == false) {
         // A refusal or a response whose headers arrived after the deadline
         // never needs its body. Do not wait for stream cleanup to finish.
-        unawaited(_cancelCaptionRead(() => response.stream
+        unawaited(_cancelResponseRead(() => response.stream
             .listen(null, onError: (Object _, StackTrace __) {})
             .cancel()));
         _checkCaptionScope(sharedPlaybackCurrent);
@@ -2346,14 +2513,14 @@ class Service {
             request: response.request, headers: response.headers);
       } finally {
         activeBody = null;
-        unawaited(_cancelCaptionRead(body.cancel));
+        unawaited(_cancelResponseRead(body.cancel));
       }
     }
 
     return read().timeout(timeout, onTimeout: () {
       expired = true;
       final body = activeBody;
-      if (body != null) unawaited(_cancelCaptionRead(body.cancel));
+      if (body != null) unawaited(_cancelResponseRead(body.cancel));
       throw TimeoutException('Caption request expired', timeout);
     });
   }
@@ -3304,6 +3471,175 @@ class Service {
     }
   }
 
+  /// Checks the instance's stats and the requested video's metadata on the
+  /// same account. A probe performs fresh reads without playback side effects.
+  Future<void> probeInstanceConnection(Server server,
+      {required String videoId,
+      required bool Function() isCurrent,
+      String? proposedNerdVpnKey,
+      int? expectedNerdVpnRevision}) async {
+    final database = db;
+    final revision = _sessionRevision;
+    final network = NetworkProxy.instance;
+    final proxyRevision = network.revision;
+    final keyOnly =
+        proposedNerdVpnKey != null || expectedNerdVpnRevision != null;
+    var keyRevision = expectedNerdVpnRevision;
+    void check() {
+      if (!isCurrent() ||
+          !identical(db, database) ||
+          database.profileId != server.profileId ||
+          revision != _sessionRevision ||
+          network.isChanging ||
+          proxyRevision != network.revision) {
+        throw const InstanceConnectionProbeCancelled();
+      }
+    }
+
+    Future<Response> read(
+        Server requestServer, Uri uri, Map<String, String>? headers) async {
+      final request = Request('GET', uri)..followRedirects = false;
+      request.headers.addAll(headers ?? const {});
+      request.headers.putIfAbsent('Accept', () => 'application/json');
+      request.headers['Cache-Control'] = 'no-cache';
+      var expired = false;
+      StreamIterator<List<int>>? activeBody;
+      void checkRequest() {
+        check();
+        if (expired) throw TimeoutException('Request expired.');
+      }
+
+      Future<Response> send() async {
+        const maxBodyBytes = 4 * 1024 * 1024;
+        final response = await httpClient.send(request);
+        try {
+          checkRequest();
+        } catch (_) {
+          unawaited(_cancelResponseRead(() => response.stream
+              .listen(null, onError: (Object _, StackTrace __) {})
+              .cancel()));
+          rethrow;
+        }
+        final body = activeBody = StreamIterator(response.stream);
+        final bytes = BytesBuilder(copy: false);
+        try {
+          while (await body.moveNext()) {
+            checkRequest();
+            if (body.current.length > maxBodyBytes - bytes.length) {
+              throw InvidiousServiceError('The response was too large.',
+                  statusCode: response.statusCode,
+                  retryAfter: _retryAfter(response),
+                  responseWasHtml: response.headers['content-type']
+                          ?.toLowerCase()
+                          .contains('html') ==
+                      true);
+            }
+            bytes.add(body.current);
+          }
+          checkRequest();
+          return Response.bytes(bytes.takeBytes(), response.statusCode,
+              request: request, headers: response.headers);
+        } finally {
+          activeBody = null;
+          unawaited(_cancelResponseRead(body.cancel));
+        }
+      }
+
+      checkRequest();
+      final response = await GatewayHttpClient.withConnectionProbe(
+          requestServer, uri, send,
+          checkCurrent: checkRequest,
+          keyOnly: keyOnly,
+          proposedNerdVpnKey: proposedNerdVpnKey,
+          checkNerdVpnRevision: (revision) {
+        if (keyRevision != null && keyRevision != revision) {
+          throw const InstanceConnectionProbeCancelled();
+        }
+        keyRevision = revision;
+      }).timeout(const Duration(seconds: 15), onTimeout: () {
+        expired = true;
+        final body = activeBody;
+        if (body != null) unawaited(_cancelResponseRead(body.cancel));
+        throw TimeoutException('Request expired.');
+      });
+      checkRequest();
+      return response;
+    }
+
+    var stage = InstanceConnectionProbeStage.stats;
+    Response? lastResponse;
+    try {
+      check();
+      if (proposedNerdVpnKey != null &&
+          !NerdVpnAccess.isValidKey(proposedNerdVpnKey)) {
+        throw ArgumentError('Invalid NerdVPN API key.');
+      }
+      if (isNerdVpnOnionUrl(server.url) && !network.config.enabled) {
+        throw const NerdVpnAccessRequired('proxyRequired');
+      }
+      var requestServer = server;
+      if (keyOnly) {
+        // Test the key independently of any existing WebView or Basic Auth
+        // login. Rebuild the selected backend cookie without its co-cookies.
+        requestServer = server.copyWith(customHeaders: {
+          if (proposedNerdVpnKey == null && expectedNerdVpnRevision == 0)
+            for (final entry in server.customHeaders.entries)
+              if (NerdVpnAccess.isKeyHeader(entry.key) &&
+                  NerdVpnAccess.isValidKey(entry.value))
+                entry.key: entry.value,
+        });
+        final selector = server.backendSelector;
+        final selected = selector?.selectedValue(server);
+        if (selector != null &&
+            (selector.cookieName == 'COMPANION_ID' ||
+                selector.preferenceField == 'current_companion') &&
+            selector.labelFor(selected) != null) {
+          requestServer = selector.withSelection(requestServer, selected);
+        }
+      }
+      final base = server.url.replaceFirst(RegExp(r'/+$'), '');
+      final statsUri = Uri.parse('$base$urlStats');
+      final stats = await read(
+          requestServer, statsUri, requestServer.headersForUrl('$statsUri'));
+      lastResponse = stats;
+      if (!_isInvidiousStatistics(_handleResponse(stats, logRoute: urlStats))) {
+        throw InvidiousServiceError('Invalid Invidious statistics.',
+            statusCode: stats.statusCode);
+      }
+
+      stage = InstanceConnectionProbeStage.videoMetadata;
+      lastResponse = null;
+      final request = await _buildRequest(urlGetVideo,
+          pathParams: {':id': Uri.encodeComponent(videoId)},
+          migrateNerdVpnKey: false,
+          serverOverride: requestServer);
+      final response = await read(requestServer, request.uri, request.headers);
+      lastResponse = response;
+      if (_decodeVideoMetadata(response).video.videoId != videoId) {
+        throw InvidiousServiceError('The instance returned a different video.',
+            statusCode: response.statusCode);
+      }
+    } on InstanceConnectionProbeCancelled {
+      rethrow;
+    } catch (error) {
+      check();
+      if (error is NerdVpnAccessRequired && error.state == 'superseded') {
+        throw const InstanceConnectionProbeCancelled();
+      }
+      throw InstanceConnectionProbeFailure(
+          stage,
+          error is FormatException && lastResponse != null
+              ? InvidiousServiceError('The instance returned invalid data.',
+                  statusCode: lastResponse.statusCode)
+              : error);
+    }
+  }
+
+  bool _isInvidiousStatistics(Object? value) =>
+      value is Map<String, dynamic> &&
+      value['software'] is Map &&
+      value['software']['name'] == 'invidious';
+
   Future<void> validateServer(
       String serverUrl, Map<String, String>? headers) async {
     try {
@@ -3321,7 +3657,7 @@ class Service {
             statusCode: response.statusCode);
       }
 
-      if (json['software'] is Map && json['software']['name'] == 'invidious') {
+      if (_isInvidiousStatistics(json)) {
         return;
       } else {
         throw MissingSoftwareKeyError(jsonEncode(json));
@@ -3434,11 +3770,94 @@ class Service {
     }
   }
 
-  Future<NerdVpnAccessStatus> checkNerdVpnAccess(Server server) async {
+  Future<({NerdVpnAccessStatus status, bool verified})> checkNerdVpnAccess(
+      Server server,
+      {required bool Function() isCurrent}) async {
+    final current = _nerdVpnProbeGuard(isCurrent);
+    _requireCurrentNerdVpnProbe(current);
     server = await _migrateNerdVpnKey(server);
-    final status = await NerdVpnAccess.instance.check(server);
-    if (status.ready) await syncAccountHistory(server, force: true);
-    return status;
+    final access = NerdVpnAccess.instance;
+    var status = await access.status(server);
+    _requireCurrentNerdVpnProbe(current);
+    if (!status.hasKey) {
+      status = await access.check(server);
+      _requireCurrentNerdVpnProbe(current);
+    }
+    var verified = false;
+    if (status.hasKey && status.retryAt?.isAfter(_now()) != true) {
+      await _verifyNerdVpnKey(server, status, current);
+      status = await access.markKeyChecked(server, status);
+      verified = status.ready;
+    }
+    _requireCurrentNerdVpnProbe(current);
+    if (status.ready && hasHistoryAccount(server)) {
+      await syncAccountHistory(server, force: true);
+      _requireCurrentNerdVpnProbe(current);
+    }
+    return (status: status, verified: verified);
+  }
+
+  Future<void> replaceNerdVpnKey(Server server, String key,
+      {required bool Function() isCurrent,
+      required Future<void> Function(Future<void> Function() commit)
+          withAccountChange}) async {
+    if (!NerdVpnAccess.isValidKey(key)) {
+      throw const FormatException('Enter the complete NerdVPN API key.');
+    }
+    final current = _nerdVpnProbeGuard(isCurrent);
+    _requireCurrentNerdVpnProbe(current);
+    final access = NerdVpnAccess.instance;
+    final initial = await access.status(server);
+    _requireCurrentNerdVpnProbe(current);
+    if (initial.retryAt?.isAfter(_now()) == true) {
+      throw NerdVpnAccessRequired(initial.state, retryAt: initial.retryAt);
+    }
+    await _verifyNerdVpnKey(server, initial, current, proposedKey: key.trim());
+    await withAccountChange(() async {
+      _requireCurrentNerdVpnProbe(current);
+      final status = await access.replaceKey(server, key, initial);
+      if (!status.ready) throw NerdVpnAccessRequired(status.state);
+      _requireCurrentNerdVpnProbe(current);
+    });
+  }
+
+  bool Function() _nerdVpnProbeGuard(bool Function() isCurrent) {
+    final database = db;
+    final sessionRevision = _sessionRevision;
+    final proxy = NetworkProxy.instance;
+    final proxyRevision = proxy.revision;
+    return () =>
+        identical(db, database) &&
+        _sessionRevision == sessionRevision &&
+        !proxy.isChanging &&
+        proxy.revision == proxyRevision &&
+        isCurrent();
+  }
+
+  void _requireCurrentNerdVpnProbe(bool Function() isCurrent) {
+    if (!isCurrent()) throw const InstanceConnectionProbeCancelled();
+  }
+
+  Future<void> _verifyNerdVpnKey(
+      Server server, NerdVpnAccessStatus initial, bool Function() isCurrent,
+      {String? proposedKey}) async {
+    try {
+      await probeInstanceConnection(server,
+          videoId: setupSampleVideoId,
+          proposedNerdVpnKey: proposedKey,
+          expectedNerdVpnRevision: initial.revision,
+          isCurrent: isCurrent);
+    } on InstanceConnectionProbeFailure {
+      _requireCurrentNerdVpnProbe(isCurrent);
+      final latest = await NerdVpnAccess.instance.status(server);
+      _requireCurrentNerdVpnProbe(isCurrent);
+      if (latest.revision != initial.revision ||
+          latest.authIntent != initial.authIntent) {
+        throw const InstanceConnectionProbeCancelled();
+      }
+      rethrow;
+    }
+    _requireCurrentNerdVpnProbe(isCurrent);
   }
 
   Future<Server> _migrateNerdVpnKey(Server original) async {
@@ -3515,16 +3934,12 @@ class Service {
 
   /// Captures the owning profile and the source preference for one operation.
   /// A later switch cannot silently send an earlier action to another account.
-  Future<
-      ({
-        IDbClient owner,
-        Server server,
-        Future<void> Function(Server) check,
-      })?> _subscriptionRoute() async {
+  Future<_SubscriptionRoute?> _subscriptionRoute() async {
     final database = db;
     final profileId = database.profileId;
     final owner = database.forProfile(profileId);
     final revision = SubscriptionAccount.revision.value;
+    final preference = owner.getSettings(subscriptionAccountSetting)?.value;
     final session = _sessionRevision;
     final proxyRevision = NetworkProxy.instance.revision;
     bool current() =>
@@ -3532,6 +3947,7 @@ class Service {
         database.profileId == profileId &&
         session == _sessionRevision &&
         revision == SubscriptionAccount.revision.value &&
+        preference == owner.getSettings(subscriptionAccountSetting)?.value &&
         !NetworkProxy.instance.isChanging &&
         proxyRevision == NetworkProxy.instance.revision;
 
@@ -3547,9 +3963,25 @@ class Service {
 
     final server = await SubscriptionAccount.resolve(owner);
     if (!current()) throw StateError('The subscription account changed.');
-    if (server == null) return null;
+    if (server == null) {
+      _clearSubscriptionReads();
+      return null;
+    }
     await check(server);
-    return (owner: owner, server: server, check: check);
+    return (
+      owner: owner,
+      scope: (
+        database: database,
+        profile: profileId,
+        session: session,
+        revision: revision,
+        preference: preference,
+        proxyRevision: proxyRevision,
+        server: server,
+      ),
+      current: current,
+      check: check,
+    );
   }
 
   Future<bool> subscribe(String channelId) =>
@@ -3562,33 +3994,146 @@ class Service {
       {required bool subscribe}) async {
     final route = await _subscriptionRoute();
     if (route == null) return false;
+    final server = route.scope.server;
     final req = await buildRequest(urlAddDeleteSubscriptions,
         pathParams: {":ucid": channelId},
         authenticated: true,
-        serverOverride: route.server);
-    await route.check(req.server ?? route.server);
+        serverOverride: server);
+    await route.check(req.server ?? server);
     final response = subscribe
         ? await _sameOriginClient.post(req.uri, headers: req.headers)
         : await _sameOriginClient.delete(req.uri, headers: req.headers);
     handleResponse(response);
+    // A read admitted before the successful write cannot confirm its result.
+    if (route.current()) {
+      _subscriptionWriteRevision++;
+      _clearSubscriptionReads();
+    }
     await invalidateStoredSubscriptionRecommendations(route.owner);
-    await route.check(req.server ?? route.server);
+    await route.check(req.server ?? server);
+    if (!route.current()) throw StateError('The subscription account changed.');
+    final changed = SubscriptionAccount.membershipChanged;
+    changed.value = (
+      profile: route.scope.profile,
+      session: route.scope.session,
+      revision: route.scope.revision,
+      preference: route.scope.preference,
+      accountId: server.accountId,
+      channelId: channelId,
+      change: (changed.value?.change ?? 0) + 1,
+    );
     return true;
   }
 
-  Future<bool> isSubscribedToChannel(String channelId) async =>
-      (await getSubscriptions()).any((entry) => entry.authorId == channelId);
+  Future<bool> isSubscribedToChannel(String channelId) async {
+    final route = await _subscriptionRoute();
+    if (route == null) {
+      throw StateError('The subscription account is unavailable.');
+    }
+    return _readCurrentSubscriptions(route,
+        useSnapshot: true, result: (list) => list.ids.contains(channelId));
+  }
 
   Future<List<Subscription>> getSubscriptions() async {
     final route = await _subscriptionRoute();
     if (route == null) return [];
+    return _readCurrentSubscriptions(route,
+        result: (list) => [
+              for (final entry in list.entries)
+                Subscription(entry.author, entry.authorId),
+            ]);
+  }
+
+  void _clearSubscriptionReads() {
+    _subscriptionRead?.superseded.complete(null);
+    _subscriptionRead = null;
+    _subscriptionMembership = null;
+  }
+
+  Future<T> _readCurrentSubscriptions<T>(
+    _SubscriptionRoute route, {
+    bool useSnapshot = false,
+    required T Function(_SubscriptionList) result,
+  }) async {
+    while (route.current()) {
+      final cached = _subscriptionMembership;
+      if (useSnapshot &&
+          cached != null &&
+          cached.scope == route.scope &&
+          cached.expires.isAfter(_now())) {
+        return result(cached.list);
+      }
+      final revision = _subscriptionWriteRevision;
+      try {
+        final list = await _readSubscriptions(route, revision);
+        if (list != null &&
+            route.current() &&
+            revision == _subscriptionWriteRevision) {
+          return result(list);
+        }
+      } on Object {
+        if (!route.current() || revision == _subscriptionWriteRevision) {
+          rethrow;
+        }
+      }
+      // Share the replacement read after a write, but keep the original owner.
+      await route.check(route.scope.server);
+    }
+    throw StateError('The subscription account changed.');
+  }
+
+  void _checkSubscriptionRead(_SubscriptionRoute route, int revision) {
+    if (!route.current()) throw StateError('The subscription account changed.');
+    if (revision != _subscriptionWriteRevision) {
+      throw StateError('The subscriptions changed during the read.');
+    }
+  }
+
+  Future<_SubscriptionList?> _readSubscriptions(
+      _SubscriptionRoute route, int revision) {
+    final active = _subscriptionRead;
+    if (active != null && active.scope == route.scope) return active.result;
+    _subscriptionMembership = null;
+    final read = _SubscriptionRead(route.scope);
+    _subscriptionRead = read;
+    return read.result = Future.any([
+      read.superseded.future,
+      _fetchSubscriptions(route, read, revision).whenComplete(() {
+        if (identical(_subscriptionRead, read)) _subscriptionRead = null;
+      }),
+    ]);
+  }
+
+  Future<_SubscriptionList> _fetchSubscriptions(
+      _SubscriptionRoute route, _SubscriptionRead read, int revision) async {
+    final server = route.scope.server;
     final req = await buildRequest(urlGetSubscriptions,
-        authenticated: true, serverOverride: route.server);
-    Future<void> check() => route.check(req.server ?? route.server);
+        authenticated: true, serverOverride: server);
+    Future<void> check() async {
+      await route.check(req.server ?? server);
+      _checkSubscriptionRead(route, revision);
+    }
+
     final response = await _get(req, beforeRequest: check);
     await check();
+    _checkSubscriptionRead(route, revision);
     final Iterable result = handleResponse(response);
-    return result.map((entry) => Subscription.fromJson(entry)).toList();
+    final entries =
+        result.map((entry) => Subscription.fromJson(entry)).toList();
+    final list =
+        (entries: entries, ids: {for (final entry in entries) entry.authorId});
+    // Reuse a recent successful snapshot for status checks and share live reads.
+    if (identical(_subscriptionRead, read) &&
+        _mayRetainResponse(response) &&
+        !_subscriptionRevalidationRequired
+            .hasMatch(response.headers['cache-control'] ?? '')) {
+      _subscriptionMembership = (
+        scope: route.scope,
+        expires: _now().add(const Duration(seconds: 15)),
+        list: list,
+      );
+    }
+    return list;
   }
 
   /// Reads the follows of one already-admitted Invidious account. The caller
@@ -4749,7 +5294,7 @@ class Service {
     }
     final origin =
         (video.playbackConnection ?? video.backendPlayback)?.preferredServer;
-    final watchSource = video.watchSource ??
+    final watchSource = video.watchSourceForStorage ??
         (!video.canRoutePublicly && origin != null
             ? WatchVideoAccount.fromServer(origin)
             : null);
@@ -5331,7 +5876,8 @@ class Service {
           page: page,
           saveLastSeen: saveLastSeen,
           serverOverride: serverOverride,
-          enrichResults: enrichResults);
+          enrichResults: enrichResults,
+          markPlaylistOrigins: true);
 
   Future<Playlist> getMusicPlaylistPage(String playlistId, int page,
           Server server, Future<void> Function() beforeRequest,
@@ -5365,7 +5911,8 @@ class Service {
       required bool enrichResults,
       Future<void> Function()? beforeRequest,
       void Function(List<Video>)? onSourceVideos,
-      String? chartRegion}) async {
+      String? chartRegion,
+      bool markPlaylistOrigins = false}) async {
     if (playlistId.startsWith('local:')) {
       return getUserPlaylist(playlistId, serverOverride: serverOverride);
     }
@@ -5445,8 +5992,20 @@ class Service {
     onSourceVideos?.call(playlist.videos);
     final videos =
         await postProcessVideos(playlist.videos, enrichResults: enrichResults);
+    final publicSource = markPlaylistOrigins &&
+        playlist.playlistId == playlistId &&
+        !playlistId.startsWith('IVP') &&
+        playlist.isListed != false &&
+        playlist.type != invidiousPlaylist;
     playlist = playlist.copyWith(
-        videos: videos, removedByFilter: sourceCount - videos.length);
+        videos: publicSource
+            ? videos
+                .map((video) =>
+                    WatchVideoSelection.bindProvisionalPlaylistMember(
+                        video, req.server!))
+                .toList()
+            : videos,
+        removedByFilter: sourceCount - videos.length);
 
     if (saveLastSeen) {
       await fileDb

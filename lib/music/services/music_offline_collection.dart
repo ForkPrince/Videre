@@ -1,7 +1,8 @@
 import 'dart:async';
 
+import 'package:videre_proxy/videre_proxy.dart';
+
 import '../../app/states/app.dart';
-import '../../downloads/models/download_formats.dart';
 import '../../downloads/models/downloaded_video.dart';
 import '../../downloads/services/download_playback_source.dart';
 import '../../downloads/services/download_storage.dart';
@@ -76,18 +77,11 @@ Future<String?> verifyOfflineMusicDownload({
             server: server, contentId: song.videoId, audioOnly: true)) {
           return null;
         }
-        if (song.adaptiveFormats?.isNotEmpty == true) {
-          final audio = DownloadFormats(song.adaptiveFormats)
-              .audioFor(provenance.container);
-          if (audio == null ||
-              !provenance.matchesSelection(
-                  video: song,
-                  server: server,
-                  audioOnly: true,
-                  container: provenance.container,
-                  audio: audio)) {
-            return null;
-          }
+        final conflicts = song.adaptiveFormats?.isNotEmpty == true
+            ? matchingMusicDownloadAudio(song, server, provenance) == null
+            : hasMusicDownloadTrackLabels(song, server);
+        if (conflicts) {
+          return null;
         }
         route = BackendPlayback(server);
       } else {
@@ -156,6 +150,7 @@ Future<List<Video?>> resolveOfflineMusicCollection({
   if (!current() || videos.isEmpty) return resolved;
   final deviceIndices = <int>[];
   final cacheIndices = <Server, List<int>>{};
+  final verifiedCache = <(Server, String, String, bool), bool>{};
   final verifiedDownloads = <(Video, String?, String, Server?), String?>{};
   for (final (index, video) in videos.indexed) {
     if (!current()) break;
@@ -171,39 +166,70 @@ Future<List<Video?>> resolveOfflineMusicCollection({
     }
     final pinned = video.explicitMusicDownload;
     final server = musicOfflineSource(database, video, sourceAccount);
-    if (CachedMusicPlayback.of(video) == null) {
-      final file =
-          readyMusicDownload(database, video.videoId, fingerprint: pinned);
-      if (file != null && (file.playbackProvenance != null || pinned != null)) {
-        final fingerprint = musicDownloadFingerprint(file);
-        final descriptor = Video(
-          videoId: video.videoId,
-          liveNow: video.liveNow,
-          adaptiveFormats: pinned == null ? video.adaptiveFormats : null,
-        );
-        final key = (descriptor, pinned, fingerprint, server);
-        if (!verifiedDownloads.containsKey(key)) {
-          verifiedDownloads[key] = await verifyOfflineMusicDownload(
-            database: database,
-            session: session,
-            id: video.videoId,
-            fingerprint: fingerprint,
-            song: pinned == null ? descriptor : null,
-            pinnedFileProof:
-                pinned == null ? null : pinnedMusicDownloadFileProof(pinned),
-            isCurrent: current,
-            sourceAccount: server,
-          );
-        }
-        final pin = verifiedDownloads[key];
-        if (pin != null) {
+    final cached = CachedMusicPlayback.of(video);
+    if (cached != null) {
+      if (pinned != null ||
+          server == null ||
+          cached.source(server, video.videoId) == null) {
+        continue;
+      }
+      // The catalog lists one rendition per song. Playback opens the exact
+      // rendition and may require bytes from the current range cache.
+      final key =
+          (server, video.videoId, cached.rendition, cached.currentRangesOnly);
+      try {
+        final complete = verifiedCache[key] ??=
+            await PlaybackCache.musicOpening(
+                    musicCacheOwnerDescriptor(server)!, video.videoId,
+                    rendition: cached.rendition,
+                    currentRangesOnly: cached.currentRangesOnly) ==
+                MusicOpeningState.complete;
+        if (complete &&
+            current() &&
+            _matchesSource(database, BackendPlayback(server))) {
           resolved[index] = video.copyWith(
-              explicitMusicDownload: pin,
-              lengthSeconds: file.sponsorSegmentsRemoved
-                  ? file.lengthSeconds
-                  : video.lengthSeconds);
-          continue;
+              playbackSourceId: CachedMusicPlayback(
+                  cached.owner, cached.rendition,
+                  account: WatchVideoAccount.fromServer(server),
+                  currentRangesOnly: cached.currentRangesOnly));
         }
+      } on Exception {
+        // Other queue entries may still be playable offline.
+      }
+      continue;
+    }
+    final file =
+        readyMusicDownload(database, video.videoId, fingerprint: pinned);
+    if (file != null && (file.playbackProvenance != null || pinned != null)) {
+      final fingerprint = musicDownloadFingerprint(file);
+      final descriptor = Video(
+        videoId: video.videoId,
+        liveNow: video.liveNow,
+        adaptiveFormats: pinned == null ? video.adaptiveFormats : null,
+        formatStreams: pinned == null ? video.formatStreams : null,
+      );
+      final key = (descriptor, pinned, fingerprint, server);
+      if (!verifiedDownloads.containsKey(key)) {
+        verifiedDownloads[key] = await verifyOfflineMusicDownload(
+          database: database,
+          session: session,
+          id: video.videoId,
+          fingerprint: fingerprint,
+          song: pinned == null ? descriptor : null,
+          pinnedFileProof:
+              pinned == null ? null : pinnedMusicDownloadFileProof(pinned),
+          isCurrent: current,
+          sourceAccount: server,
+        );
+      }
+      final pin = verifiedDownloads[key];
+      if (pin != null) {
+        resolved[index] = video.copyWith(
+            explicitMusicDownload: pin,
+            lengthSeconds: file.sponsorSegmentsRemoved
+                ? file.lengthSeconds
+                : video.lengthSeconds);
+        continue;
       }
     }
     if (pinned == null && server != null) {
@@ -230,15 +256,9 @@ Future<List<Video?>> resolveOfflineMusicCollection({
             final video = videos[index];
             final rendition = matches[video.videoId];
             if (rendition == null) continue;
-            final pinned = CachedMusicPlayback.of(video);
-            if (pinned != null &&
-                (pinned.owner != owner || pinned.rendition != rendition)) {
-              continue;
-            }
             resolved[index] = video.copyWith(
-                playbackSourceId: CachedMusicPlayback(owner, rendition,
-                    account: account,
-                    currentRangesOnly: pinned?.currentRangesOnly ?? false));
+                playbackSourceId:
+                    CachedMusicPlayback(owner, rendition, account: account));
           }
         }
       } on Exception {

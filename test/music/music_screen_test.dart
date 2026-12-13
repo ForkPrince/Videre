@@ -150,7 +150,8 @@ class _SongLinkBackup extends Service {
 
   @override
   Future<Video?> fetchPlaybackInstanceFallback(Video original,
-      {required bool Function() isCurrent}) async {
+      {required bool Function() isCurrent,
+      MissingMusicPlaybackRecovery? missingMusic}) async {
     requests.add(original);
     if (!isCurrent()) return null;
     return Video(
@@ -159,6 +160,18 @@ class _SongLinkBackup extends Service {
         author: 'Backup artist',
         playbackConnection: BackendPlayback.instanceFallback(
             original.playbackConnection!.preferredServer, target));
+  }
+}
+
+class _PlaylistTrackVisibility extends Service {
+  final verified = <Video>[];
+
+  @override
+  Future<Video> verifyPlaylistMemberVisibility(Video video,
+      {required bool Function() isCurrent}) async {
+    if (!isCurrent()) return video;
+    verified.add(video);
+    return video.copyWith(isListed: true, watchSource: null);
   }
 }
 
@@ -184,6 +197,7 @@ class _Catalog extends MusicCatalogService {
 
   final searches = <String>[];
   FutureOr<List<Server>> Function() readSearchBackups = () => const [];
+  FutureOr<MusicCatalogSearchPage> Function(Server)? onBackupSearch;
   final backupSearches = <(String, int, Server)>[];
 
   @override
@@ -200,6 +214,7 @@ class _Catalog extends MusicCatalogService {
     void Function(List<MusicCatalogArtistHit>)? onArtistPreview,
   }) async {
     backupSearches.add((query, page, backup));
+    if (onBackupSearch case final search?) return search(backup);
     return const MusicCatalogSearchPage(hits: [
       MusicCatalogSongHit(first),
     ], rawKeys: [
@@ -482,6 +497,31 @@ class _Player extends TestPlayerCubit {
   MusicCardOrigin? cardOrigin;
   final resultSongs = <String>[];
   final backupActions = <MusicSelectionStatus>[];
+  List<Server> instanceChoices = const [];
+  final instancePlaylists = <(List<Video>, Server, PlaylistReference, int)>[];
+
+  @override
+  bool canPlayVideoOnInstance(Video video) =>
+      instanceChoices.isNotEmpty && video.canRoutePublicly;
+
+  @override
+  Future<List<Server>> playbackInstanceChoicesForVideo(Video video) async =>
+      canPlayVideoOnInstance(video) ? instanceChoices : const [];
+
+  @override
+  Future<void> playPlaylistOnInstance(List<Video> entries, Server choice,
+      {required PlaylistReference reference,
+      required int startIndex,
+      required int expectedGeneration,
+      PlaylistLoadSession? playlistLoader,
+      bool? audio,
+      Duration? startAt,
+      bool Function()? isCurrent}) async {
+    expect(isCurrent?.call(), isTrue);
+    expect(expectedGeneration, playbackInstanceChoiceGeneration);
+    expect(audio, isTrue);
+    instancePlaylists.add((entries, choice, reference, startIndex));
+  }
 
   @override
   Future<void> tryMusicSelectionBackup(MusicSelectionStatus expected) async {
@@ -797,6 +837,80 @@ void main() {
     await tester.tap(alternate);
     await tester.pumpAndSettle();
     expect(catalog.backupSearches, [('a public search', 1, backup)]);
+    expect(find.text(first.title), findsOneWidget);
+  });
+
+  testWidgets('Music keeps other search backups after one reaches a cooldown',
+      (tester) async {
+    const primary = Server(id: 'music-a', url: 'https://music-a.example');
+    const backupB =
+        Server(id: 'music-b', name: 'Music B', url: 'https://music-b.example');
+    const backupC =
+        Server(id: 'music-c', name: 'Music C', url: 'https://music-c.example');
+    Future<void> chooseBackups(List<Server> backups) =>
+        InstanceActivityPreferences.save(
+            db,
+            InstanceActivity.music,
+            InstanceActivityPreference(
+                primaryChoice: InstanceActivityPreferences.choiceId(primary),
+                backups: backups.map(InstanceActivityPreferences.choiceId)));
+    await tester.runAsync(() async {
+      await db.useServer(primary);
+      await db.upsertServer(backupB);
+      await db.upsertServer(backupC);
+      await chooseBackups([backupB, backupC]);
+    });
+    app.setServer(primary);
+    catalog.readSearchBackups = () =>
+        InstanceActivityPreferences.resolveBackups(
+            db, InstanceActivity.music, primary, const [backupB, backupC]);
+    catalog.onBackupSearch = (backup) {
+      if (backup == backupB) {
+        throw InvidiousServiceError('Try later',
+            statusCode: 429, retryAfter: const Duration(seconds: 30));
+      }
+      return _page(const [MusicCatalogSongHit(first)]);
+    };
+
+    const query = 'a public search';
+    await show(tester);
+    await search(tester, query);
+    catalog.responses.single
+        .completeError(InvidiousServiceError('Unavailable', statusCode: 503));
+    await tester.pumpAndSettle();
+
+    final alternateB = find.text('Search on Music B');
+    final alternateC = find.text('Search on Music C');
+    expect(catalog.backupSearches, isEmpty);
+    expect(alternateC, findsOneWidget);
+    await tester.tap(alternateB);
+    await tester.pumpAndSettle();
+    expect(alternateB, findsNothing);
+    expect(alternateC, findsOneWidget);
+    final retry = find.ancestor(
+        of: find.text('Retry'),
+        matching: find.byWidgetPredicate((widget) => widget is FilledButton));
+    expect(tester.widget<FilledButton>(retry).onPressed, isNull);
+    expect(catalog.backupSearches, [(query, 1, backupB)]);
+    expect(catalog.searches, [query]);
+
+    final formerAction = tester
+        .widget<OutlinedButton>(
+            find.byKey(const ValueKey(('music-search-on', 'music-c'))))
+        .onPressed!;
+    await tester.runAsync(() => chooseBackups([backupB]));
+    formerAction();
+    await tester.pumpAndSettle();
+    expect(alternateC, findsNothing);
+    expect(catalog.backupSearches, [(query, 1, backupB)]);
+
+    await tester.runAsync(() => chooseBackups([backupC]));
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(retry).onPressed, isNotNull);
+    await tester.tap(alternateC);
+    await tester.pumpAndSettle();
+    expect(catalog.backupSearches, [(query, 1, backupB), (query, 1, backupC)]);
+    expect(catalog.searches, [query]);
     expect(find.text(first.title), findsOneWidget);
   });
 
@@ -2528,6 +2642,17 @@ void main() {
     opening.response.complete(_page([hit]));
     await tester.pumpAndSettle();
     await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    expect(row, findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, 'Load more'));
+    await tester.pump();
+    expect(catalog.pageRequests, hasLength(2));
+    final resumed = catalog.pageRequests.last;
+    expect(resumed.query, 'artist');
+    expect(resumed.type, MusicCatalogSearchType.artists);
+    expect(resumed.page, 1);
+    resumed.response.complete(_page([hit]));
     await tester.pumpAndSettle();
 
     await search(tester, 'artist again');
@@ -6206,6 +6331,65 @@ void main() {
         [first.videoId, second.videoId]);
     expect(player.calls.single.startIndex, 1);
     expect(player.calls.single.audio, isTrue);
+  });
+
+  testWidgets(
+      'a Music playlist instance choice verifies only the selected occurrence',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(800, 1100);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    const original = Server(url: 'https://playlist.example');
+    const alternate =
+        Server(url: 'https://alternate.example', name: 'Alternate instance');
+    final provisional = WatchVideoSelection.bindProvisionalPlaylistMember(
+        first.toVideo(), original);
+    final source = provisional.watchSource!;
+    const duplicateTitle = 'Repeated song';
+    catalog.collection =
+        MusicCollection(id: 'PLpublic', title: 'Public playlist', tracks: [
+      MusicTrack(
+          videoId: first.videoId, title: first.title, watchSource: source),
+      MusicTrack(
+          videoId: first.videoId, title: duplicateTitle, watchSource: source),
+    ]);
+    final api = _PlaylistTrackVisibility();
+    service = api;
+    app.setServer(original);
+    player.instanceChoices = [alternate];
+
+    await show(tester, screen: const MusicScreen(playlistId: 'PLpublic'));
+    await tester.pumpAndSettle();
+    expect(api.verified, isEmpty);
+    final row = find
+        .ancestor(
+            of: find.text(duplicateTitle), matching: find.byType(ListTile))
+        .first;
+    await tester.ensureVisible(row);
+    await tester.tap(
+        find.descendant(of: row, matching: find.byTooltip('Music actions')));
+    await tester.pumpAndSettle();
+    expect(api.verified, isEmpty);
+    await tester
+        .tap(find.byKey(const ValueKey('music-song-playback-instance')));
+    await tester.pumpAndSettle();
+    expect(api.verified.single.title, duplicateTitle);
+    expect(player.instancePlaylists, isEmpty);
+    await tester
+        .tap(find.byKey(const ValueKey(('playback-instance-choice', 0))));
+    await tester.pumpAndSettle();
+
+    final (entries, choice, playlist, index) = player.instancePlaylists.single;
+    expect(
+        entries.map((entry) => entry.videoId), [first.videoId, first.videoId]);
+    expect(entries.map((entry) => entry.queueEntryId).toSet(), hasLength(2));
+    expect(entries.first.watchSource, source);
+    expect(entries[index].queueEntryId, api.verified.single.queueEntryId);
+    expect(entries[index].canRoutePublicly, isTrue);
+    expect(choice, alternate);
+    expect(playlist.playlistId, 'PLpublic');
+    expect(index, 1);
   });
 
   testWidgets('public playlist display sort preserves duplicate queue entries',

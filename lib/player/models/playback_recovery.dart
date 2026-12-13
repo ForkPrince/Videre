@@ -1,5 +1,8 @@
+import 'package:just_audio/just_audio.dart' show PlayerException;
+
 import '../../l10n/generated/app_localizations.dart';
 import '../../music/models/music_alternate_upload.dart';
+import '../../music/services/cached_music.dart';
 import '../../network/gateway_session_bridge.dart';
 import '../../network/nerdvpn_access.dart';
 import '../../settings/models/db/server.dart';
@@ -7,6 +10,7 @@ import '../../settings/models/errors/invidious_service_error.dart';
 import '../../videos/models/video.dart';
 import 'backend_playback.dart';
 import 'local_music_playback.dart';
+import 'media_event.dart';
 
 /// Invidious also returns 404 for missing endpoints. Only its structured
 /// recording-specific response establishes that this upload is unavailable.
@@ -19,7 +23,7 @@ bool isUnavailableMusicVideo(Object error) =>
     !error.retryAfterIsInvalid &&
     error.retryAfter == null;
 
-bool isPrivateRecordingPlaceholder(Object error) =>
+bool isPrivateRecordingPlaceholder(Object? error) =>
     error is PrivateRecordingPlaceholder;
 
 bool isUnexplainedRecordingNotFound(Object error) =>
@@ -45,16 +49,60 @@ bool isKnownPublicRecording(Video video) =>
     video.explicitMusicDownload == null &&
     !video.downloadPlaybackOnly;
 
-bool canTryBackupForMissingRendition(Video? video, Object error) {
-  if (error is! NoPlayableMusicRendition ||
+bool isNadekoPlaybackOrigin(Server? server) {
+  final uri = Uri.tryParse(server?.url ?? '');
+  return uri != null &&
+      uri.scheme == 'https' &&
+      uri.host == 'inv.nadeko.net' &&
+      uri.port == 443 &&
+      uri.userInfo.isEmpty;
+}
+
+bool isNadekoAudioRefusal(Object error, Server? server) =>
+    error is PlayerException &&
+    error.nadekoMediaRefused &&
+    isNadekoPlaybackOrigin(server);
+
+/// Native upload unavailability identifies the same opened remote progressive
+/// source and excludes missing manifest children or access failures.
+bool isMissingMusicPlaybackSource(Object error) =>
+    error is NoPlayableMusicRendition ||
+    error is PlayerException &&
+        error.uploadUnavailable &&
+        !error.renditionUnplayable &&
+        !error.backendRetryable &&
+        !error.mediaOriginBlocked &&
+        !error.hasInstanceCooldown;
+
+bool _canRecoverMissingMusicRendition(Video? video, Object error) {
+  if (!isMissingMusicPlaybackSource(error) ||
       video == null ||
       video.musicMetadata == null ||
+      video.playbackSourceId is MusicAlternateUpload ||
+      CachedMusicPlayback.of(video) != null ||
       !isKnownPublicRecording(video)) {
     return false;
   }
   final route = video.playbackConnection ?? video.backendPlayback;
   return route?.manualSelection != true &&
-      route?.activityRoute?.hasBackups == true;
+      video.backendPlayback?.manualSelection != true &&
+      route?.activityRoute?.isPlaybackChoice != true;
+}
+
+bool canTryBackendForMissingRendition(Video? video, Object error) =>
+    _canRecoverMissingMusicRendition(video, error) &&
+    video?.backendPlayback?.canRetry == true;
+
+bool canTryBackupForMissingRendition(Video? video, Object error) =>
+    _canRecoverMissingMusicRendition(video, error) &&
+    (video?.playbackConnection ?? video?.backendPlayback)
+            ?.activityRoute
+            ?.hasBackups ==
+        true;
+
+/// Shared by the backend and instance attempts to play one missing source.
+class MissingMusicPlaybackRecovery {
+  bool hasUnconfirmedRoute = false;
 }
 
 enum RecordingFailureStage { metadata, audio, video }
@@ -69,7 +117,7 @@ String recordingBackupActionLabel(AppLocalizations l10n, Server instance) {
   return name.isEmpty ? l10n.playbackTryBackup : l10n.playbackTryOn(name);
 }
 
-bool recordingRequiresSignIn(Object error, RecordingFailureStage stage) {
+bool recordingRequiresSignIn(Object? error, RecordingFailureStage stage) {
   if (error is GatewayAuthenticationRequired) return true;
   if (error is NerdVpnAccessRequired) {
     return const {'signInRequired', 'missing'}.contains(error.state);
@@ -86,7 +134,7 @@ bool recordingRequiresSignIn(Object error, RecordingFailureStage stage) {
               .contains(code));
 }
 
-String getRecordingFailureMessage(AppLocalizations l10n, Object error,
+String getRecordingFailureMessage(AppLocalizations l10n, Object? error,
     {required String instance, required RecordingFailureStage stage}) {
   if (error is NerdVpnAccessRequired || error is GatewayTransportUnavailable) {
     return error.toString();
@@ -111,13 +159,17 @@ String getRecordingFailureMessage(AppLocalizations l10n, Object error,
 }
 
 String recordingFailureDetails(
-    AppLocalizations l10n, Object error, RecordingFailureStage stage) {
+    AppLocalizations l10n, Object? error, RecordingFailureStage stage) {
   final operation = switch (stage) {
     RecordingFailureStage.metadata => l10n.playbackFailureMetadata,
     RecordingFailureStage.audio => l10n.playbackFailureAudio,
     RecordingFailureStage.video => l10n.playbackFailureVideo,
   };
-  final status = error is InvidiousServiceError ? error.statusCode : null;
+  final status = switch (error) {
+    InvidiousServiceError(:final statusCode) => statusCode,
+    PlaybackFailureReason.nadekoMediaRefused => 403,
+    _ => null,
+  };
   return [
     operation,
     if (status != null) l10n.playbackFailureHttpStatus(status),
@@ -127,7 +179,7 @@ String recordingFailureDetails(
       l10n.playbackFailurePrivatePlaceholder
     else if (error is InvidiousServiceError && error.responseWasHtml)
       l10n.playbackFailureHtmlResponse
-    else if (isUnavailableMusicVideo(error))
+    else if (error != null && isUnavailableMusicVideo(error))
       l10n.playbackFailureUnavailableResponse,
   ].join('\n');
 }

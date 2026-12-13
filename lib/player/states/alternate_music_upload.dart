@@ -114,6 +114,7 @@ extension _MusicUploadRecovery on PlayerCubit {
         _switchingProfile ||
         NetworkProxy.instance.isChanging ||
         pending.generation != _videoSwitchGeneration ||
+        _playlistKeepsPlaybackOnOrigin(playbackQueueId(pending.original)) ||
         !route.isAdmitted(db) ||
         !musicVideoAllowed(pending.original) ||
         !musicVideoAllowed(choice)) {
@@ -132,6 +133,7 @@ extension _MusicUploadRecovery on PlayerCubit {
     final selection = _musicSelectionRequestRevision;
     final intent = _transportIntentRevision;
     bool active() =>
+        !_playlistKeepsPlaybackOnOrigin(playbackQueueId(pending.original)) &&
         _currentPlaybackSource(pending.original) &&
         selection == _musicSelectionRequestRevision &&
         state.isAudio;
@@ -210,7 +212,9 @@ extension _MusicUploadRecovery on PlayerCubit {
     Server? expectedServer,
   }) async {
     final route = original.playbackConnection ?? original.backendPlayback;
-    if (!active() ||
+    bool inScope() =>
+        active() && !_playlistKeepsPlaybackOnOrigin(playbackQueueId(original));
+    if (!inScope() ||
         skipAlternateMusicUpload ||
         !PlayerCubit.supportsPlaybackBackup(original) ||
         original.musicMetadata == null ||
@@ -221,8 +225,8 @@ extension _MusicUploadRecovery on PlayerCubit {
     }
     final result = await musicCatalogService.prepareAlternateUpload(original,
         expectedServer: expectedServer ?? route?.preferredServer,
-        isCurrent: () => active() && !skipAlternateMusicUpload);
-    if (!active()) return null;
+        isCurrent: () => inScope() && !skipAlternateMusicUpload);
+    if (!inScope()) return null;
     if (skipAlternateMusicUpload) throw error;
     if (result.status == MusicAlternateUploadStatus.ready &&
         result.automatic != null) {
@@ -255,6 +259,7 @@ extension _MusicUploadRecovery on PlayerCubit {
     final traversing = canSkipUnavailablePlaylistOccurrence;
     bool active() =>
         isCurrent() &&
+        !_playlistKeepsPlaybackOnOrigin(playbackQueueId(source)) &&
         (!traversing ||
             (canSkipUnavailablePlaylistOccurrence &&
                 intendsPlayback &&
@@ -303,8 +308,49 @@ extension _MusicUploadRecovery on PlayerCubit {
       void Function(DownloadPlaybackSource)? onPrepared,
       void Function(BackendPlayback)? onBackendRequest,
       VoidCallback? onRetry}) async {
+    if (backendRequest == null &&
+        video.watchSource?.isProvisionalPlaylistOrigin == true) {
+      final verified = await _verifyPlaylistPlaybackVideo(video, active);
+      if (verified == null) return null;
+      video = verified;
+    }
     final tap =
         audio && video.musicMetadata != null ? _originatingMusicTap : null;
+    if (tap?.instanceChoice case final choice?) {
+      final selection = tap!;
+      if (!selection.current ||
+          video.videoId != choice.video.videoId ||
+          video.watchSource != null ||
+          !_isInstanceChoiceCandidate(video)) {
+        return null;
+      }
+      bool current() => active() && selection.current;
+      try {
+        final route = ActivityInstanceRoute.forPlaybackChoice(
+            db, InstanceActivity.music, choice.server);
+        final request = _playbackChoiceRequest(route);
+        selection.trackNadekoAttempt(
+            video, choice.server, RecordingFailureStage.metadata);
+        // The refused decoder had freshly resolved public metadata. A Music
+        // row may still carry unknown visibility before that resolution.
+        return await _resolveOriginalPlaybackVideo(
+            _withoutPlaybackSource(video.copyWith(isListed: true)),
+            audio: audio,
+            active: current,
+            backendRequest: request,
+            preserveWatchDetails: false);
+      } catch (error) {
+        if (current()) {
+          selection.recordFailure(
+              choice.video,
+              RecordingPlaybackFailure(
+                  error: error,
+                  instance: choice.server,
+                  stage: RecordingFailureStage.metadata));
+        }
+        rethrow;
+      }
+    }
     if (tap?.backupAttempt case final backup?) {
       if (!tap!.current ||
           video.videoId != backup.videoId ||
@@ -323,17 +369,19 @@ extension _MusicUploadRecovery on PlayerCubit {
         throw StateError('The saved recording backup is unavailable.');
       } catch (error) {
         if (active() && tap.current) {
-          tap.failure = RecordingPlaybackFailure(
-              error: error,
-              instance: backup.target,
-              stage: RecordingFailureStage.metadata);
+          tap.recordFailure(
+              video,
+              RecordingPlaybackFailure(
+                  error: error,
+                  instance: backup.target,
+                  stage: RecordingFailureStage.metadata));
         }
         rethrow;
       }
     }
     BackendPlayback? attempt;
     try {
-      return await _resolveOriginalPlaybackVideo(video,
+      final resolved = await _resolveOriginalPlaybackVideo(video,
           audio: audio,
           active: active,
           retainOnFailure: retainOnFailure,
@@ -342,8 +390,18 @@ extension _MusicUploadRecovery on PlayerCubit {
           onPrepared: onPrepared,
           onRetry: onRetry, onBackendRequest: (request) {
         attempt = request;
+        if (tap?.current == true && active()) {
+          tap!.trackNadekoAttempt(
+              video, request.server, RecordingFailureStage.metadata);
+        }
         onBackendRequest?.call(request);
       });
+      if (resolved != null && tap?.current == true && active()) {
+        final route = resolved.playbackConnection ?? resolved.backendPlayback;
+        tap!.trackNadekoAttempt(
+            resolved, route?.server, RecordingFailureStage.audio);
+      }
+      return resolved;
     } catch (error) {
       if (!audio || video.musicMetadata == null || backendRequest != null) {
         rethrow;
@@ -351,15 +409,19 @@ extension _MusicUploadRecovery on PlayerCubit {
       if (tap != null &&
           tap.current &&
           active() &&
-          !isUnavailableMusicVideo(error)) {
-        final primary =
-            attempt?.preferredServer ?? settings.appCubit.state.server;
-        tap.failure = RecordingPlaybackFailure(
-            error: error,
-            instance: primary,
-            stage: RecordingFailureStage.metadata,
-            reason: musicUploadFailureReasonFor(
-                classifyMusicAlternateFailure(error)));
+          (!isUnavailableMusicVideo(error) ||
+              isNadekoPlaybackOrigin(attempt?.server))) {
+        final selected = settings.appCubit.state.server;
+        final primary = attempt?.server ??
+            (isNadekoPlaybackOrigin(selected) ? null : selected);
+        tap.recordFailure(
+            video,
+            RecordingPlaybackFailure(
+                error: error,
+                instance: primary,
+                stage: RecordingFailureStage.metadata,
+                reason: musicUploadFailureReasonFor(
+                    classifyMusicAlternateFailure(error))));
         final request = attempt;
         if (request != null &&
             canOfferRecordingBackupFor(error) &&

@@ -1,15 +1,18 @@
 import 'package:flutter/foundation.dart';
 
 import '../../player/media_source.dart';
+import '../../player/models/audio_stream_sources.dart';
 import '../../music/models/song_artwork.dart';
 import '../../player/models/playback_cache_identity.dart';
 import '../../player/models/backend_playback.dart';
 import '../../network/gateway_context.dart';
 import '../../settings/models/db/server.dart';
 import '../../utils/interfaces/db.dart';
+import '../../videos/models/adaptive_format.dart';
 import '../../videos/models/video.dart';
 import '../../videos/models/video_chapter.dart';
 import '../models/download_formats.dart';
+import '../models/download_playback_provenance.dart';
 import '../models/downloaded_video.dart';
 
 /// Retain verified chapters for a matching legacy file without touching media.
@@ -76,6 +79,11 @@ class DownloadPlaybackSource {
 
   const DownloadPlaybackSource(
       this.uri, this.videoQuality, this.download, this.playbackCache);
+
+  String? get remoteUri => switch (playbackCache['download']) {
+        {'remoteUri': final String url} => url,
+        _ => null,
+      };
 }
 
 /// The actual saved record admitted for this source. A queued video ID alone
@@ -92,6 +100,30 @@ DownloadedVideo? admittedMusicDownload(Video? video) {
       ? saved
       : null;
 }
+
+/// Find the proven rendition among the track Music would play online.
+AdaptiveFormat? matchingMusicDownloadAudio(
+    Video video, Server server, DownloadPlaybackProvenance proof) {
+  final streams = collectAudioStreamSources(
+      video, (url) => proxiedPlaybackMediaUrl(url, server),
+      music: true);
+  return streams.adaptive.values
+      .where((audio) =>
+          DownloadContainer.forAudio(audio) == proof.container &&
+          proof.matchesSelection(
+              video: video,
+              server: server,
+              audioOnly: true,
+              container: proof.container,
+              audio: audio))
+      .firstOrNull;
+}
+
+bool hasMusicDownloadTrackLabels(Video video, Server server) =>
+    collectAudioStreamSources(
+            video, (url) => proxiedPlaybackMediaUrl(url, server),
+            music: true)
+        .hasTrackLabels;
 
 /// Restores trustworthy saved metadata without fabricating an online stream.
 /// The queue remains online-owned; only its first source candidate is local.
@@ -121,7 +153,8 @@ Future<Video?> prepareDownloadedPlaybackVideo({
     }
     // This is an optional local probe. Do not make ordinary cached metadata
     // playback depend on a new account lookup when no saved source is usable.
-    server ??= await database.getCurrentlySelectedServer();
+    final selectedServer =
+        server ?? await database.getCurrentlySelectedServer();
     if (!isCurrent()) return null;
     final savedMusic = download.musicMetadata;
     final incomingArt = video.musicMetadata?.thumbnails ?? const [];
@@ -146,20 +179,30 @@ Future<Video?> prepareDownloadedPlaybackVideo({
         hlsUrl: null,
         adaptiveFormats: null,
         formatStreams: null,
-        playbackConnection: BackendPlayback(server),
+        playbackConnection: BackendPlayback(selectedServer),
         backendPlayback: null);
     final local = await resolveDownloadPlaybackSource(
         database: database,
         // Fresh known metadata may contradict an older saved rendition. Do not
         // discard that evidence merely to take the metadata-free shortcut.
         video: video.adaptiveFormats?.isNotEmpty == true ? video : candidate,
-        server: server,
+        server: selectedServer,
         audioOnly: audioOnly,
+        music: music != null,
         requireSelectedAccount: requireSelectedAccount,
         sessionId: 'prepare:${DateTime.now().microsecondsSinceEpoch}',
         isCurrent: isCurrent,
         preferredQuality: preferredQuality);
     if (local == null || !isCurrent()) return null;
+    if (audioOnly &&
+        music != null &&
+        !video.downloadPlaybackOnly &&
+        video.adaptiveFormats?.isNotEmpty != true &&
+        hasMusicDownloadTrackLabels(video, selectedServer)) {
+      // Without adaptive formats, the saved-only probe cannot see a track
+      // identified by the remaining combined formats.
+      return null;
+    }
     // Expose only the same admitted record that supplies the local rendition.
     // Playback can reuse its saved optional metadata without another lookup or
     // serializing source/credential state into the Video model.
@@ -182,6 +225,7 @@ Future<DownloadPlaybackSource?> resolveDownloadPlaybackSource({
   required bool audioOnly,
   required String sessionId,
   required bool Function() isCurrent,
+  bool music = false,
   bool requireSelectedAccount = true,
   int? preferredQuality,
 }) async {
@@ -238,24 +282,29 @@ Future<DownloadPlaybackSource?> resolveDownloadPlaybackSource({
         'resources': <Map<String, Object?>>[],
       };
     } else {
-      final formats = DownloadFormats(video.adaptiveFormats);
-      final audio = formats.audioFor(proof.container);
+      final matchMusic = audioOnly && music;
+      final formats =
+          matchMusic ? null : DownloadFormats(video.adaptiveFormats);
+      final audio = matchMusic
+          ? matchingMusicDownloadAudio(video, server, proof)
+          : formats!.audioFor(proof.container);
       final selectedVideo = audioOnly
           ? null
-          : formats.videoFor(
+          : formats!.videoFor(
               preferredQuality != null && preferredQuality > 0
                   ? '${preferredQuality}p'
                   : download.quality,
               container: proof.container);
       if (audio == null ||
           (!audioOnly && selectedVideo == null) ||
-          !proof.matchesSelection(
-              video: video,
-              server: server,
-              audioOnly: audioOnly,
-              container: proof.container,
-              audio: audio,
-              videoFormat: selectedVideo)) {
+          (!matchMusic &&
+              !proof.matchesSelection(
+                  video: video,
+                  server: server,
+                  audioOnly: audioOnly,
+                  container: proof.container,
+                  audio: audio,
+                  videoFormat: selectedVideo))) {
         return null;
       }
       final parsed = parseMediaUrl((selectedVideo ?? audio).url);

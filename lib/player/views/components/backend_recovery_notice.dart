@@ -25,14 +25,21 @@ String playbackFailureText(
     {BackendRecovery? recovery,
     RecordingPlaybackFailure? failure,
     bool music = false}) {
+  if (reason == PlaybackFailureReason.nadekoMediaRefused &&
+      failure?.stage != RecordingFailureStage.metadata) {
+    return locals.playbackNadekoMediaRefusal;
+  }
   if (reason == PlaybackFailureReason.separateMediaHost &&
       failure?.stage != RecordingFailureStage.metadata) {
     return locals.playbackSeparateMediaHost;
   }
   if (failure != null) {
-    return getRecordingFailureMessage(locals, failure.error,
+    final message = getRecordingFailureMessage(locals, failure.error,
         instance: playbackInstanceLabel(locals, failure.instance),
         stage: failure.stage);
+    return failure.showsNadekoAdvice
+        ? '$message\n\n${locals.playbackNadekoContext}'
+        : message;
   }
   if (recovery != null) return backendRecoveryFailureText(locals, recovery);
   return music ? locals.musicPlaybackError : locals.couldntLoadVideo;

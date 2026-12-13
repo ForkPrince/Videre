@@ -69,7 +69,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:just_audio/just_audio.dart' show ProgressiveAudioSource;
+import 'package:just_audio/just_audio.dart'
+    show PlayerException, ProgressiveAudioSource;
 
 import '../test_app_cubit.dart';
 import '../test_player_cubit.dart';
@@ -218,6 +219,14 @@ class _MatchedUploadCatalog extends MusicCatalogService {
 class _RefreshOpeningService extends _AdjacentService {
   final Video Function(String) fresh;
   _RefreshOpeningService(this.fresh);
+
+  @override
+  Future<Video> getActivityVideo(String videoId, ActivityInstanceRoute route,
+      {void Function(BackendPlayback request)? onBackendRequest,
+      VideoLoadObserver? loadObserver}) async {
+    requests.add(videoId);
+    return fresh(videoId);
+  }
 
   @override
   Future<Video> getCatalogSongVideo(
@@ -3190,49 +3199,116 @@ void main() {
       expect(catalog.requests, isEmpty);
     });
 
-    Future<void> distantAlternate(
-        {bool retryFirst = false, bool changePolicy = false}) async {
+    Future<void> prepareAlternate({
+      bool retryFirst = false,
+      bool changePolicy = false,
+      bool adjacent = false,
+      bool multipleRenditions = false,
+      bool companionRendition = false,
+      bool companionOnly = false,
+      bool noRenditions = false,
+      bool backendFallback = false,
+      bool backupInstance = false,
+    }) async {
       final oldPlatform = debugDefaultTargetPlatformOverride;
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
-      final server = await db.getCurrentlySelectedServer();
-      Video upload(String id) => Video(
-            videoId: id,
-            lengthSeconds: 180,
-            musicMetadata:
-                const MusicMetadata(title: 'Same song', artist: 'Artist'),
-            playbackConnection: BackendPlayback(server),
-            formatStreams: const [],
-            adaptiveFormats: [
+      const channel = MethodChannel('videre/proxy');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        debugDefaultTargetPlatformOverride = oldPlatform;
+      });
+      var server = await db.getCurrentlySelectedServer();
+      const companion = 'https://media.example';
+      final useCompanion = companionRendition || companionOnly;
+      if (useCompanion) {
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          expect(call.method, 'setMediaCompanionOrigins');
+          return null;
+        });
+        server =
+            await db.setMediaCompanionOrigin(server, companion, enabled: true);
+      }
+      if (backendFallback) {
+        final selector = BackendSelector(
+            'ROUTE',
+            const [
+              BackendOption('initial', 'Initial'),
+              BackendOption('second', 'Second'),
+            ],
+            automaticFallback: true);
+        server = selector.withSelection(server, 'initial');
+        await db.upsertServer(server);
+      }
+      ActivityInstanceRoute? route;
+      if (backupInstance) {
+        const backup =
+            Server(id: 'prefetch-backup', url: 'https://backup.test');
+        await db.upsertServer(backup);
+        await InstanceActivityPreferences.save(
+            db,
+            InstanceActivity.music,
+            InstanceActivityPreference(
+                backups: [InstanceActivityPreferences.choiceId(backup)]));
+        route = await ActivityInstanceRoute.resolve(db, InstanceActivity.music,
+            publicContent: true);
+      }
+      const originalId = 'original001';
+      final originalRenditions = [
+        if (!noRenditions && !companionOnly) 140,
+        if (multipleRenditions || useCompanion) 251,
+      ];
+      final deferToPlayback = multipleRenditions ||
+          useCompanion ||
+          backendFallback ||
+          backupInstance;
+      Video upload(String id) {
+        final connection = BackendPlayback(server,
+            activityRoute: route,
+            backendRetries: PlaybackInstanceFallback.backendRetries(db));
+        return Video(
+          videoId: id,
+          isListed: backendFallback || backupInstance ? true : null,
+          lengthSeconds: 180,
+          musicMetadata:
+              const MusicMetadata(title: 'Same song', artist: 'Artist'),
+          playbackConnection: connection,
+          backendPlayback: connection,
+          formatStreams: const [],
+          adaptiveFormats: [
+            for (final itag in id == originalId ? originalRenditions : [140])
               AdaptiveFormat.fromJson({
-                'url': '${server.url}/videoplayback?id=$id',
-                'itag': '140',
-                'type': 'audio/mp4',
+                'url': '${useCompanion && itag == 251 ? companion : server.url}'
+                    '/videoplayback?id=$id&itag=$itag',
+                'itag': '$itag',
+                'type': itag == 140 ? 'audio/mp4' : 'audio/webm',
+                'bitrate': itag == 140 ? '128000' : '64000',
                 'clen': '3000000',
                 'lmt': '1',
                 'projectionType': 'RECTANGULAR',
               }),
-            ],
-          );
+          ],
+        );
+      }
+
       final original =
-          upload('original001').copyWith(queueEntryId: 'song-occurrence');
+          upload(originalId).copyWith(queueEntryId: 'song-occurrence');
       final alternate = upload('alternate01');
       final matcher = _MatchedUploadCatalog(alternate);
       if (changePolicy) {
         await settings
             .setMusicUnavailableSongAction(MusicUnavailableSongAction.skip);
       }
-      if (retryFirst) {
+      if (retryFirst || deferToPlayback) {
         service = catalog = _RefreshOpeningService(upload);
-        matcher.available = false;
       }
+      if (retryFirst) matcher.available = false;
       final previousCatalog = musicCatalogService;
       musicCatalogService = matcher;
       final reads = <(String, String?)>[];
       final alternateBytes = Completer<String>();
       final alternateRequested = Completer<void>();
-      const channel = MethodChannel('videre/proxy');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.method == 'cancelMusicOpening') return null;
         if (call.method != 'warmMusicOpening') throw MissingPluginException();
@@ -3240,6 +3316,7 @@ void main() {
         final id = descriptor['contentId'] as String;
         if (call.arguments['cacheOnly'] == true) {
           return id == 'neighbor' ||
+                  id == 'successor' ||
                   (id == alternate.videoId && alternateBytes.isCompleted)
               ? 'buffered'
               : 'missing';
@@ -3254,16 +3331,73 @@ void main() {
         return await alternateBytes.future;
       });
       player.isMusicStandbyBuffered = (entry) => entry.videoId == 'neighbor';
-      player.awaitMusicStandby = (entry) async => entry.videoId == 'neighbor';
+      player.awaitMusicStandby = (entry) async {
+        if (entry.videoId == 'neighbor') return true;
+        final id = musicTimelineId(entry as Video);
+        reads.add((id, id));
+        if (id == originalId) {
+          throw PlayerException(2004, 'Source unavailable', 0,
+              uploadUnavailable: true);
+        }
+        if (id != alternate.videoId) return false;
+        alternateRequested.complete();
+        return await alternateBytes.future == 'buffered';
+      };
       try {
-        await player.playVideo(
-            [upload('playing'), upload('neighbor'), original],
-            audio: true);
+        await player.playVideo([
+          upload('playing'),
+          if (!adjacent) upload('neighbor'),
+          original,
+          if (deferToPlayback) upload('successor'),
+        ], audio: true);
         player.setEvent(const MediaEvent(
             state: MediaState.playing, type: MediaEventType.play));
         player.setMusicOpeningPlaybackReady(true);
         final occurrence = playbackQueueId(original);
         final statuses = player.musicQueuePreparationStatuses;
+        if (deferToPlayback) {
+          Future<void> waitForDeferredOpening() => until(() =>
+              statuses.value[occurrence] == MusicPreparationStatus.deferred);
+          await waitForDeferredOpening();
+          expect(matcher.requests, isEmpty);
+          expect(reads,
+              [if (!companionOnly && !noRenditions) (originalId, originalId)]);
+          expect(player.state.currentQueueId, 'playing');
+          expect(readyIds(), isNot(contains(occurrence)));
+
+          if (!adjacent) {
+            player.setEvent(const MediaEvent(state: MediaState.completed));
+            await until(() => player.state.currentQueueId != 'playing');
+            expect(player.state.currentQueueId, 'neighbor');
+            player.setEvent(const MediaEvent(
+                state: MediaState.playing, type: MediaEventType.play));
+            await waitForDeferredOpening();
+          }
+          final outgoing = player.state.currentQueueId;
+          player.setEvent(const MediaEvent(state: MediaState.completed));
+          await until(() => player.state.currentQueueId != outgoing);
+          expect(player.state.currentQueueId, occurrence);
+          expect(player.state.playQueue, ['successor']);
+          expect(matcher.requests, isEmpty);
+          final selected = player.state.currentlyPlaying!;
+          expect(selected.videoId, originalId);
+          expect(selected.playbackSourceId, isNot(isA<MusicAlternateUpload>()));
+          final foreground = await resolveAudioPlaybackSources(
+              video: selected,
+              offlineVideo: null,
+              sessionId: 'foreground',
+              isCurrent: () => true);
+          expect(
+              foreground!.sources
+                  .cast<ProgressiveAudioSource>()
+                  .map((source) => source.uri.queryParameters['itag']),
+              originalRenditions.map((itag) => '$itag'));
+          if (useCompanion) {
+            final source = foreground.sources.last as ProgressiveAudioSource;
+            expect(source.uri.origin, companion);
+          }
+          return;
+        }
         if (changePolicy) {
           Future<void> waitForSkippedPreparation() =>
               until(() => statuses.value[occurrence]?.canRetry == true);
@@ -3307,7 +3441,7 @@ void main() {
         expect(statuses.value[occurrence], MusicPreparationStatus.preparing);
         expect(statuses.value.containsKey(alternate.videoId), isFalse);
         expect(player.state.currentQueueId, 'playing');
-        expect(player.state.playQueue, ['neighbor', occurrence]);
+        expect(player.state.playQueue, [if (!adjacent) 'neighbor', occurrence]);
 
         alternateBytes.complete('buffered');
         await until(() =>
@@ -3356,18 +3490,40 @@ void main() {
         player.isMusicStandbyBuffered = null;
         musicCatalogService = previousCatalog;
         messenger.setMockMethodCallHandler(channel, null);
-        debugDefaultTargetPlatformOverride = oldPlatform;
       }
     }
 
     test(
         'a distant unavailable upload buffers its alternate under the original occurrence',
-        () => distantAlternate());
+        () => prepareAlternate());
+    test('an adjacent unavailable one-rendition song can buffer its alternate',
+        () => prepareAlternate(adjacent: true));
+    test('distant prefetch preserves untested original renditions for playback',
+        () => prepareAlternate(multipleRenditions: true));
+    test(
+        'adjacent prefetch preserves untested original renditions for playback',
+        () => prepareAlternate(adjacent: true, multipleRenditions: true));
+    test('prefetch preserves original audio on an approved Companion host',
+        () => prepareAlternate(companionRendition: true));
+    test('autoplay opens an original with only approved Companion audio',
+        () => prepareAlternate(adjacent: true, companionOnly: true));
+    test('prefetch leaves an available original backend retry to playback',
+        () => prepareAlternate(backendFallback: true));
+    test('prefetch leaves an authorized original instance backup to playback',
+        () => prepareAlternate(backupInstance: true));
+    test(
+        'autoplay keeps an empty primary plan with an original backend retry',
+        () => prepareAlternate(
+            adjacent: true, noRenditions: true, backendFallback: true));
+    test(
+        'autoplay keeps an empty primary plan with an original instance backup',
+        () => prepareAlternate(
+            adjacent: true, noRenditions: true, backupInstance: true));
     test(
         'retry refreshes the original upload after an unsuccessful alternate search',
-        () => distantAlternate(retryFirst: true));
+        () => prepareAlternate(retryFirst: true));
     test('Skip suppresses alternate preparation and retires old matches',
-        () => distantAlternate(changePolicy: true));
+        () => prepareAlternate(changePolicy: true));
 
     group('Music transport preferences', () {
       const completed = MediaEvent(state: MediaState.completed);
@@ -3585,6 +3741,115 @@ void main() {
         expect(player.shouldStartPlayback, isFalse);
         expect(player.musicSelectionFeedback.value, isNull);
       });
+
+      for (final (failureKind, eligible, advice) in [
+        ('confirmed media refusal', true, false),
+        ('generic decoder failure', true, true),
+        ('metadata refusal', true, true),
+        ('private recording', false, true),
+        ('unavailable recording', false, false),
+      ]) {
+        test(
+            'staged Nadeko $failureKind keeps the original queue until admission',
+            () async {
+          const nadeko = Server(id: 'nadeko', url: 'https://inv.nadeko.net');
+          const choice = Server(id: 'manual', url: 'https://manual.example');
+          await db.upsertServer(nadeko);
+          await db.upsertServer(choice);
+          await InstanceActivityPreferences.save(
+              db,
+              InstanceActivity.music,
+              InstanceActivityPreference(
+                primaryChoice: InstanceActivityPreferences.choiceId(nadeko),
+                backups: [InstanceActivityPreferences.choiceId(choice)],
+              ));
+          const id = 'refusedsong';
+          final destinations = <String>[];
+          final client = MockClient((request) async {
+            const headers = {'content-type': 'application/json'};
+            if (request.url.path != '/api/v1/videos/$id') {
+              return http.Response('[]', 200,
+                  headers: headers, request: request);
+            }
+            destinations.add(request.url.origin);
+            if (request.url.origin == nadeko.url) {
+              if (failureKind == 'metadata refusal') {
+                return http.Response('Forbidden', 403, request: request);
+              }
+              if (failureKind == 'unavailable recording') {
+                return http.Response('{"error":"Video unavailable"}', 404,
+                    headers: headers, request: request);
+              }
+            }
+            return http.Response(
+                jsonEncode(Video(
+                  videoId: id,
+                  isListed: failureKind != 'private recording',
+                  formatStreams: const [],
+                  adaptiveFormats: const [],
+                ).toJson()),
+                200,
+                headers: headers,
+                request: request);
+          });
+          addTearDown(client.close);
+          service = Service(httpClient: client, wait: (_) async {});
+
+          final target = song(id).copyWith(isListed: true);
+          final expectedQueue = [target, song('nextsong001')];
+          final occurrence = player.musicQueueSelectionOccurrence(target);
+          final original = player.state.currentlyPlaying;
+          final selecting = player.selectMusicOccurrence(
+              occurrence,
+              (_) => player.playVideo(expectedQueue,
+                  audio: true, fromMusic: true, songTap: true));
+          Completer<bool>? first;
+          if (failureKind != 'metadata refusal' &&
+              failureKind != 'unavailable recording') {
+            await until(() => preparer.requests.containsKey(id));
+            first = preparer.requests[id]!;
+            // A native refusal includes explicit evidence. Other terminal paths
+            // can return without a classified HTTP or decoder error.
+            if (failureKind == 'confirmed media refusal') {
+              preparer.sourceFailureCallbacks[id]!(ManualMusicSourceFailure(
+                  PlayerException(2004, 'Response code: 403', 0,
+                      nadekoMediaRefused: true)));
+            }
+            first.complete(false);
+          }
+          await selecting;
+
+          final failure = player.musicSelectionFeedback.value!;
+          expect(failure.failure?.showsNadekoAdvice, advice);
+          expect(
+              failure.failure?.reason ==
+                  PlaybackFailureReason.nadekoMediaRefused,
+              failureKind == 'confirmed media refusal');
+          expect(player.musicSelectionInstanceEntry(failure)?.videoId,
+              eligible ? id : isNull);
+          expect(player.state.currentlyPlaying, same(original));
+          expect(destinations, [nadeko.url]);
+
+          final switching = player.selectMusicSelectionInstance(failure, choice,
+              expectedGeneration: player.playbackInstanceChoiceGeneration);
+          if (!eligible) {
+            await switching;
+            expect(destinations, [nadeko.url]);
+            return;
+          }
+          await until(() => !identical(preparer.requests[id], first));
+          expect(player.state.currentlyPlaying, same(original));
+          expect(destinations, [nadeko.url, choice.url]);
+          preparer.requests[id]!.complete(true);
+          await switching;
+          expect(player.state.currentlyPlaying?.videoId, id);
+          expect(player.state.currentlyPlaying?.playbackConnection?.server,
+              choice);
+          expect(player.state.videos.map((video) => video.videoId),
+              expectedQueue.map((video) => video.videoId));
+          expect(player.musicSelectionInstanceEntry(failure), isNull);
+        });
+      }
 
       for (final staleSuccess in [false, true]) {
         test(
@@ -3991,6 +4256,156 @@ void main() {
         }
       });
 
+      for (final (scenario, automatic, status, ready) in [
+        ('same instance', true, 200, true),
+        ('native 404', true, 200, true),
+        ('native 410 with fallback disabled', false, 200, false),
+        ('native 404 and missing backup', true, 200, false),
+        ('native 404 and unexplained backup', true, 200, false),
+        ('disabled', false, 200, false),
+        ('exhausted audio', true, 200, false),
+        ('exhausted metadata', true, 503, false),
+        ('cooldown', true, 429, false),
+      ]) {
+        test('a Music tap handles missing audio ($scenario)', () async {
+          final previousCatalog = musicCatalogService;
+          final catalog = _MatchedUploadCatalog(song('alternate01'))
+            ..available = false;
+          musicCatalogService = catalog;
+          addTearDown(() => musicCatalogService = previousCatalog);
+          final selector = BackendSelector(
+              'ROUTE',
+              const [
+                BackendOption('0', 'First'),
+                BackendOption('1', 'Second'),
+                BackendOption('2', 'Third'),
+              ],
+              automaticFallback: automatic);
+          final primary = selector.withSelection(
+              const Server(id: 'music-primary', url: 'https://music.example'),
+              '0');
+          const backup =
+              Server(id: 'music-backup', url: 'https://backup.example');
+          final backupMissing = scenario == 'native 404 and missing backup';
+          final backupUnexplained =
+              scenario == 'native 404 and unexplained backup';
+          final useBackup = backupMissing || backupUnexplained;
+          await db.upsertServer(primary);
+          if (useBackup) await db.upsertServer(backup);
+          await PlaybackInstanceFallback.saveBackendRetries(db, 1);
+          await InstanceActivityPreferences.save(
+              db,
+              InstanceActivity.music,
+              InstanceActivityPreference(
+                  primaryChoice: InstanceActivityPreferences.choiceId(primary),
+                  backups: [
+                    if (useBackup) InstanceActivityPreferences.choiceId(backup)
+                  ]));
+          const id = 'emptysong01';
+          final requests = <String?>[];
+          final client = MockClient((request) async {
+            const json = {'content-type': 'application/json'};
+            if (request.url.path != '/api/v1/videos/$id') {
+              return http.Response('[]', 200, headers: json, request: request);
+            }
+            final origin = request.url.origin;
+            expect(origin, anyOf(primary.url, backup.url));
+            final choice = requestCookieValue(request.headers, 'ROUTE');
+            requests.add(choice);
+            if (origin == backup.url) {
+              return http.Response(
+                  backupMissing ? '{"error":"Video unavailable"}' : '{}',
+                  backupMissing ? 410 : 404,
+                  headers: json,
+                  request: request);
+            }
+            if (choice == '1' && useBackup) {
+              return http.Response('{"error":"Video unavailable"}', 404,
+                  headers: json, request: request);
+            }
+            if (choice == '1' && status != 200) {
+              return http.Response('{"error":"Metadata unavailable"}', status,
+                  headers: {
+                    ...json,
+                    if (status == 429) 'retry-after': '30',
+                  },
+                  request: request);
+            }
+            return http.Response(
+                jsonEncode(Video(
+                    videoId: id,
+                    isListed: true,
+                    adaptiveFormats: const [],
+                    formatStreams: const []).toJson()),
+                200,
+                headers: json,
+                request: request);
+          });
+          addTearDown(client.close);
+          service = Service(httpClient: client, wait: (_) async {});
+
+          final old = player.state.currentlyPlaying;
+          var finished = false;
+          final selecting = player.playVideo(
+              [song(id).copyWith(isListed: true)],
+              audio: true,
+              fromMusic: true,
+              songTap: true).whenComplete(() => finished = true);
+          await until(() => preparer.requests.containsKey(id));
+          final first = preparer.requests[id]!;
+          final missing = ManualMusicSourceFailure(switch (scenario) {
+            'native 404' ||
+            'native 404 and missing backup' ||
+            'native 404 and unexplained backup' =>
+              PlayerException(2004, 'Response code: 404', 0,
+                  uploadUnavailable: true),
+            'native 410 with fallback disabled' => PlayerException(
+                2004, 'Response code: 410', 0,
+                uploadUnavailable: true),
+            _ => const NoPlayableMusicRendition(),
+          });
+          first.completeError(missing);
+          await until(
+              () => finished || !identical(preparer.requests[id], first));
+          expect(player.state.currentlyPlaying, same(old));
+          final retry = preparer.requests[id]!;
+          if (retry != first) {
+            expect(automatic && status == 200, isTrue);
+            expect(catalog.requests, isEmpty);
+            if (ready) {
+              retry.complete(true);
+            } else {
+              retry.completeError(missing);
+            }
+          }
+          await selecting;
+
+          expect(requests, [
+            '0',
+            if (automatic) '1',
+            if (status == 503) '1',
+            if (useBackup) null,
+          ]);
+          expect(catalog.requests,
+              hasLength(!ready && status == 200 && !backupUnexplained ? 1 : 0));
+          if (catalog.requests case [(final original, final expected)]) {
+            expect(original.videoId, id);
+            expect(original.musicMetadata?.artist, 'Band');
+            expect(expected?.accountId, primary.accountId);
+          }
+          if (ready) {
+            final committed = player.state.currentlyPlaying;
+            expect(committed?.videoId, id);
+            expect(committed?.musicMetadata?.artist, 'Band');
+            expect(committed?.backendPlayback?.label, 'Second');
+          } else {
+            expect(player.state.currentlyPlaying, same(old));
+          }
+          expect(
+              selector.selectedValue(db.getAccount(primary.accountId)!), '0');
+        });
+      }
+
       for (final (
             status,
             expectBackup,
@@ -4112,8 +4527,7 @@ void main() {
               expectBackup ? [backup.url] : isEmpty);
           expect(destinations.where((origin) => origin == next.url),
               missingRendition ? [next.url] : isEmpty);
-          expect(catalog.requests.map((request) => request.$2?.accountId),
-              allEmpty ? [primary.accountId] : isEmpty);
+          expect(catalog.requests, isEmpty);
           if (expectBackup && !allEmpty) {
             expect(player.state.currentlyPlaying?.playbackConnection?.server,
                 missingRendition ? next : backup);

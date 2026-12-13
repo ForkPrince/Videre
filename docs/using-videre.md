@@ -43,8 +43,6 @@ Videre suggests NerdVPN and ChocolateMoo from the official Invidious directory, 
 | [DVBeckwitt](https://invidious.dvbeckwitt.duckdns.org) | Search, Watch, and Music playback have passed on a credential-free account. [Watch verification](verification/issue-49-sign-in.md#https-and-saved-nerdvpn-follow-up) · [Music verification](verification/bug-regression-pass.md#final-apk-android-acceptance) |
 | [ChocolateMoo](https://yt.chocolatemoo53.com) | November 26, 2026 — Music search, Music and Watch playback, and a Watch request using Backend4 after approving the media hosts. [Operator status](https://status.chocolatemoo53.com/) |
 
-You can still enter an instance address manually, including F5 or Nadeko. Saved entries remain available. [Nadeko verification](verification/issue-38-nadeko.md)
-
 To run your own instance, follow the [Invidious installation guide](https://docs.invidious.io/installation/).
 
 ## Your connection and privacy
@@ -129,6 +127,16 @@ bash tools/build_ffmpeg_android.sh build arm64-v8a
 Use `armeabi-v7a` with `android-arm` or `x86_64` with `android-x64` for the other splits. The ARMv7 build includes both the base and NEON FFmpegKit libraries. Run the native build without an ABI for a universal APK or app bundle.
 
 For a signed release on Windows, build FFmpeg on Linux or WSL and point `VIDERE_FFMPEG_DIR` at that output directory. Point `ANDROID_KEY_FILE` at your external Gradle signing properties file and run `pwsh -NoProfile -File ./tools/build_android_release.ps1`. The helper installs its pinned Android toolchain and expects `storeFile` to be an absolute path. Keep the keystore and passwords outside the checkout. [Release helper](../tools/build_android_release.ps1) · [Repository checks](../AGENTS.md)
+
+### Reading release stack traces
+
+Android release builds write Dart debug symbols to `build/dart-symbols/<version>+<build>/`. The Windows release helper and GitHub release workflow verify the build IDs in the split APKs, universal APK and app bundle, then save a checksummed `dart-symbols-*.zip` with the release assets.
+
+To decode a trace from App Logs, extract the symbols ZIP from the matching release and find the trace's `build_id` in `build-ids.json`. Use `app.android-arm.symbols` for ARMv7, `app.android-arm64.symbols` for ARM64 and `app.android-x64.symbols` for x86_64. For an ARMv7 trace saved in `trace.txt`, run
+
+```sh
+./submodules/flutter/bin/flutter symbolize -i trace.txt -d app.android-arm.symbols
+```
 
 ### Persistent NerdVPN test emulator
 

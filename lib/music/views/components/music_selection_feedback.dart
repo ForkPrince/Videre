@@ -9,6 +9,7 @@ import '../../../player/models/music_selection_feedback.dart';
 import '../../../player/models/playback_recovery.dart';
 import '../../../player/states/player.dart';
 import '../../../player/views/components/backend_recovery_notice.dart';
+import '../../../player/views/components/player_instance_picker.dart';
 import '../../../settings/views/components/profile_picker.dart';
 import '../../../videos/models/video.dart';
 import 'music_alternate_upload_button.dart';
@@ -26,15 +27,49 @@ String musicSelectionStatusLabel(
       : locals.musicSelectionLoading(selection.occurrence.title);
 }
 
+Future<void> Function()? _chooseMusicSelectionInstance(
+    BuildContext context, PlayerCubit player, MusicSelectionStatus selection) {
+  final video = player.musicSelectionInstanceEntry(selection);
+  if (video == null) return null;
+  bool current() =>
+      identical(video, player.musicSelectionInstanceEntry(selection));
+
+  if (identical(video, player.state.currentlyPlaying)) {
+    return activePlaybackInstanceAction(context, player, isCurrent: current);
+  }
+  final generation = player.playbackInstanceChoiceGeneration;
+  return playbackInstanceAction(context, video,
+      audio: true,
+      isCurrent: current,
+      onSelect: (choice) => player.selectMusicSelectionInstance(
+          selection, choice,
+          expectedGeneration: generation));
+}
+
 void showMusicSelectionRecovery(
     BuildContext context, PlayerCubit player, MusicSelectionStatus expected) {
   final locals = AppLocalizations.of(context)!;
+  final chooseInstance =
+      _chooseMusicSelectionInstance(context, player, expected);
+  final showInstances = expected.failed &&
+      chooseInstance == null &&
+      expected.backup == null &&
+      isOnlineMusicPlaybackEntry(expected.occurrence.entry);
   showDialog<void>(
     context: context,
     builder: (context) => AlertDialog(
       title: Text(expected.occurrence.title),
       content: Text(musicSelectionStatusLabel(locals, expected)),
       actions: [
+        if (chooseInstance != null)
+          TextButton(
+            onPressed: () {
+              Navigator.of(context).pop();
+              unawaited(chooseInstance());
+            },
+            child: Text(locals.chooseInstance),
+          ),
+        if (showInstances) const MusicInstanceSettingsButton(),
         if (expected.failure case final failure?) ...[
           RecordingFailureDetailsButton(failure: failure),
           RecordingMediaHostButton(failure: failure),
@@ -87,6 +122,17 @@ class MusicSelectionNotice extends StatelessWidget {
         final label = musicSelectionStatusLabel(locals, selection);
         final failure = selection.failure;
         final backup = selection.backup;
+        final chooseInstance =
+            _chooseMusicSelectionInstance(context, player, selection);
+        final showBackup = !compact &&
+            selection.failed &&
+            backup == null &&
+            player.canConfigureMusicSelectionBackup;
+        final showInstances = selection.failed &&
+            chooseInstance == null &&
+            backup == null &&
+            !showBackup &&
+            isOnlineMusicPlaybackEntry(selection.occurrence.entry);
         if (selection.failed && failure != null) {
           return Material(
             color: Theme.of(context).colorScheme.surfaceContainerHigh,
@@ -105,6 +151,13 @@ class MusicSelectionNotice extends StatelessWidget {
                         onPressed: () => player.retryMusicSelection(selection),
                         child: Text(locals.retry),
                       ),
+                      if (chooseInstance != null)
+                        TextButton(
+                          onPressed: chooseInstance,
+                          child: Text(locals.chooseInstance),
+                        ),
+                      if (showInstances)
+                        MusicInstanceSettingsButton(compact: compact),
                       if (backup != null)
                         TextButton(
                           onPressed: () =>
@@ -115,10 +168,7 @@ class MusicSelectionNotice extends StatelessWidget {
                       RecordingFailureDetailsButton(failure: failure),
                       RecordingMediaHostButton(failure: failure),
                       RecordingConnectionActionButton(failure: failure),
-                      if (!compact &&
-                          backup == null &&
-                          player.canConfigureMusicSelectionBackup)
-                        const MusicPlaybackBackupButton(),
+                      if (showBackup) const MusicPlaybackBackupButton(),
                     ],
                   ),
                 ],
@@ -151,9 +201,8 @@ class MusicSelectionNotice extends StatelessWidget {
                     tooltip: locals.retry,
                     icon: const Icon(Icons.refresh),
                     onPressed: () => player.retryMusicSelection(selection)),
-              if (!compact &&
-                  selection.failed &&
-                  player.canConfigureMusicSelectionBackup)
+              if (showInstances) MusicInstanceSettingsButton(compact: compact),
+              if (showBackup)
                 const Flexible(child: MusicPlaybackBackupButton()),
             ]),
           ),

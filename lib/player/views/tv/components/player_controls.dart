@@ -29,6 +29,7 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import '../../../../utils.dart';
 import '../../../../utils/models/paginated_list.dart';
 import '../../../states/player.dart';
+import '../../components/playback_instance_control.dart';
 
 class TvPlayerControls extends StatefulWidget {
   const TvPlayerControls({super.key});
@@ -38,12 +39,16 @@ class TvPlayerControls extends StatefulWidget {
 }
 
 class _TvPlayerControlsState extends State<TvPlayerControls> {
+  final _titleInstanceFocus = FocusNode(debugLabel: 'Watch playback instance');
+  final _transportFocus = FocusScopeNode(debugLabel: 'Watch transport');
   final _replayFocus = FocusNode(debugLabel: 'SponsorBlock Play once');
   final _dismissSponsorFocus =
       FocusNode(debugLabel: 'Close SponsorBlock notice');
 
   @override
   void dispose() {
+    _titleInstanceFocus.dispose();
+    _transportFocus.dispose();
     _replayFocus.dispose();
     _dismissSponsorFocus.dispose();
     super.dispose();
@@ -83,6 +88,8 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
           final recovery = context
               .select((PlayerCubit cubit) => cubit.state.backendRecovery);
           final failedRecovery = recovery?.phase == BackendRecoveryPhase.failed;
+          final showTitleInstance =
+              playerState.displayControls && !errored && !failedRecovery;
           final canChooseBackend = context.select(
               (PlayerCubit cubit) => canChoosePlayerBackend(cubit.state));
           final canChooseInstance = context
@@ -131,6 +138,14 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                           event.logicalKey == LogicalKeyboardKey.arrowUp &&
                           _replayFocus.parent != null) {
                         _replayFocus.requestFocus();
+                        return KeyEventResult.handled;
+                      }
+                      if (_titleInstanceFocus.hasFocus &&
+                          event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                        if (event is KeyDownEvent) {
+                          _transportFocus.requestFocus();
+                          cubit.showUi();
+                        }
                         return KeyEventResult.handled;
                       }
                       if (_replayFocus.hasFocus ||
@@ -203,8 +218,22 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                                   children: [
                                     Text(
                                       currentlyPlaying?.title ?? '',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
                                       style: textTheme.headlineLarge
                                           ?.copyWith(color: Colors.white),
+                                    ),
+                                    Visibility(
+                                      visible: showTitleInstance,
+                                      maintainState: true,
+                                      child: Padding(
+                                        padding: const EdgeInsets.only(top: 8),
+                                        child: PlaybackInstanceButton(
+                                          key: const ValueKey(
+                                              'tv-watch-instance-quick'),
+                                          focusNode: _titleInstanceFocus,
+                                        ),
+                                      ),
                                     ),
                                     Padding(
                                       padding: const EdgeInsets.only(top: 16.0),
@@ -221,14 +250,19 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                                               size: 40,
                                             ),
                                           ),
-                                          Padding(
-                                            padding: const EdgeInsets.only(
-                                                left: 8.0, right: 20),
-                                            child: Text(
-                                              currentlyPlaying?.author ?? '',
-                                              style: textTheme.headlineSmall
-                                                  ?.copyWith(
-                                                      color: Colors.white),
+                                          Flexible(
+                                            child: Padding(
+                                              padding:
+                                                  const EdgeInsetsDirectional
+                                                      .only(start: 8, end: 20),
+                                              child: Text(
+                                                currentlyPlaying?.author ?? '',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: textTheme.headlineSmall
+                                                    ?.copyWith(
+                                                        color: Colors.white),
+                                              ),
                                             ),
                                           )
                                         ],
@@ -257,6 +291,14 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                                     padding: const EdgeInsets.symmetric(
                                         horizontal: 8.0, vertical: 16),
                                     child: _TvTransportControls(
+                                      focusNode: _transportFocus,
+                                      onFocusTitle: showTitleInstance
+                                          ? () {
+                                              _titleInstanceFocus
+                                                  .requestFocus();
+                                              cubit.showUi();
+                                            }
+                                          : null,
                                       transport: Row(
                                         children: [
                                           Padding(
@@ -598,8 +640,11 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                                             showPlayerInstancePicker(context,
                                                 player: player),
                                         icon: const Icon(Icons.language),
-                                        label:
-                                            Text(locals.switchPlaybackInstance),
+                                        label: Text(recordingFailure
+                                                    ?.offersNadekoInstanceChoice ==
+                                                true
+                                            ? locals.chooseInstance
+                                            : locals.switchPlaybackInstance),
                                       ),
                                     ),
                                   if (recordingFailure != null) ...[
@@ -669,8 +714,14 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
 }
 
 class _TvTransportControls extends StatelessWidget {
-  const _TvTransportControls({required this.transport});
+  const _TvTransportControls({
+    required this.focusNode,
+    required this.onFocusTitle,
+    required this.transport,
+  });
 
+  final FocusScopeNode focusNode;
+  final VoidCallback? onFocusTitle;
   final Widget transport;
 
   @override
@@ -715,14 +766,28 @@ class _TvTransportControls extends StatelessWidget {
       );
     }
 
+    Widget topRow(Widget child) => Focus(
+          canRequestFocus: false,
+          onKeyEvent: (_, event) {
+            if (event.logicalKey != LogicalKeyboardKey.arrowUp ||
+                onFocusTitle == null) {
+              return KeyEventResult.ignored;
+            }
+            if (event is KeyDownEvent) onFocusTitle!();
+            return KeyEventResult.handled;
+          },
+          child: child,
+        );
+
     return FocusScope(
+      node: focusNode,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           if (hasChapterActions || canCycleVideoDisplay)
             Padding(
               padding: const EdgeInsets.only(bottom: 4),
-              child: Wrap(
+              child: topRow(Wrap(
                 spacing: 8,
                 children: [
                   if (hasOfflineChapters)
@@ -750,9 +815,12 @@ class _TvTransportControls extends StatelessWidget {
                       onInteract: controls.showUi,
                     ),
                 ],
-              ),
+              )),
             ),
-          transport,
+          if (hasChapterActions || canCycleVideoDisplay)
+            transport
+          else
+            topRow(transport),
         ],
       ),
     );

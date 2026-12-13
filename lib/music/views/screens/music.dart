@@ -153,7 +153,27 @@ class _OnlineSearchListing {
   final bool verifiedSongsOnly;
   final Server? backup;
   InstanceActivityPreference? retryBackupPreference;
-  List<Server> retryBackups = const [];
+  List<Server>? eligibleBackups;
+
+  Server? get retryBackup {
+    final current = backup;
+    final eligible = eligibleBackups;
+    if (current == null || eligible == null) return current;
+    return eligible
+        .where((server) => server.accountId == current.accountId)
+        .firstOrNull;
+  }
+
+  Iterable<Server> get retryBackups {
+    final current = backup;
+    final eligible = eligibleBackups ?? const <Server>[];
+    return current == null
+        ? eligible
+        : eligible.where((server) =>
+            server.accountId != current.accountId &&
+            !InstanceActivityPreferences.sameOrigin(server, current));
+  }
+
   final String? country;
   final SocksProxyConfig proxy;
   final hits = <MusicCatalogSearchHit>[];
@@ -527,6 +547,60 @@ class MusicScreen extends StatefulWidget {
         source.isCurrent &&
         player.playlistGeneration != generation &&
         player.state.currentlyPlaying?.videoId == song.videoId) {
+      source.navigator!.pop();
+    }
+  }
+
+  static Future<void> playPlaylistEntryOnInstance(
+      BuildContext context, List<Video> videos, Video verified, Server choice,
+      {required PlaylistReference reference,
+      required int startIndex,
+      required int expectedGeneration,
+      required bool Function() isCurrent}) async {
+    final source = ModalRoute.of(context);
+    final session = MusicLibrarySession(context.read<AppCubit>());
+    bool current() =>
+        context.mounted &&
+        source?.isActive != false &&
+        session.isCurrent &&
+        reference.matchesOwner(db) &&
+        isCurrent();
+    if (!current() || startIndex < 0 || startIndex >= videos.length) return;
+    final selected = videos[startIndex];
+    if (selected.videoId != verified.videoId) return;
+    final queue = [...videos];
+    queue[startIndex] = verified.copyWith(
+        queueEntryId: selected.queueEntryId,
+        index: selected.index,
+        indexId: selected.indexId);
+    if (isTv && source is! _PlayingMusicSourceRoute) {
+      await _openTvPlayer(
+          context,
+          _MusicTvPlayer(
+            videos: queue,
+            reference: reference,
+            startIndex: startIndex,
+            collectionDetail: true,
+            resultSong: true,
+            resultSongIsCurrent: current,
+            playbackInstance: choice,
+          ));
+      return;
+    }
+
+    final player = context.read<PlayerCubit>();
+    final occurrence = player.playbackOccurrenceRevision;
+    await player.playPlaylistOnInstance(queue, choice,
+        reference: reference,
+        startIndex: startIndex,
+        expectedGeneration: expectedGeneration,
+        audio: true,
+        isCurrent: current);
+    if (current() &&
+        source is _PlayingMusicSourceRoute &&
+        source.isCurrent &&
+        player.playbackOccurrenceRevision != occurrence &&
+        player.state.currentQueueId == playbackQueueId(queue[startIndex])) {
       source.navigator!.pop();
     }
   }
@@ -2000,10 +2074,14 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
             connectionCurrent: listing.connectionCurrent &&
                 (backup != null || primary == _effectiveMusicPrimary(session)));
         if (!ownsResults()) return;
-        if (backup == null) unawaited(_refreshSearchBackups(listing, session));
+        unawaited(_refreshSearchBackups(listing, session));
         rethrow;
       }
-    }, () => _submit(retryQuery: query, backup: backup));
+    }, () async {
+      if (identical(_onlineListing, listing) && _sameSession(session)) {
+        await _submit(retryQuery: query, backup: listing.retryBackup);
+      }
+    });
   }
 
   Future<void> _refreshSearchBackups(
@@ -2021,8 +2099,8 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
       return;
     }
     listing.retryBackupPreference = preference;
-    if (listing.retryBackups.isNotEmpty) {
-      setState(() => listing.retryBackups = const []);
+    if (listing.eligibleBackups != null) {
+      setState(() => listing.eligibleBackups = null);
     }
     try {
       final backups = await musicCatalogService.publicSearchBackups();
@@ -2031,7 +2109,7 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
           identical(_onlineListing, listing) &&
           identical(listing.retryBackupPreference, preference) &&
           listing.connectionCurrent) {
-        setState(() => listing.retryBackups = backups);
+        setState(() => listing.eligibleBackups = backups);
       }
     } catch (_) {
       // Backup eligibility is optional. Keep the original search error visible.
@@ -2641,7 +2719,8 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
               MusicSelectionOccurrence(
                   source: this,
                   id: playbackQueueId(selected),
-                  title: selected.musicMetadata!.title),
+                  title: selected.musicMetadata!.title,
+                  entry: selected),
               (_) => play(),
               isCurrent: current);
         }
@@ -3147,12 +3226,15 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
       String? section,
       PlaylistReference? reference,
       Future<void> Function({bool songTap})? onPlay,
+      MusicPlaylistInstanceSelection? onPlayOnInstance,
+      bool Function()? isPlaylistOccurrenceCurrent,
       String? queueTitle,
       List<CommunityMatch> matches = const [],
       bool collectionDetail = false,
+      Video? playlistEntry,
       Video? offlineSong}) {
     final track = queue[index];
-    final video = offlineSong ?? track.toVideo();
+    final video = offlineSong ?? playlistEntry ?? track.toVideo();
     final sourceIndex = track.playlistIndex;
     final displayPosition =
         (sourceIndex != null && sourceIndex >= 0 ? sourceIndex : index) + 1;
@@ -3200,6 +3282,8 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
 
     final actions = MusicLibraryActions(
       videos: [video],
+      onPlayOnInstance: onPlayOnInstance,
+      isCurrent: isPlaylistOccurrenceCurrent,
       onPlay: resultSong
           ? playRow
           : collectionDetail &&
@@ -3407,6 +3491,9 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
     if (failure != null && !showingPreview) {
       final artistFailure = failure is _ArtistOverviewNotFound ? failure : null;
       final artistQuery = artistFailure?.query;
+      final retryServer =
+          _browseRequest ? listing?.backup : listing?.retryBackup;
+      final coolingDown = _onlineCooldownErrorFor(retryServer) != null;
       return Center(
         child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
@@ -3422,7 +3509,7 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
               spacing: 8,
               children: [
                 FilledButton.icon(
-                  onPressed: _onlineCooldownErrorFor(listing?.backup) != null &&
+                  onPressed: coolingDown &&
                           (!_browseRequest ||
                               (failure is InvidiousServiceError &&
                                   failure.isRateLimited))
@@ -3444,25 +3531,7 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
                     isMusicBrowseConnectionFailure(failure))
                   const BrowseOfflineMusicButton(),
                 if (!_browseRequest && listing != null)
-                  for (final backup in listing.retryBackups)
-                    OutlinedButton.icon(
-                        key: ValueKey(('music-search-on', backup.accountId)),
-                        onPressed: _onlineCooldownErrorFor(backup) != null
-                            ? null
-                            : () {
-                                if (identical(_onlineListing, listing) &&
-                                    listing.connectionCurrent &&
-                                    listing.retryBackups.contains(backup)) {
-                                  unawaited(_submit(
-                                      retryQuery: listing.query,
-                                      backup: backup));
-                                }
-                              },
-                        icon: const Icon(Icons.search),
-                        label: Text(locals.musicSearchOnInstance(
-                            backup.name.trim().isEmpty
-                                ? Uri.parse(backup.url).host
-                                : backup.name))),
+                  ..._searchBackupActions(listing, locals),
               ],
             ),
           ]),
@@ -3678,12 +3747,46 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
           ? locals.instanceRateLimitedHelp
           : locals.musicCatalogError;
 
+  Iterable<Widget> _searchBackupActions(
+      _OnlineSearchListing listing, AppLocalizations locals) sync* {
+    for (final backup in listing.retryBackups) {
+      yield OutlinedButton.icon(
+        key: ValueKey(('music-search-on', backup.accountId)),
+        onPressed: _onlineCooldownErrorFor(backup) != null
+            ? null
+            : () {
+                if (identical(_onlineListing, listing) &&
+                    listing.connectionCurrent &&
+                    listing.retryBackups.contains(backup)) {
+                  unawaited(_submit(retryQuery: listing.query, backup: backup));
+                }
+              },
+        icon: const Icon(Icons.search),
+        label: Text(locals.musicSearchOnInstance(backup.name.trim().isEmpty
+            ? Uri.parse(backup.url).host
+            : backup.name)),
+      );
+    }
+  }
+
   Widget _onlinePageFooter(
       _OnlineSearchListing listing, AppLocalizations locals) {
     final preview = listing.artistPreview.isNotEmpty;
     final failure = preview ? _failure : listing.failure;
-    final coolingDown = _onlineCooldownErrorFor(listing.backup) != null;
+    final coolingDown = _onlineCooldownErrorFor(
+            preview ? listing.retryBackup : listing.backup) !=
+        null;
     final canAutoPage = !preview && listing.canAutoPage && !coolingDown;
+    void loadPage() {
+      if (!preview) {
+        unawaited(_loadMore(listing));
+      } else if (identical(_onlineListing, listing) &&
+          listing.connectionCurrent) {
+        unawaited(
+            _submit(retryQuery: listing.query, backup: listing.retryBackup));
+      }
+    }
+
     return MusicPaginationBoundary(
       onNearEnd: canAutoPage
           ? () => unawaited(_loadMore(listing, automatic: true))
@@ -3705,13 +3808,7 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
                     spacing: 8,
                     children: [
                       TextButton(
-                        onPressed: coolingDown
-                            ? null
-                            : () => preview
-                                ? unawaited(_submit(
-                                    retryQuery: listing.query,
-                                    backup: listing.backup))
-                                : unawaited(_loadMore(listing)),
+                        onPressed: coolingDown ? null : loadPage,
                         child: Text(
                             failure == null ? locals.loadMore : locals.retry),
                       ),
@@ -3722,6 +3819,8 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
                                 textAlign: TextAlign.center)),
                       if (isMusicBrowseConnectionFailure(failure))
                         const BrowseOfflineMusicButton(),
+                      if (preview && failure != null)
+                        ..._searchBackupActions(listing, locals),
                     ],
                   ),
           ),
@@ -4075,17 +4174,34 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
           itemBuilder: (_, position) {
             if (position < header.length) return header[position];
             final index = matching[position - header.length];
+            final video = videos[index];
+            final queueIndex = onlineIndices.indexOf(index);
             return _song(collection.tracks, index, layout,
                 selectionId: videos[index].queueEntryId!,
                 reference: reference,
                 collectionDetail: true,
+                playlistEntry: video,
+                isPlaylistOccurrenceCurrent: () =>
+                    _active(generation, session) &&
+                    identical(_collection, collection) &&
+                    !_songSelection.active &&
+                    !visibility.isHiddenInPlaylist(reference, video.videoId),
+                onPlayOnInstance: offline.enabled
+                    ? null
+                    : (verified, choice, expectedGeneration, current) =>
+                        MusicScreen.playPlaylistEntryOnInstance(
+                            context, onlineQueue, verified, choice,
+                            reference: reference,
+                            startIndex: queueIndex,
+                            expectedGeneration: expectedGeneration,
+                            isCurrent: current),
                 offlineSong:
                     offline.enabled && entries != null ? entries[index] : null,
                 onPlay: ({bool songTap = false}) => offline.enabled
                     ? playOffline(visible.indexOf(index), songTap: songTap)
                     : _playVideos(onlineQueue,
                         reference: reference,
-                        startIndex: onlineIndices.indexOf(index),
+                        startIndex: queueIndex,
                         songTap: songTap,
                         collectionDetail: true));
           },
@@ -4838,6 +4954,7 @@ class MusicScreenState extends State<MusicScreen> with WidgetsBindingObserver {
     } else if (_failure != null && retry != null) {
       body = _MusicPlaybackFailure(
           onRetry: retry,
+          offerInstanceSettings: isOnlineMusicPlaybackEntry(song),
           failure: RecordingPlaybackFailure(
               error: _failure!,
               instance: _linkedSongAttempt,
@@ -5337,10 +5454,21 @@ class _MusicTvPlayer extends StatelessWidget {
       if (playbackInstance case final choice?) {
         player.setEvent(const MediaEvent(state: MediaState.loading));
         try {
-          await player.playVideoOnInstance(videos.single, choice,
-              expectedGeneration: player.playbackInstanceChoiceGeneration,
-              audio: true,
-              isCurrent: resultSongIsCurrent);
+          final generation = player.playbackInstanceChoiceGeneration;
+          if (reference case final playlist?) {
+            await player.playPlaylistOnInstance(videos, choice,
+                reference: playlist,
+                startIndex: startIndex,
+                expectedGeneration: generation,
+                audio: true,
+                startAt: startAt,
+                isCurrent: resultSongIsCurrent);
+          } else {
+            await player.playVideoOnInstance(videos.single, choice,
+                expectedGeneration: generation,
+                audio: true,
+                isCurrent: resultSongIsCurrent);
+          }
         } catch (_) {
           // The route owns this attempt and keeps its retry on the chosen account.
         }
@@ -5461,6 +5589,8 @@ class _MusicTvPlayer extends StatelessWidget {
                           ? _MusicPlaybackFailure(
                               reason: player.playbackFailureReason,
                               failure: player.recordingPlaybackFailure,
+                              offerInstanceSettings:
+                                  isOnlineMusicPlaybackEntry(requested),
                               showBackup: playbackInstance == null &&
                                   player.playbackFailureReason ==
                                       PlaybackFailureReason
@@ -5482,6 +5612,8 @@ class _MusicTvPlayer extends StatelessWidget {
                       (state.currentlyPlaying == null &&
                           state.mediaEvent.state == MediaState.error)) {
                     return _MusicPlaybackFailure(
+                        offerInstanceSettings: isOnlineMusicPlaybackEntry(
+                            videos.elementAtOrNull(collection.startIndex ?? 0)),
                         showBackup: player.playbackFailureReason ==
                                 PlaybackFailureReason.temporaryStreamFailure &&
                             PlayerCubit.supportsPlaybackBackup(videos
@@ -5525,6 +5657,8 @@ class _MusicTvPlayer extends StatelessWidget {
                 if (state.isClosing ||
                     (state.videos.isEmpty && state.offlineVideos.isEmpty)) {
                   return _MusicPlaybackFailure(
+                      offerInstanceSettings:
+                          isOnlineMusicPlaybackEntry(requested),
                       showBackup: player.playbackFailureReason ==
                               PlaybackFailureReason.temporaryStreamFailure &&
                           PlayerCubit.supportsPlaybackBackup(
@@ -5614,12 +5748,14 @@ class _MusicPlaybackFailure extends StatelessWidget {
   final VoidCallback onRetry;
   final PlaybackFailureReason? reason;
   final bool showBackup;
+  final bool offerInstanceSettings;
   final RecordingPlaybackFailure? failure;
 
   const _MusicPlaybackFailure(
       {required this.onRetry,
       this.reason,
       this.showBackup = false,
+      this.offerInstanceSettings = false,
       this.failure});
 
   @override
@@ -5642,7 +5778,11 @@ class _MusicPlaybackFailure extends StatelessWidget {
               onPressed: () =>
                   showPlayerInstancePicker(context, player: player),
               icon: const Icon(Icons.language),
-              label: Text(locals.switchPlaybackInstance)),
+              label: Text(failure?.offersNadekoInstanceChoice == true
+                  ? locals.chooseInstance
+                  : locals.switchPlaybackInstance))
+        else if (offerInstanceSettings && !showBackup)
+          const MusicInstanceSettingsButton(),
         if (reason == PlaybackFailureReason.chooseMusicUpload)
           MusicAlternateUploadButton(player: context.read<PlayerCubit>()),
         if (failure case final details?) ...[
@@ -5708,6 +5848,8 @@ class _MusicTvAudio extends StatelessWidget {
           return _MusicPlaybackFailure(
               reason: player.playbackFailureReason,
               failure: player.recordingPlaybackFailure,
+              offerInstanceSettings:
+                  offline == null && isOnlineMusicPlaybackEntry(current),
               showBackup: offline == null &&
                   player.playbackFailureReason ==
                       PlaybackFailureReason.temporaryStreamFailure &&

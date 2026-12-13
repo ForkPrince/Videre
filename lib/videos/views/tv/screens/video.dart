@@ -70,7 +70,7 @@ class TvVideoScreen extends StatelessWidget {
           create: (context) => TvVideoCubit(const TvVideoState()),
         )
       ],
-      child: Scaffold(body: Builder(builder: (context) {
+      child: Scaffold(body: LayoutBuilder(builder: (context, viewport) {
         var tvState = context.watch<TvVideoCubit>().state;
         var videoState = context.watch<VideoCubit>().state;
         final videoCubit = context.read<VideoCubit>();
@@ -123,18 +123,22 @@ class TvVideoScreen extends StatelessWidget {
                 ? const SizedBox.shrink()
                 : Stack(
                     children: [
-                      videoState.video == null
-                          ? Container(color: colors.surface)
-                          : VideoThumbnailView(
-                              musicThumbnails:
-                                  videoState.video!.musicMetadata?.thumbnails,
-                              images: videoState.video!.videoThumbnails,
-                              deArrowThumbnail:
-                                  videoState.video!.deArrowThumbnailUrl,
-                              videoId: videoState.video!.videoId,
-                              decoration: const BoxDecoration()),
+                      SizedBox(
+                        width: viewport.maxWidth,
+                        height: viewport.maxHeight,
+                        child: VideoThumbnailView(
+                            musicThumbnails:
+                                videoState.video!.musicMetadata?.thumbnails,
+                            images: videoState.video!.videoThumbnails,
+                            deArrowThumbnail:
+                                videoState.video!.deArrowThumbnailUrl,
+                            videoId: videoState.video!.videoId,
+                            decoration: const BoxDecoration()),
+                      ),
                       AnimatedPositioned(
-                        top: tvState.showImage ? 315 : 0,
+                        top: tvState.showImage
+                            ? (viewport.maxHeight * 0.4).clamp(0.0, 315.0)
+                            : 0,
                         left: 0,
                         right: 0,
                         bottom: 0,
@@ -301,60 +305,84 @@ class TvVideoScreen extends StatelessWidget {
                                                 ),
                                                 Row(
                                                   children: [
-                                                    TvButton(
-                                                      onPressed: (context) =>
-                                                          showChannel(
-                                                              context,
-                                                              videoState.video
-                                                                      ?.authorId ??
-                                                                  ''),
-                                                      unfocusedColor: colors
-                                                          .surface
-                                                          .withValues(alpha: 0),
+                                                    Expanded(
                                                       child: Row(
-                                                        mainAxisSize:
-                                                            MainAxisSize.min,
                                                         children: [
-                                                          ChannelAvatar(
-                                                            name: videoState
-                                                                    .video
-                                                                    ?.author ??
-                                                                '',
-                                                            images: videoState
-                                                                .video
-                                                                ?.authorThumbnails,
-                                                            size: 40,
+                                                          Flexible(
+                                                            child: TvButton(
+                                                              onPressed: (context) =>
+                                                                  showChannel(
+                                                                      context,
+                                                                      videoState
+                                                                              .video
+                                                                              ?.authorId ??
+                                                                          ''),
+                                                              unfocusedColor:
+                                                                  colors
+                                                                      .surface
+                                                                      .withValues(
+                                                                          alpha:
+                                                                              0),
+                                                              child: Row(
+                                                                mainAxisSize:
+                                                                    MainAxisSize
+                                                                        .min,
+                                                                children: [
+                                                                  ChannelAvatar(
+                                                                    name: videoState
+                                                                            .video
+                                                                            ?.author ??
+                                                                        '',
+                                                                    images: videoState
+                                                                        .video
+                                                                        ?.authorThumbnails,
+                                                                    size: 40,
+                                                                  ),
+                                                                  Flexible(
+                                                                      child:
+                                                                          Padding(
+                                                                    padding: const EdgeInsets
+                                                                        .only(
+                                                                        left:
+                                                                            8.0,
+                                                                        right:
+                                                                            20),
+                                                                    child: Text(
+                                                                        videoState.video?.author ??
+                                                                            '',
+                                                                        maxLines:
+                                                                            1,
+                                                                        overflow:
+                                                                            TextOverflow.ellipsis),
+                                                                  )),
+                                                                ],
+                                                              ),
+                                                            ),
                                                           ),
-                                                          Padding(
-                                                            padding:
-                                                                const EdgeInsets
-                                                                    .only(
-                                                                    left: 8.0,
-                                                                    right: 20),
-                                                            child: Text(videoState
-                                                                    .video
-                                                                    ?.author ??
-                                                                ''),
-                                                          )
+                                                          Flexible(
+                                                            child: Padding(
+                                                              padding:
+                                                                  const EdgeInsets
+                                                                      .symmetric(
+                                                                      horizontal:
+                                                                          16.0),
+                                                              child: TvSubscribeButton(
+                                                                  channelId: videoState
+                                                                          .video
+                                                                          ?.authorId ??
+                                                                      '',
+                                                                  channelName:
+                                                                      videoState
+                                                                          .video
+                                                                          ?.author,
+                                                                  subCount: videoState
+                                                                          .video
+                                                                          ?.subCountText ??
+                                                                      ''),
+                                                            ),
+                                                          ),
                                                         ],
                                                       ),
-                                                    ),
-                                                    Padding(
-                                                      padding: const EdgeInsets
-                                                          .symmetric(
-                                                          horizontal: 16.0),
-                                                      child: TvSubscribeButton(
-                                                          channelId: videoState
-                                                                  .video
-                                                                  ?.authorId ??
-                                                              '',
-                                                          subCount: videoState
-                                                                  .video
-                                                                  ?.subCountText ??
-                                                              ''),
-                                                    ),
-                                                    Expanded(
-                                                      child: Container(),
                                                     ),
                                                     AnimatedOpacity(
                                                       opacity: tvState.showImage

@@ -238,6 +238,19 @@ void main() {
         return collection.tracks;
       }
 
+      test('$entry keeps an unknown recording on the original chart account',
+          () async {
+        respond = (request) async {
+          expect(requestedPage(request), '1');
+          return _json(chart([rankedSong(0)], count: 1), request);
+        };
+        final track = (await load()).single;
+        expect(track.toVideo().canRoutePublicly, isFalse);
+        expect(track.watchSource?.isProvisionalPlaylistOrigin, isTrue);
+        expect(track.watchSource?.resolve(db), musicPrimary);
+        expect(requests, hasLength(1));
+      });
+
       test('$entry skips an invalid row in a complete source page', () async {
         respond = (request) async {
           expect(requestedPage(request), '1');
@@ -677,8 +690,57 @@ void main() {
     final collection = await catalog.getPlaylist(_playlistId);
     final source = await db.getCurrentlySelectedServer();
     expect(song.toVideo().watchSource?.resolve(db), source);
-    expect(collection.tracks.single.toVideo().watchSource?.resolve(db), source);
+    expect(collection.tracks.single.toVideo().watchSource,
+        WatchVideoAccount.fromServer(source));
     expect(requests, hasLength(2));
+  });
+
+  test('public Music playlist keeps verifiable origin only for unknown songs',
+      () async {
+    await setMusicSource();
+    respond = (request) async {
+      expect(request.url.origin, musicPrimary.url);
+      return _json({
+        ..._playlist(count: 5, songs: [
+          {..._song(index: 7), 'indexId': 'unknown-copy'},
+          {..._song(id: _discoveryId(1), index: 8), 'isListed': true},
+          {..._song(id: _discoveryId(2), index: 9), 'isListed': false},
+          {..._song(id: _discoveryId(3), index: 10), 'premium': true},
+          {..._song(id: _discoveryId(4), index: 11), 'paid': true},
+        ]),
+        'isListed': true,
+      }, request);
+    };
+
+    final playlist = await catalog.getPublicPlaylistProgressively(_playlistId,
+        onProgress: (_) {}, isCurrent: () => true);
+    final videos = playlist.tracks.map((track) => track.toVideo()).toList();
+    final unknown = videos.first;
+    final origin = WatchVideoAccount.fromServer(musicPrimary);
+    expect(unknown.videoId, _songId);
+    expect(unknown.index, 7);
+    expect(unknown.indexId, 'unknown-copy');
+    expect(unknown.canRoutePublicly, isFalse);
+    expect(unknown.watchSource?.resolve(db), musicPrimary);
+    expect(unknown.watchSource, isNot(origin));
+    expect(unknown.watchSource?.asBound(), origin);
+    expect(videos[1].canRoutePublicly, isTrue);
+    for (final restricted in videos.skip(2)) {
+      expect(restricted.isListed, isFalse);
+      expect(restricted.watchSource, origin);
+    }
+    expect(requests, hasLength(1));
+  });
+
+  test('unknown Music playlist does not qualify unknown members', () async {
+    await setMusicSource();
+    respond = (request) async => _json(_playlist(count: 1), request);
+    final origin = await db.getCurrentlySelectedServer();
+    final playlist = await catalog.getPlaylist(_playlistId);
+    expect(playlist.isListed, isNull);
+    expect(playlist.tracks.single.toVideo().watchSource,
+        WatchVideoAccount.fromServer(origin));
+    expect(requests.single.url.origin, origin.url);
   });
 
   test(
@@ -875,6 +937,8 @@ void main() {
       String id, {
       String channel = _channelId,
       String host = origin,
+      String audioType = 'audio/mp4',
+      List<String> trackIds = const [],
     }) =>
         {
           ..._musicVideo(
@@ -883,14 +947,20 @@ void main() {
             title: 'Test artist - Test song (Official Audio)',
           ),
           'adaptiveFormats': [
-            {
-              'type': 'audio/mp4',
-              'itag': '140',
-              'url': '$host/videoplayback?id=$id',
-              'clen': '90',
-              'lmt': '0',
-              'projectionType': 'RECTANGULAR',
-            },
+            for (final trackId in trackIds.isEmpty ? [null] : trackIds)
+              {
+                'type': audioType,
+                'itag': '140',
+                'url': '$host/videoplayback?id=$id',
+                'clen': '90',
+                'lmt': '0',
+                'projectionType': 'RECTANGULAR',
+                if (trackId != null)
+                  'audioTrack': {
+                    'id': trackId,
+                    'audioIsDefault': trackId == 'en'
+                  },
+              },
           ],
         };
 
@@ -926,6 +996,71 @@ void main() {
         ]);
       },
     );
+
+    for (final reverse in [false, true]) {
+      test('checks the strongest search row ahead of weaker rows ($reverse)',
+          () async {
+        final exact = candidate(alternate);
+        final rows = [
+          candidate(_discoveryId(2))..remove('lengthSeconds'),
+          {...candidate(_discoveryId(3)), 'lengthSeconds': 213},
+          _musicVideo(_discoveryId(4)),
+          exact,
+        ];
+        respond = (request) async {
+          if (request.url.path.endsWith('/search')) {
+            return _json(reverse ? rows.reversed.toList() : rows, request);
+          }
+          final id = request.url.pathSegments.last;
+          return _json(
+              id == alternate
+                  ? exact
+                  : {...candidate(id), 'title': 'Test song (Live)'},
+              request);
+        };
+
+        final result = await catalog.prepareAlternateUpload(
+          await _playingSong(),
+          isCurrent: () => true,
+        );
+        expect(result.status, MusicAlternateUploadStatus.ready);
+        expect(result.automatic?.videoId, alternate);
+        expect(requests.map((request) => request.url.path), [
+          '/api/v1/search',
+          '/api/v1/videos/$alternate',
+        ]);
+      });
+    }
+
+    test('skips a preferred upload whose audio URL has conflicting tracks',
+        () async {
+      final replacement = _discoveryId(2);
+      final ambiguous = candidate(alternate, trackIds: ['en', 'es']);
+      final playable = candidate(replacement, audioType: '  AUDIO/MP4');
+      respond = (request) async {
+        if (request.url.path.endsWith('/search')) {
+          return _json([ambiguous, playable], request);
+        }
+        return _json(
+            request.url.path.endsWith(alternate) ? ambiguous : playable,
+            request);
+      };
+
+      final result = await catalog.prepareAlternateUpload(
+        await _playingSong(),
+        isCurrent: () => true,
+      );
+
+      expect(result.status, MusicAlternateUploadStatus.ready);
+      expect(result.automatic?.videoId, replacement);
+      expect(result.automatic?.adaptiveFormats?.single.url,
+          '$origin/videoplayback?id=$replacement');
+      expect(requests.map((request) => request.url.path), [
+        '/api/v1/search',
+        '/api/v1/videos/$alternate',
+        '/api/v1/videos/$replacement',
+      ]);
+    });
 
     test('manual search uses sparse playlist labels on their owning account',
         () async {
@@ -4432,6 +4567,10 @@ void main() {
           .save(MusicLibraryEntry.collection(listed, album: false));
       final reopened = await openSaved();
       expect(reopened.catalogAccount?.accountId, musicPrimary.accountId);
+      final reopenedSource = reopened.tracks.single.toVideo().watchSource;
+      expect(reopenedSource?.asBound(),
+          WatchVideoAccount.fromServer(musicPrimary));
+      expect(reopenedSource, isNot(reopenedSource?.asBound()));
       expect(await openSaved(), same(reopened));
       final refresh = await openSaved(forceRefresh: true);
       expect(refresh.catalogAccount?.accountId, musicPrimary.accountId);

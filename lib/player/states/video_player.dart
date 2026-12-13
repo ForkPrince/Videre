@@ -764,6 +764,10 @@ class VideoPlayerCubit extends MediaPlayerCubit<VideoPlayerState> {
     }
     if (event.betterPlayerEventType == BetterPlayerEventType.exception) {
       if (_backendRecoveryPending || _terminalErrorSent) return;
+      if (event.parameters?['nadekoMediaRefused'] == true &&
+          _reportNadekoMediaRefusal()) {
+        return;
+      }
       if (event.parameters?['nerdVpnRateLimited'] == true) {
         _emitTerminalPlaybackError(
             cause: InvidiousServiceError('Too many requests. Try again later.',
@@ -980,6 +984,18 @@ class VideoPlayerCubit extends MediaPlayerCubit<VideoPlayerState> {
           .firstOrNull
           ?.key;
 
+  bool _reportNadekoMediaRefusal() {
+    final route = _playbackOwner?.route ??
+        state.video?.playbackConnection ??
+        state.video?.backendPlayback;
+    if (_playbackOffline || !isNadekoPlaybackOrigin(route?.server)) {
+      return false;
+    }
+    const reason = PlaybackFailureReason.nadekoMediaRefused;
+    _emitTerminalPlaybackError(cause: reason, reason: reason);
+    return true;
+  }
+
   void _emitTerminalPlaybackError(
       {bool pauseDecoder = true,
       Object? cause,
@@ -1016,14 +1032,15 @@ class VideoPlayerCubit extends MediaPlayerCubit<VideoPlayerState> {
         state: MediaState.playing, type: MediaEventType.pause));
     player.setEvent(MediaEvent(
       state: MediaState.error,
-      value: route != null && (startFailure || blocked)
+      value: route != null &&
+              (startFailure ||
+                  blocked ||
+                  (!_playbackOffline && isNadekoPlaybackOrigin(route.server)) ||
+                  reason == PlaybackFailureReason.nadekoMediaRefused)
           ? RecordingPlaybackFailure(
               error: blocked
                   ? PlaybackFailureReason.separateMediaHost
-                  : cause ??
-                      reason ??
-                      _lastManifestHttpFailure ??
-                      StateError('Video source did not start'),
+                  : cause ?? reason ?? _lastManifestHttpFailure,
               instance: route.server,
               stage: stage,
               reason: failureReason,
@@ -1265,7 +1282,7 @@ class VideoPlayerCubit extends MediaPlayerCubit<VideoPlayerState> {
       if (_sourceBackendRetryable && video.backendPlayback != null) {
         Video? replacement;
         try {
-          replacement = await service.retryVideoBackend(
+          replacement = await player.retryPlaybackBackend(
             video,
             isCurrent: active,
             onRetry: (request) {
@@ -1564,6 +1581,13 @@ class VideoPlayerCubit extends MediaPlayerCubit<VideoPlayerState> {
       setupFailed = true;
       if (_isCurrentAttempt(generation, sourceIndex)) {
         final details = error is PlatformException ? error.details : null;
+        if (((details is Map && details['nadekoMediaRefused'] == true) ||
+                videoController
+                        ?.videoPlayerController?.value.nadekoMediaRefused ==
+                    true) &&
+            _reportNadekoMediaRefusal()) {
+          return;
+        }
         if ((details is Map && details['nerdVpnRateLimited'] == true) ||
             (videoController?.videoPlayerController?.value.nerdVpnRateLimited ??
                 false)) {
