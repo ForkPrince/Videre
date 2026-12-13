@@ -84,3 +84,26 @@ jobs:
         with:
           name: apks
           path: build/app/outputs/flutter-apk
+
+  linux-desktop:
+    name: Linux desktop build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+            libmpv-dev libepoxy-dev libjson-glib-dev
+      - run: git submodule init
+      - run: git submodule update
+      - run: ./submodules/flutter/bin/flutter config --no-analytics
+      - run: ./submodules/flutter/bin/flutter pub get
+      - name: Build Linux release bundle
+        run: ./submodules/flutter/bin/flutter build linux --release
+      - name: Archive Linux bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-desktop
+          path: build/linux/x64/release/bundle
