@@ -5,6 +5,8 @@ import 'package:clipious/utils/views/components/motion_animation.dart';
 import 'package:clipious/utils/views/components/navigation_switcher.dart';
 import 'package:clipious/utils/views/components/placeholders.dart';
 import 'package:clipious/utils/views/tv/components/tv_button.dart';
+import 'package:clipious/utils/views/components/auto_hide_mouse.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -361,4 +363,28 @@ void main() {
           Colors.purple);
     });
   }
+
+  testWidgets('TV mouse cursor hides when idle and returns on hover',
+      (tester) async {
+    await tester.pumpWidget(app(const Scaffold(
+        body: AutoHideMouse(
+            delay: Duration(seconds: 2), child: SizedBox.expand()))));
+    MouseCursor cursor() => tester
+        .widget<MouseRegion>(find
+            .descendant(
+                of: find.byType(AutoHideMouse),
+                matching: find.byType(MouseRegion))
+            .first)
+        .cursor;
+    expect(cursor(), MouseCursor.defer);
+    await tester.pump(const Duration(seconds: 2));
+    expect(cursor(), SystemMouseCursors.none);
+
+    final gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await gesture.addPointer(location: const Offset(10, 10));
+    addTearDown(gesture.removePointer);
+    await gesture.moveTo(const Offset(20, 20));
+    await tester.pump();
+    expect(cursor(), MouseCursor.defer);
+  });
 }

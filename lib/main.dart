@@ -39,6 +39,7 @@ import 'package:clipious/router.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils.dart';
 import 'package:clipious/utils/desktop_window.dart';
+import 'package:clipious/utils/views/components/auto_hide_mouse.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/workmanager.dart';
 import 'package:logging/logging.dart';
@@ -57,10 +58,10 @@ bool isTv = false;
 
 /// TV UI is driven by an Android remote's back button. On desktop there is no
 /// such button, so mirror it with the standard back keys.
-bool get _usesDesktopTvBackKeys =>
-    isTv &&
-    !kIsWeb &&
-    (Platform.isLinux || Platform.isWindows || Platform.isMacOS);
+bool get _usesDesktopTvBackKeys => isTv && _isDesktop;
+
+bool get _isDesktop =>
+    !kIsWeb && (Platform.isLinux || Platform.isWindows || Platform.isMacOS);
 
 void _goBack() {
   final focus = FocusManager.instance.primaryFocus;
@@ -80,6 +81,9 @@ Widget _desktopTvShortcuts(Widget child) {
     const SingleActivator(LogicalKeyboardKey.goBack): _goBack,
   }, child: child);
 }
+
+Widget _desktopMouse(Widget child) =>
+    _isDesktop ? AutoHideMouse(child: child) : child;
 
 late MediaHandler mediaHandler;
 
@@ -451,52 +455,56 @@ class _MyAppState extends State<MyApp> {
                 const SliderThemeData(inactiveTrackColor: Colors.blue);
 
             return MaterialApp.router(
-              builder: (context, child) => _desktopTvShortcuts(MotionScope(
-                  preference: motionPreference,
-                  child: Stack(children: [
-                    BlocListener<PlayerCubit, PlayerState>(
-                        listenWhen: (previous, current) =>
-                            !identical(
-                                previous.mediaEvent, current.mediaEvent) &&
-                            current.mediaEvent.state == MediaState.playing &&
-                            current.mediaEvent.type == MediaEventType.play,
-                        listener: _announcePlaybackInstance,
-                        child: SessionFocusGuard(
-                            blocked: state.globalLoading ||
-                                state.sessionRecoveryRequired,
-                            restoreFocus: isTv,
-                            child: MusicScreenPrivacyScope(
-                                enabled: musicScreenPrivacy,
-                                child: KeyedSubtree(
-                                    key: ValueKey(state.routeRevision),
-                                    child: child!)))),
-                    if (state.sessionRecoveryRequired)
-                      Positioned.fill(
-                        child: Material(
-                            color: Theme.of(context).colorScheme.surface,
-                            child: SafeArea(
-                                child: Center(
-                                    child: Padding(
-                                        padding: const EdgeInsets.all(24),
-                                        child: Column(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Text(
-                                                  AppLocalizations.of(context)!
-                                                      .profileRecoveryRequired,
-                                                  textAlign: TextAlign.center),
-                                              const SizedBox(height: 16),
-                                              Shortcuts(
-                                                  shortcuts: {
-                                                    LogicalKeySet(
-                                                            LogicalKeyboardKey
-                                                                .select):
-                                                        const ActivateIntent(),
-                                                  },
-                                                  child: FilledButton(
-                                                      autofocus: true,
-                                                      onPressed:
-                                                          state.globalLoading
+              builder: (context, child) =>
+                  _desktopMouse(_desktopTvShortcuts(MotionScope(
+                      preference: motionPreference,
+                      child: Stack(children: [
+                        BlocListener<PlayerCubit, PlayerState>(
+                            listenWhen: (previous, current) =>
+                                !identical(
+                                    previous.mediaEvent, current.mediaEvent) &&
+                                current.mediaEvent.state ==
+                                    MediaState.playing &&
+                                current.mediaEvent.type == MediaEventType.play,
+                            listener: _announcePlaybackInstance,
+                            child: SessionFocusGuard(
+                                blocked: state.globalLoading ||
+                                    state.sessionRecoveryRequired,
+                                restoreFocus: isTv,
+                                child: MusicScreenPrivacyScope(
+                                    enabled: musicScreenPrivacy,
+                                    child: KeyedSubtree(
+                                        key: ValueKey(state.routeRevision),
+                                        child: child!)))),
+                        if (state.sessionRecoveryRequired)
+                          Positioned.fill(
+                            child: Material(
+                                color: Theme.of(context).colorScheme.surface,
+                                child: SafeArea(
+                                    child: Center(
+                                        child: Padding(
+                                            padding: const EdgeInsets.all(24),
+                                            child: Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Text(
+                                                      AppLocalizations.of(
+                                                              context)!
+                                                          .profileRecoveryRequired,
+                                                      textAlign:
+                                                          TextAlign.center),
+                                                  const SizedBox(height: 16),
+                                                  Shortcuts(
+                                                      shortcuts: {
+                                                        LogicalKeySet(
+                                                                LogicalKeyboardKey
+                                                                    .select):
+                                                            const ActivateIntent(),
+                                                      },
+                                                      child: FilledButton(
+                                                          autofocus: true,
+                                                          onPressed: state
+                                                                  .globalLoading
                                                               ? null
                                                               : () async {
                                                                   try {
@@ -506,20 +514,21 @@ class _MyAppState extends State<MyApp> {
                                                                     // The recovery notice remains visible for another retry.
                                                                   }
                                                                 },
-                                                      child: Text(
-                                                          AppLocalizations.of(
-                                                                  context)!
-                                                              .retry))),
-                                            ]))))),
-                      ),
-                    if (state.globalLoading)
-                      const Positioned.fill(
-                          child: AbsorbPointer(
-                              child: ColoredBox(
-                                  color: Color(0x33000000),
-                                  child: Center(
-                                      child: CircularProgressIndicator())))),
-                  ]))),
+                                                          child: Text(
+                                                              AppLocalizations.of(
+                                                                      context)!
+                                                                  .retry))),
+                                                ]))))),
+                          ),
+                        if (state.globalLoading)
+                          const Positioned.fill(
+                              child: AbsorbPointer(
+                                  child: ColoredBox(
+                                      color: Color(0x33000000),
+                                      child: Center(
+                                          child:
+                                              CircularProgressIndicator())))),
+                      ])))),
               routerConfig: appRouter.config(
                   navigatorObservers: () => [MyRouteObserver()],
                   includePrefixMatches: true),
