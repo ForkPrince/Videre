@@ -1,0 +1,91 @@
+name: Auto release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    name: Android APKs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - run: git submodule init
+      - run: git submodule update
+      - run: ./submodules/flutter/bin/flutter config --no-analytics
+      - run: ./submodules/flutter/bin/flutter pub get
+      - name: Configure the Maven Central mirror for Flutter's Kotlin dependencies
+        run: |
+          install -D -m 644 .github/ci/flutter-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/videre-flutter-maven.gradle"
+      - name: Build FFmpeg from source
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential autoconf autogen automake libtool cmake pkg-config nasm curl xz-utils bzip2 unzip patch
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358'
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
+          bash tools/build_ffmpeg_android.sh fetch
+          bash tools/build_ffmpeg_android.sh build
+      - run: ./submodules/flutter/bin/flutter pub run flutter_native_splash:create
+      - name: Build APKs
+        run: ./submodules/flutter/bin/flutter build apk --profile --split-per-abi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apks
+          path: build/app/outputs/flutter-apk
+
+  linux:
+    name: Linux desktop
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev \
+            libmpv-dev libepoxy-dev libjson-glib-dev
+      - run: git submodule init
+      - run: git submodule update
+      - run: ./submodules/flutter/bin/flutter config --no-analytics
+      - run: ./submodules/flutter/bin/flutter pub get
+      - name: Build Linux release bundle
+        run: ./submodules/flutter/bin/flutter build linux --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-desktop
+          path: build/linux/x64/release/bundle
+
+  release:
+    name: Create release
+    needs: [android, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Pack Linux bundle
+        run: tar -C artifacts/linux-desktop -czf artifacts/videre-linux-x64.tar.gz .
+      - name: Name the release
+        id: release
+        run: |
+          version=$(sed -n 's/^version: \([0-9][0-9.]*\)+.*/\1/p' pubspec.yaml)
+          echo "tag=v${version:-0.0.0}-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+      - name: Create release and upload assets
+        uses: Twint-Studio/automatic-release@e7fd2d02de8880d18144e5d57ec29a6d5162c52d
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          tag: ${{ steps.release.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            artifacts/apks/*.apk
+            artifacts/videre-linux-x64.tar.gz
