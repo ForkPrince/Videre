@@ -26,11 +26,20 @@ jobs:
       - name: Configure the Maven Central mirror for Flutter's Kotlin dependencies
         run: |
           install -D -m 644 .github/ci/flutter-maven-central.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/videre-flutter-maven.gradle"
-      - name: Build FFmpeg from source
+      - name: Restore the FFmpeg build
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: build/ffmpeg-android
+          key: ffmpeg-android-${{ hashFiles('tools/ffmpeg_android/sources.lock', 'tools/ffmpeg_android/prepare.py', 'tools/build_ffmpeg_android.sh') }}
+      - name: Install the Android NDK
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential autoconf autogen automake libtool cmake pkg-config nasm curl xz-utils bzip2 unzip patch
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'ndk;28.2.13676358'
+      - name: Build FFmpeg from source
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/28.2.13676358"
           bash tools/build_ffmpeg_android.sh fetch
           bash tools/build_ffmpeg_android.sh build
