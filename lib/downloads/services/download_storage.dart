@@ -425,8 +425,6 @@ class DownloadStorage {
     } on MissingPluginException {
       // Desktop platforms have no Android document picker.
       return null;
-    } on PlatformException {
-      return null;
     }
   }
 
