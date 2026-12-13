@@ -572,6 +572,11 @@
   "@playNext": {
     "description": "Label to play the video after the current one."
   },
+  "hideVideo": "Hide video",
+  "unhideVideo": "Unhide video",
+  "videoHidden": "Video hidden",
+  "videoUnhidden": "Video unhidden",
+  "videoHideFailed": "Could not update the hidden video",
   "playNextAddedToQueue": "Video will play next",
   "@playNextAddedToQueue": {
     "description": "Pop up message to confirm that the video has been properly set to play next"
@@ -1453,6 +1458,12 @@
   "@deArrowWarning": {
     "description": "Warning message when the user enables DeArrow"
   },
+  "deArrowTitleMode": "Title mode",
+  "deArrowTitleModeDescription": "Choose how DeArrow titles are applied",
+  "deArrowTitleModeCurrent": "Current",
+  "deArrowTitleModeJs": "DeArrow.js",
+  "deArrowNormalizeTitles": "Normalize titles",
+  "deArrowNormalizeTitlesDescription": "Apply DeArrow.js title casing and cleanup",
   "copySettingsAsJson": "Copy settings as JSON to clipboard",
   "@copySettingsAsJson": {
     "description": "title for settings sections to allow users to copy their settings as json to make debugging easier"

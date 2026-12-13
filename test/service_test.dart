@@ -2887,8 +2887,9 @@ void main() {
             throwsA(isA<InvidiousServiceError>().having(
                 (error) => error.isRateLimited, 'rate limited', isTrue)));
       }
-      expect(
-          requests.map((request) => request.method), ['POST', 'DELETE', 'GET']);
+      expect(requests.map((request) => request.method),
+          ['POST', 'DELETE', 'GET', 'GET']);
+      expect(requests[2].url.host, 'inv.example');
       expect(requests.last.url.host, 'returnyoutubedislikeapi.com');
     });
 
@@ -3080,6 +3081,78 @@ void main() {
       expect((await account).videos, hasLength(2));
       expect((await channel).videos, hasLength(2));
       expect(storageLookups, 2);
+    });
+  });
+
+  group('optional third-party proxies', () {
+    late Service previous;
+    late SembastSqfDb owner;
+    late MockClient client;
+
+    setUp(() async {
+      previous = service;
+      owner = db = await SembastSqfDb.createInMemory();
+      await db.upsertServer(
+          const Server(url: 'https://instance.example', inUse: true));
+    });
+
+    tearDown(() async {
+      service = previous;
+      client.close();
+      await owner.close();
+    });
+
+    test('uses the instance DeArrow proxy when available', () async {
+      final requests = <Uri>[];
+      client = MockClient((request) async {
+        requests.add(request.url);
+        return http.Response(
+            '{"titles":[{"title":"Proxied"}],"thumbnails":[{"timestamp":2}],'
+            '"videoDuration":100,"randomTime":0.5}',
+            200);
+      });
+      service = Service(httpClient: client);
+
+      final branding = await service.getDeArrow('video000001');
+
+      expect(branding!.titles.single.title, 'Proxied');
+      expect(branding.videoDuration, 100);
+      expect(branding.randomTime, 0.5);
+      expect(
+          branding.thumbnailUrlFor(DeArrowMode.dearrowJs),
+          'https://instance.example/api/v1/third-party/dearrow/thumbnail/'
+          'video000001?time=2.0');
+      expect(requests.single.host, 'instance.example');
+    });
+
+    test('falls back to the public DeArrow API on 404', () async {
+      client = MockClient((request) async {
+        if (request.url.host == 'instance.example') {
+          return http.Response('not found', 404);
+        }
+        return http.Response(
+            '{"titles":[{"title":"Public"}],"thumbnails":[]}', 200);
+      });
+      service = Service(httpClient: client);
+
+      final branding = await service.getDeArrow('video000001');
+
+      expect(branding!.titles.single.title, 'Public');
+      expect(branding.thumbnailProxyBase, isNull);
+    });
+
+    test('uses the instance Return YouTube Dislike proxy when available',
+        () async {
+      client = MockClient((request) async => http.Response(
+          '{"id":"video000001","likes":10,"dislikes":4,"rating":4.0,'
+          '"viewCount":100}',
+          200));
+      service = Service(httpClient: client);
+
+      final dislike = await service.getDislikes('video000001');
+
+      expect(dislike.dislikes, 4);
+      expect(dislike.likes, 10);
     });
   });
 }

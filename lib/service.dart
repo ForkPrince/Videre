@@ -223,6 +223,8 @@ class Service {
     _SubscriptionList list
   })? _subscriptionMembership;
   int _subscriptionWriteRevision = 0;
+  final _thirdPartyProxySupport = <String, bool>{};
+  final _hiddenVideosSupport = <String, bool>{};
   static final _shortPreviewVideoId = RegExp(r'^[A-Za-z0-9_-]{11}$');
   static const _shortPreviewConcurrency = 3;
   static const _shortPreviewCacheSize = 192;
@@ -3398,7 +3400,58 @@ class Service {
     return segments;
   }
 
+  /// Probes an instance's optional third-party proxy on first use. The proxy
+  /// response is also the data request, so a supported instance costs no extra
+  /// round trip.
+  Future<({Response response, String origin})?> _thirdPartyProxy(
+      String kind, String path,
+      {required String videoId}) async {
+    try {
+      final request = await _buildRequest(path, pathParams: {':id': videoId});
+      final key = '$kind@${request.uri.origin}';
+      if (_thirdPartyProxySupport[key] == false) return null;
+      final response = await httpClient
+          .get(request.uri, headers: request.headers)
+          .timeout(const Duration(seconds: 3));
+      if (response.statusCode == 200) {
+        _thirdPartyProxySupport[key] = true;
+        return (response: response, origin: request.uri.origin);
+      }
+      if (response.statusCode == 404) {
+        _thirdPartyProxySupport[key] = false;
+      }
+    } catch (_) {
+      // No selected server, unreachable proxy, or invalid response.
+    }
+    return null;
+  }
+
+  DeArrow? _parseDeArrow(Response response, String videoId,
+      {String? thumbnailProxyBase}) {
+    try {
+      final data =
+          jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      final deArrow = DeArrow.fromJson(data);
+      deArrow.videoId = videoId;
+      deArrow.videoDuration = (data['videoDuration'] as num?)?.toDouble();
+      deArrow.randomTime = (data['randomTime'] as num?)?.toDouble();
+      deArrow.thumbnailProxyBase = thumbnailProxyBase;
+      return deArrow;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<DeArrow?> getDeArrow(String videoId) async {
+    final proxy = await _thirdPartyProxy(
+        'dearrow', '/api/v1/third-party/dearrow/branding/:id',
+        videoId: videoId);
+    if (proxy != null) {
+      final origin = proxy.origin;
+      final parsed = _parseDeArrow(proxy.response, videoId,
+          thumbnailProxyBase: '$origin/api/v1/third-party/dearrow/thumbnail/');
+      if (parsed != null) return parsed;
+    }
     try {
       String url = urlGetDeArrow.replaceAll(":id", videoId);
 
@@ -3406,10 +3459,7 @@ class Service {
       final response = await httpClient
           .get(Uri.parse(url))
           .timeout(const Duration(seconds: 3));
-      var body = utf8.decode(response.bodyBytes);
-      var deArrow = DeArrow.fromJson(jsonDecode(body));
-      deArrow.videoId = videoId;
-      return deArrow;
+      return _parseDeArrow(response, videoId);
     } catch (err) {
       return null;
     }
@@ -6050,9 +6100,77 @@ class Service {
         .copyWith(type: invidiousPlaylist);
   }
 
+  /// Whether this instance and signed-in account expose the fork's hidden
+  /// video API. A 404 means the server does not have it; auth failures are not
+  /// cached so signing in can enable it later in the same session.
+  Future<bool> supportsHiddenVideos() async {
+    try {
+      final request = await _buildRequest('/api/v1/auth/hidden',
+          query: {'page': '1', 'max_results': '1'}, authenticated: true);
+      final key = request.uri.origin;
+      final cached = _hiddenVideosSupport[key];
+      if (cached != null) return cached;
+      final response = await httpClient
+          .get(request.uri, headers: request.headers)
+          .timeout(const Duration(seconds: 3));
+      if (response.statusCode == 200) {
+        return _hiddenVideosSupport[key] = true;
+      }
+      if (response.statusCode == 404) {
+        return _hiddenVideosSupport[key] = false;
+      }
+    } catch (_) {
+      // No selected server or the request could not be made.
+    }
+    return false;
+  }
+
+  Future<List<String>> getHiddenVideos(
+      {int page = 1, int maxResults = 1500}) async {
+    final request = await _buildRequest('/api/v1/auth/hidden',
+        query: {'page': '$page', 'max_results': '$maxResults'},
+        authenticated: true);
+    final response = await httpClient
+        .get(request.uri, headers: request.headers)
+        .timeout(const Duration(seconds: 10));
+    final data = jsonDecode(utf8.decode(response.bodyBytes));
+    return data is List ? data.whereType<String>().toList() : const [];
+  }
+
+  Future<bool> hideVideo(String videoId) => _setHidden(videoId, hidden: true);
+
+  Future<bool> unhideVideo(String videoId) =>
+      _setHidden(videoId, hidden: false);
+
+  Future<bool> _setHidden(String videoId, {required bool hidden}) async {
+    try {
+      final request = await _buildRequest('/api/v1/auth/hidden/:id',
+          pathParams: {':id': videoId}, authenticated: true);
+      final response = hidden
+          ? await httpClient.post(request.uri, headers: request.headers)
+          : await httpClient.delete(request.uri, headers: request.headers);
+      return response.statusCode >= 200 && response.statusCode < 300;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<Dislike> getDislikes(String videoId) async {
     final customUrl =
         db.getSettings(returnYoutubeDislikeUrlSettingName)?.value ?? '';
+
+    if (customUrl.trim().isEmpty) {
+      final proxy = await _thirdPartyProxy('return-youtube-dislike',
+          '/api/v1/third-party/return-youtube-dislike/:id',
+          videoId: videoId);
+      if (proxy != null) {
+        try {
+          return Dislike.fromJson(handleResponse(proxy.response));
+        } catch (_) {
+          // Fall through to the public service.
+        }
+      }
+    }
 
     Uri uri = Uri.parse((customUrl.trim().isNotEmpty
             ? '${customUrl}votes?videoId='

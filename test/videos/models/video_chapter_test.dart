@@ -42,6 +42,26 @@ void main() {
   );
 
   test(
+    'reads chapters from the Invidious fork startTime field',
+    () {
+      final video = Video.fromJson({
+        'videoId': 'chaptered',
+        'chapters': [
+          {'title': 'Intro', 'startTime': 0},
+          {'title': 'Middle', 'startTime': '12.5'},
+          {'title': 'Duplicate', 'startTime': 12.5},
+        ],
+      });
+
+      final chapters = video.chaptersFor(duration);
+      expect(chapters.map((chapter) => (chapter.title, chapter.start)), [
+        ('Intro', Duration.zero),
+        ('Middle', const Duration(milliseconds: 12500)),
+      ]);
+    },
+  );
+
+  test(
     'uses creator chapters when supplied metadata has no playable entries',
     () {
       for (final metadata in [

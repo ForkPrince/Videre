@@ -27,11 +27,9 @@ class VideoChapter {
     for (final row in value) {
       if (row is! Map || row['title'] is! String) continue;
       final title = (row['title'] as String).trim();
-      final seconds = switch (row['startTimeSeconds']) {
-        final num value => value.toDouble(),
-        final String value => double.tryParse(value),
-        _ => null,
-      };
+      // Invidious returns startTimeSeconds; this fork's chapters use startTime.
+      final seconds =
+          _seconds(row['startTimeSeconds']) ?? _seconds(row['startTime']);
       final start = _startFromSeconds(seconds);
       if (title.isEmpty || start == null) continue;
       chapters.putIfAbsent(
@@ -41,6 +39,12 @@ class VideoChapter {
     }
     return chapters.values.toList()..sort((a, b) => a.start.compareTo(b.start));
   }
+
+  static double? _seconds(Object? value) => switch (value) {
+        final num value => value.toDouble(),
+        final String value => double.tryParse(value),
+        _ => null,
+      };
 
   static List<Map<String, Object>> writeList(List<VideoChapter> chapters) => [
         for (final chapter in chapters)

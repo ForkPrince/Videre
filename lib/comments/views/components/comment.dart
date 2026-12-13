@@ -4,6 +4,7 @@ import 'package:clipious/comments/views/components/comments.dart';
 import 'package:clipious/router.dart';
 import 'package:clipious/utils/views/components/text_linkified.dart';
 import 'package:clipious/utils/views/components/channel_avatar.dart';
+import 'package:clipious/utils/views/components/thumbnail.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/views/components/video_thumbnail.dart';
 import 'package:flutter/material.dart';
@@ -13,6 +14,9 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import '../../../player/states/player.dart';
 import '../../../utils/models/image_object.dart';
 import '../../models/comment.dart';
+import '../../models/comment_attachment.dart';
+import '../../models/comment_voice_reply.dart';
+import 'comment_voice_reply.dart';
 
 class SingleCommentView extends StatelessWidget {
   final Comment comment;
@@ -134,6 +138,19 @@ class SingleCommentView extends StatelessWidget {
                         video: video,
                         player: timestampButton == null ? player : null,
                       ),
+                      if (state.comment.attachment case final attachment?
+                          when attachment.isImage)
+                        _CommentImage(attachment: attachment),
+                      if (state.comment.voiceReply case final voiceReply?)
+                        CommentVoiceReplyView(reply: voiceReply)
+                      else if (state.comment.attachment case final attachment?
+                          when attachment.isAudio)
+                        CommentVoiceReplyView(
+                            reply: CommentVoiceReply(
+                                transcript: attachment.transcript,
+                                transcriptHtml: attachment.transcriptHtml,
+                                unavailableText: attachment.unavailableText,
+                                audioUrl: attachment.audioUrl)),
                       Row(
                         children: [
                           Visibility(
@@ -190,6 +207,36 @@ class SingleCommentView extends StatelessWidget {
           );
         },
       ),
+    );
+  }
+}
+
+class _CommentImage extends StatelessWidget {
+  final CommentAttachment attachment;
+
+  const _CommentImage({required this.attachment});
+
+  @override
+  Widget build(BuildContext context) {
+    if (attachment.imageThumbnails.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Text(attachment.unavailableText ?? ''),
+      );
+    }
+    final image = ClipRRect(
+      borderRadius: BorderRadius.circular(8),
+      child: Thumbnail(
+        images: attachment.imageThumbnails,
+        decoration: const BoxDecoration(),
+        width: double.infinity,
+      ),
+    );
+    final ratio = attachment.effectiveAspectRatio;
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child:
+          ratio == null ? image : AspectRatio(aspectRatio: ratio, child: image),
     );
   }
 }

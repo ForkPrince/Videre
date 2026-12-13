@@ -40,6 +40,7 @@ import '../../player/models/playback_pitch.dart';
 import '../../player/models/video_display_mode.dart';
 import '../../player/states/player.dart';
 import '../../recommendations/recommendation_service.dart';
+import '../../videos/models/dearrow.dart';
 import '../../utils.dart';
 import '../../utils/desktop_window.dart';
 import '../../utils/motion.dart';
@@ -899,6 +900,12 @@ class SettingsCubit extends Cubit<SettingsState> {
   setDearrowThumbnails(bool b) async =>
       await _set(dearrowThumbnailsSettingName, b);
 
+  setDearrowTitleMode(DeArrowMode mode) async =>
+      await _set(dearrowTitleModeSettingName, mode.name);
+
+  setDearrowNormalizeTitles(bool b) async =>
+      await _set(dearrowNormalizeTitlesSettingName, b);
+
   setSkipStep(int s) async => await _set(skipStepSettingName, s);
 
   setSkipExponentially(bool b) async =>
@@ -1322,6 +1329,13 @@ sealed class SettingsState with _$SettingsState {
 
   bool get dearrowThumbnails =>
       _get(dearrowThumbnailsSettingName)?.value == 'true';
+
+  DeArrowMode get dearrowTitleMode =>
+      DeArrowMode.fromStorage(_get(dearrowTitleModeSettingName)?.value) ??
+      DeArrowMode.current;
+
+  bool get dearrowNormalizeTitles =>
+      _get(dearrowNormalizeTitlesSettingName)?.value == 'true';
 
   bool get fullscreenOnRotate =>
       (_get(fullScreenOnLandscapeSettingName)?.value ?? "true") == "true";

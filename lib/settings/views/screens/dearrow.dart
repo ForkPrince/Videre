@@ -5,11 +5,34 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/settings/views/screens/settings.dart';
 import 'package:clipious/utils.dart';
+import 'package:clipious/videos/models/dearrow.dart';
 import 'package:settings_ui/settings_ui.dart';
 
 @RoutePage()
 class DeArrowSettingsScreen extends StatelessWidget {
   const DeArrowSettingsScreen({super.key});
+
+  Future<void> selectTitleMode(BuildContext context, SettingsCubit cubit,
+      SettingsState state, AppLocalizations locals) async {
+    final mode = await showDialog<DeArrowMode>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: Text(locals.deArrowTitleMode),
+        children: [
+          for (final option in DeArrowMode.values)
+            RadioListTile<DeArrowMode>(
+              title: Text(option == DeArrowMode.current
+                  ? locals.deArrowTitleModeCurrent
+                  : locals.deArrowTitleModeJs),
+              value: option,
+              groupValue: state.dearrowTitleMode,
+              onChanged: (value) => Navigator.pop(ctx, value),
+            ),
+        ],
+      ),
+    );
+    if (mode != null) await cubit.setDearrowTitleMode(mode);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -54,6 +77,23 @@ class DeArrowSettingsScreen extends StatelessWidget {
                         Text(locals.deArrowReplaceThumbnailsDescription),
                     initialValue: state.dearrowThumbnails,
                     onToggle: cubit.setDearrowThumbnails,
+                    enabled: state.dearrow,
+                  ),
+                  SettingsTile(
+                    title: Text(locals.deArrowTitleMode),
+                    description: Text(locals.deArrowTitleModeDescription),
+                    value: Text(state.dearrowTitleMode == DeArrowMode.current
+                        ? locals.deArrowTitleModeCurrent
+                        : locals.deArrowTitleModeJs),
+                    onPressed: state.dearrow
+                        ? (ctx) => selectTitleMode(ctx, cubit, state, locals)
+                        : null,
+                  ),
+                  SettingsTile.switchTile(
+                    title: Text(locals.deArrowNormalizeTitles),
+                    description: Text(locals.deArrowNormalizeTitlesDescription),
+                    initialValue: state.dearrowNormalizeTitles,
+                    onToggle: cubit.setDearrowNormalizeTitles,
                     enabled: state.dearrow,
                   ),
                 ],

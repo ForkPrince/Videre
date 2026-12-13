@@ -5,6 +5,7 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/settings/views/tv/screens/settings.dart';
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
+import 'package:clipious/videos/models/dearrow.dart';
 
 @RoutePage()
 class TvDearrowSettingsScreen extends StatelessWidget {
@@ -38,6 +39,30 @@ class TvDearrowSettingsScreen extends StatelessWidget {
                   trailing: Switch(
                       onChanged: state.dearrow ? (value) {} : null,
                       value: state.dearrowThumbnails),
+                ),
+                SettingsTile(
+                  title: locals.deArrowTitleMode,
+                  description: locals.deArrowTitleModeDescription,
+                  onSelected: state.dearrow
+                      ? (context) => settings.setDearrowTitleMode(
+                          state.dearrowTitleMode == DeArrowMode.current
+                              ? DeArrowMode.dearrowJs
+                              : DeArrowMode.current)
+                      : null,
+                  trailing: Text(state.dearrowTitleMode == DeArrowMode.current
+                      ? locals.deArrowTitleModeCurrent
+                      : locals.deArrowTitleModeJs),
+                ),
+                SettingsTile(
+                  title: locals.deArrowNormalizeTitles,
+                  description: locals.deArrowNormalizeTitlesDescription,
+                  onSelected: state.dearrow
+                      ? (context) => settings.setDearrowNormalizeTitles(
+                          !state.dearrowNormalizeTitles)
+                      : null,
+                  trailing: Switch(
+                      onChanged: state.dearrow ? (value) {} : null,
+                      value: state.dearrowNormalizeTitles),
                 ),
               ],
             ),

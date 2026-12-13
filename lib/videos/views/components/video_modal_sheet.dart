@@ -9,6 +9,7 @@ import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/utils.dart';
 import 'package:clipious/videos/views/components/add_to_playlist_button.dart';
 import 'package:clipious/videos/views/components/download_modal_sheet.dart';
+import 'package:clipious/videos/views/components/hide_video_button.dart';
 
 import '../../../main.dart';
 import '../../models/watch_video_selection.dart';
@@ -127,6 +128,7 @@ class VideoModalSheet extends StatelessWidget {
               children: [
                 WatchStatusButton(
                     video: video, afterChange: () => Navigator.pop(context)),
+                HideVideoButton(video: video),
                 AddToPlayListButton(
                   videoId: video.videoId,
                   video: video,
