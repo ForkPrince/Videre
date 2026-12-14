@@ -107,7 +107,7 @@ bool isDeArrowThumbnailUrl(String url) {
 /// A null result means no supported private route exists; callers must omit the
 /// image instead of fetching its original Google URL.
 String? invidiousImageUrl(String url, Server server,
-    {bool allowDeArrow = false}) {
+    {bool allowDeArrow = false, bool allowExternalImages = false}) {
   if (url.isEmpty) return url;
   final image = Uri.tryParse(url);
   final target = Uri.tryParse(server.url);
@@ -165,6 +165,10 @@ String? invidiousImageUrl(String url, Server server,
     } else if (RegExp(r'^/vi_webp/[^/]+/[^/]+\.webp$').hasMatch(image.path)) {
       path = image.path.replaceFirst('/vi_webp/', '/vi/');
       path = '${path.substring(0, path.length - 5)}.jpg';
+    } else if (image.path.startsWith('/c_exp/')) {
+      // Comment GIF/image attachments from the Invidious fork arrive as
+      // ytimg /c_exp/ URLs; instances proxy them through /ytimg.
+      path = '/ytimg${image.path}';
     }
   }
 
@@ -174,6 +178,14 @@ String? invidiousImageUrl(String url, Server server,
     return '$base$path$rawQuery';
   }
   if (isOfficialYoutubeUrl(image)) return null;
+  if (allowExternalImages &&
+      image.scheme == 'https' &&
+      image.host.isNotEmpty &&
+      !image.hasFragment) {
+    // Callers that explicitly opt in (comment attachments) may load
+    // non-Google external images directly; YouTube hosts above stay proxied.
+    return url;
+  }
   // Saved metadata and alternate Invidious hosts may advertise their own
   // image origin. Only recognized root image routes can move to this instance.
   final rawPath =

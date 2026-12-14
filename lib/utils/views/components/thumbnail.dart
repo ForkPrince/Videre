@@ -48,6 +48,10 @@ class Thumbnail extends StatelessWidget {
 
   final bool channelAvatar;
 
+  /// Load non-Google external images (e.g. comment attachments) directly
+  /// over HTTPS instead of dropping them. YouTube hosts stay proxied.
+  final bool allowExternalImages;
+
   /// Keep on-screen Music artwork in the owning profile's catalog cache.
   final bool musicArtwork;
 
@@ -64,6 +68,7 @@ class Thumbnail extends StatelessWidget {
       this.useInvidiousProxy = true,
       this.instanceOnly = false,
       this.channelAvatar = false,
+      this.allowExternalImages = false,
       this.musicArtwork = false,
       this.playbackSource,
       required this.decoration,
@@ -117,7 +122,9 @@ class Thumbnail extends StatelessWidget {
         ? url
         : channelAvatar && !instanceOnly
             ? invidiousAvatarUrl(url, server)
-            : invidiousImageUrl(url, server, allowDeArrow: url == replacement);
+            : invidiousImageUrl(url, server,
+                allowDeArrow: url == replacement,
+                allowExternalImages: allowExternalImages);
     ColorScheme colors = Theme.of(context).colorScheme;
     final artworkFallback = artworkImageBuilder == null ? null : fallback;
     return wrongMusicProfile ||

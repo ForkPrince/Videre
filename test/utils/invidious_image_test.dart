@@ -17,6 +17,42 @@ void main() {
     }
   });
 
+  test('comment GIF ytimg paths use the instance /ytimg proxy', () {
+    final url = invidiousImageUrl(
+        'https://i.ytimg.com/c_exp/UgxCWLoz/IMafAXACgPDdI_webp_animated_original_aspect_ratio.webp?sqp=CIGmtNcG',
+        server);
+    expect(url,
+        'https://instance.example/ytimg/c_exp/UgxCWLoz/IMafAXACgPDdI_webp_animated_original_aspect_ratio.webp?sqp=CIGmtNcG');
+    expect(invidiousImageUrl(url!, server), url);
+  });
+
+  test('external images load directly only when explicitly allowed', () {
+    const external = 'https://media.tenor.com/example/image.gif';
+    expect(invidiousImageUrl(external, server), isNull);
+    expect(invidiousImageUrl(external, server, allowExternalImages: true),
+        external);
+    expect(
+        invidiousImageUrl('http://media.tenor.com/example/image.gif', server,
+            allowExternalImages: true),
+        isNull);
+    expect(
+        invidiousImageUrl(
+            'https://user@media.tenor.com/example/image.gif', server,
+            allowExternalImages: true),
+        isNull);
+    expect(
+        invidiousImageUrl(
+            'https://media.tenor.com/example/image.gif#frag', server,
+            allowExternalImages: true),
+        isNull);
+    // YouTube hosts stay on the proxied path even when external is allowed.
+    expect(
+        invidiousImageUrl(
+            'https://i.ytimg.com/an_webp/video/mqdefault_6s.webp', server,
+            allowExternalImages: true),
+        isNull);
+  });
+
   test('Google avatar hosts use the instance image proxy', () {
     for (final url in [
       'https://yt3.googleusercontent.com/a%2Fb=s176-c-k-c0x00ffffff-no-rj',

@@ -3400,25 +3400,38 @@ class Service {
     return segments;
   }
 
-  /// Probes an instance's optional third-party proxy on first use. The proxy
-  /// response is also the data request, so a supported instance costs no extra
-  /// round trip.
+  /// Probes an instance's optional third-party proxy on first use.
+  ///
+  /// The probe uses an invalid video ID: fork instances answer 400 for it,
+  /// stock instances answer 404 for the unknown route. A data request cannot
+  /// distinguish those cases — a supported proxy may itself answer 404 when
+  /// the upstream service has no data for a video — so support is cached
+  /// from the probe only, never from a data response.
   Future<({Response response, String origin})?> _thirdPartyProxy(
       String kind, String path,
       {required String videoId}) async {
     try {
+      final probeRequest = await _buildRequest(path, pathParams: {':id': 'x'});
+      final key = '$kind@${probeRequest.uri.origin}';
+      final supported = _thirdPartyProxySupport[key];
+      if (supported == false) return null;
+      if (supported == null) {
+        final probe = await httpClient
+            .get(probeRequest.uri, headers: probeRequest.headers)
+            .timeout(const Duration(seconds: 3));
+        if (probe.statusCode == 404) {
+          _thirdPartyProxySupport[key] = false;
+          return null;
+        }
+        if (probe.statusCode != 400 && probe.statusCode != 200) return null;
+        _thirdPartyProxySupport[key] = true;
+      }
       final request = await _buildRequest(path, pathParams: {':id': videoId});
-      final key = '$kind@${request.uri.origin}';
-      if (_thirdPartyProxySupport[key] == false) return null;
       final response = await httpClient
           .get(request.uri, headers: request.headers)
           .timeout(const Duration(seconds: 3));
       if (response.statusCode == 200) {
-        _thirdPartyProxySupport[key] = true;
         return (response: response, origin: request.uri.origin);
-      }
-      if (response.statusCode == 404) {
-        _thirdPartyProxySupport[key] = false;
       }
     } catch (_) {
       // No selected server, unreachable proxy, or invalid response.

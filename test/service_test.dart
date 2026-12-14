@@ -23,6 +23,7 @@ import 'package:clipious/settings/models/instance_activity_preferences.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/utils/video_post_processing.dart';
 import 'package:clipious/videos/models/caption.dart';
+import 'package:clipious/videos/models/db/dearrow_cache.dart';
 import 'package:clipious/videos/models/db/progress.dart';
 import 'package:clipious/videos/models/dearrow.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
@@ -184,6 +185,42 @@ void main() {
     expect(video.title, 'Community title');
     expect(video.deArrowThumbnailUrl, isNull);
     expect(methods, ['GET']);
+  });
+
+  test('a stale DeArrow cache variant refetches title and thumbnail', () async {
+    final previous = service;
+    final owner = db = await SembastSqfDb.createInMemory();
+    await owner.saveSettings([
+      SettingsValue(dearrowSettingName, 'true'),
+      SettingsValue(dearrowThumbnailsSettingName, 'true'),
+      SettingsValue(dearrowNormalizeTitlesSettingName, 'true'),
+    ]);
+    await owner.upsertDeArrowCache(DeArrowCache('variant-video')
+      ..title = 'stale title'
+      ..url =
+          'https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=variant-video&time=30'
+      ..variant = 'current:false');
+    final client = MockClient((request) async {
+      if (request.method == 'HEAD') return http.Response('', 200);
+      return http.Response(
+          '{"titles":[{"title":"fresh title"}],'
+          '"thumbnails":[{"timestamp":5}]}',
+          200);
+    });
+    service = Service(httpClient: client);
+    addTearDown(() async {
+      service = previous;
+      client.close();
+      await owner.close();
+    });
+
+    final video = (await DeArrow.processVideos(
+            const [Video(videoId: 'variant-video', title: 'Original title')]))
+        .single;
+
+    expect(video.title, 'Fresh Title');
+    expect(video.deArrowThumbnailUrl, contains('time=5'));
+    expect(db.getDeArrowCache('variant-video')?.variant, 'current:true');
   });
 
   test('DeArrow metadata and thumbnail probes have a deadline', () async {
@@ -3122,7 +3159,9 @@ void main() {
           branding.thumbnailUrlFor(DeArrowMode.dearrowJs),
           'https://instance.example/api/v1/third-party/dearrow/thumbnail/'
           'video000001?time=2.0');
-      expect(requests.single.host, 'instance.example');
+      expect(requests, hasLength(2));
+      expect(requests.every((url) => url.host == 'instance.example'), isTrue);
+      expect(requests.first.path, endsWith('/x'));
     });
 
     test('falls back to the public DeArrow API on 404', () async {
@@ -3139,6 +3178,33 @@ void main() {
 
       expect(branding!.titles.single.title, 'Public');
       expect(branding.thumbnailProxyBase, isNull);
+    });
+
+    test('an upstream 404 does not disable the instance proxy', () async {
+      client = MockClient((request) async {
+        if (request.url.host == 'instance.example') {
+          if (request.url.path.endsWith('/x')) {
+            // The fork proxy rejects invalid IDs with 400; stock instances
+            // answer 404 for the unknown route.
+            return http.Response('Invalid video id.', 400);
+          }
+          if (request.url.path.contains('video000001')) {
+            return http.Response('upstream has no branding', 404);
+          }
+          return http.Response(
+              '{"titles":[{"title":"Proxied"}],"thumbnails":[]}', 200);
+        }
+        return http.Response(
+            '{"titles":[{"title":"Public"}],"thumbnails":[]}', 200);
+      });
+      service = Service(httpClient: client);
+
+      final first = await service.getDeArrow('video000001');
+      final second = await service.getDeArrow('video000002');
+
+      expect(first!.titles.single.title, 'Public');
+      expect(second!.titles.single.title, 'Proxied');
+      expect(second.thumbnailProxyBase, isNotNull);
     });
 
     test('uses the instance Return YouTube Dislike proxy when available',

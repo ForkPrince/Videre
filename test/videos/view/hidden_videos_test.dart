@@ -1,5 +1,7 @@
 import 'package:clipious/globals.dart';
 import 'package:clipious/service.dart';
+import 'package:clipious/settings/models/db/server.dart';
+import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/states/hidden_videos.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -67,5 +69,33 @@ void main() {
 
     expect(await HiddenVideos.instance.ensureLoaded(), isFalse);
     expect(HiddenVideos.instance.contains('one'), isFalse);
+  });
+
+  test('a failed load is retried on the next call', () async {
+    fake.supported = false;
+    expect(await HiddenVideos.instance.ensureLoaded(), isFalse);
+
+    fake.supported = true;
+    fake.hidden.add('one');
+    expect(await HiddenVideos.instance.ensureLoaded(), isTrue);
+    expect(HiddenVideos.instance.contains('one'), isTrue);
+  });
+
+  test('switching the selected server reloads hidden ids', () async {
+    final owner = db = await SembastSqfDb.createInMemory();
+    addTearDown(owner.close);
+    await owner.useServer(const Server(url: 'https://a.example'));
+    fake.hidden.add('one');
+    expect(await HiddenVideos.instance.ensureLoaded(), isTrue);
+    expect(HiddenVideos.instance.contains('one'), isTrue);
+
+    fake.hidden
+      ..remove('one')
+      ..add('two');
+    await owner.useServer(const Server(url: 'https://b.example'));
+
+    expect(await HiddenVideos.instance.ensureLoaded(), isTrue);
+    expect(HiddenVideos.instance.contains('one'), isFalse);
+    expect(HiddenVideos.instance.contains('two'), isTrue);
   });
 }

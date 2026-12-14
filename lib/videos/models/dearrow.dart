@@ -227,7 +227,9 @@ class DeArrow {
         result = result.copyWith(title: cache.title, deArrowed: true);
       }
       if (!doThumbnails) return result;
-      if (cache.url != null && _trustedThumbnail(cache.url!, instanceOrigin)) {
+      if (cacheMatches &&
+          cache.url != null &&
+          _trustedThumbnail(cache.url!, instanceOrigin)) {
         return result.copyWith(deArrowThumbnailUrl: cache.url, deArrowed: true);
       }
     }

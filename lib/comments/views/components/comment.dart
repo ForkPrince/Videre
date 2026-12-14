@@ -230,6 +230,7 @@ class _CommentImage extends StatelessWidget {
         images: attachment.imageThumbnails,
         decoration: const BoxDecoration(),
         width: double.infinity,
+        allowExternalImages: true,
       ),
     );
     final ratio = attachment.effectiveAspectRatio;

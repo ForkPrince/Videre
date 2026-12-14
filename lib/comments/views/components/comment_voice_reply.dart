@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 
@@ -16,6 +18,7 @@ class CommentVoiceReplyView extends StatefulWidget {
 
 class _CommentVoiceReplyViewState extends State<CommentVoiceReplyView> {
   AudioPlayer? _player;
+  StreamSubscription<PlayerState>? _playerStateSubscription;
   bool _loaded = false;
   bool _playing = false;
   String? _error;
@@ -24,7 +27,17 @@ class _CommentVoiceReplyViewState extends State<CommentVoiceReplyView> {
     final url = widget.reply.audioUrl;
     if (url == null || url.isEmpty) return;
     final player = _player ??= AudioPlayer();
+    final targetPlaying = !_playing;
     try {
+      _playerStateSubscription ??= player.playerStateStream.listen((state) {
+        // A finished clip reports completed; without this the button would
+        // keep showing pause after playback ends on its own.
+        final playing =
+            state.playing && state.processingState != ProcessingState.completed;
+        if (mounted && playing != _playing) {
+          setState(() => _playing = playing);
+        }
+      });
       if (_playing) {
         await player.pause();
       } else {
@@ -34,7 +47,7 @@ class _CommentVoiceReplyViewState extends State<CommentVoiceReplyView> {
         }
         await player.play();
       }
-      if (mounted) setState(() => _playing = !_playing);
+      if (mounted) setState(() => _playing = targetPlaying);
     } catch (error) {
       if (mounted) {
         setState(() {
@@ -46,6 +59,7 @@ class _CommentVoiceReplyViewState extends State<CommentVoiceReplyView> {
 
   @override
   void dispose() {
+    _playerStateSubscription?.cancel();
     _player?.dispose();
     super.dispose();
   }
