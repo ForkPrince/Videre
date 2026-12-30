@@ -1019,6 +1019,26 @@ class RecommendedRouteArgs {
 }
 
 /// generated route for
+/// [ReturnYoutubeDislikeSettingsScreen]
+class ReturnYoutubeDislikeSettingsRoute extends PageRouteInfo<void> {
+  const ReturnYoutubeDislikeSettingsRoute({List<PageRouteInfo>? children})
+      : super(
+          ReturnYoutubeDislikeSettingsRoute.name,
+          initialChildren: children,
+          argsEquality: false,
+        );
+
+  static const String name = 'ReturnYoutubeDislikeSettingsRoute';
+
+  static PageInfo page = PageInfo(
+    name,
+    builder: (data) {
+      return const ReturnYoutubeDislikeSettingsScreen();
+    },
+  );
+}
+
+/// generated route for
 /// [SearchChannelTab]
 class SearchChannelRoute extends PageRouteInfo<void> {
   const SearchChannelRoute({List<PageRouteInfo>? children})
@@ -1798,6 +1818,26 @@ class TvPlaylistRouteArgs {
   String toString() {
     return 'TvPlaylistRouteArgs{key: $key, playlist: $playlist, canDeleteVideos: $canDeleteVideos, reference: $reference, bookmarkOwner: $bookmarkOwner}';
   }
+}
+
+/// generated route for
+/// [TvReturnYoutubeDislikeSettingsScreen]
+class TvReturnYoutubeDislikeSettingsRoute extends PageRouteInfo<void> {
+  const TvReturnYoutubeDislikeSettingsRoute({List<PageRouteInfo>? children})
+      : super(
+          TvReturnYoutubeDislikeSettingsRoute.name,
+          initialChildren: children,
+          argsEquality: false,
+        );
+
+  static const String name = 'TvReturnYoutubeDislikeSettingsRoute';
+
+  static PageInfo page = PageInfo(
+    name,
+    builder: (data) {
+      return const TvReturnYoutubeDislikeSettingsScreen();
+    },
+  );
 }
 
 /// generated route for

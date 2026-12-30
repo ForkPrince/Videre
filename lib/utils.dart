@@ -33,9 +33,8 @@ var log = Logger('Utils');
 
 enum DeviceType { phone, tablet, tv }
 
-double tabletMaxVideoWidth = getDeviceType() == DeviceType.phone
-    ? double.infinity
-    : 500;
+double tabletMaxVideoWidth =
+    getDeviceType() == DeviceType.phone ? double.infinity : 500;
 
 bool isPhoneLandscape(BuildContext context) {
   var size = MediaQuery.sizeOf(context);
@@ -97,8 +96,7 @@ Future<void> showAlertDialog(
       return AlertDialog(
         title: Text(title),
         content: SingleChildScrollView(child: ListBody(children: body)),
-        actions:
-            actions ??
+        actions: actions ??
             <Widget>[
               TextButton(
                 child: Text(locals.ok),
@@ -128,15 +126,13 @@ void showSharingSheet(
   final selected = app?.state.server;
   // Capture this occurrence's position while it still uses the original
   // recording's timeline.
-  final playback = showTimestampOption
-      ? context.read<PlayerCubit>().state
-      : null;
+  final playback =
+      showTimestampOption ? context.read<PlayerCubit>().state : null;
   final online = playback?.currentlyPlaying;
   final timelineId = online == null
       ? playback?.offlineCurrentlyPlaying?.videoId
       : musicTimelineId(online);
-  final sharingPosition =
-      playback != null &&
+  final sharingPosition = playback != null &&
           links is Video &&
           links.videoId == timelineId &&
           !playback.hasEditedDownloadTimeline
@@ -198,8 +194,7 @@ void showSharingSheet(
                   ? links.getYoutubeLink(position?.inSeconds)
                   : links.getInvidiousLink(
                       Server(
-                        url:
-                            owner
+                        url: owner
                                 .getSettings(sharingInstanceUrlSettingName)
                                 ?.value ??
                             server.url,
@@ -442,12 +437,12 @@ ColorScheme getColorSchemeOutsideOfMaterial(
   required ColorScheme light,
 }) =>
     resolveThemeBrightness(
-          context,
-          context.read<SettingsCubit>().state.themeMode,
-        ) ==
-        Brightness.dark
-    ? dark
-    : light;
+              context,
+              context.read<SettingsCubit>().state.themeMode,
+            ) ==
+            Brightness.dark
+        ? dark
+        : light;
 
 SystemUiOverlayStyle getUiOverlayStyle(
   BuildContext context, {
@@ -501,11 +496,7 @@ TimeOfDay timeStringToTimeOfDay(String time) {
 }
 
 Orientation getOrientation() {
-  return (WidgetsBinding
-                  .instance
-                  .platformDispatcher
-                  .implicitView
-                  ?.physicalSize
+  return (WidgetsBinding.instance.platformDispatcher.implicitView?.physicalSize
                   .aspectRatio ??
               1) >
           1
@@ -532,9 +523,8 @@ Future<T?> showSafeModalBottomSheet<T>({
   RouteSettings? routeSettings,
 }) {
   return showModalBottomSheet<T>(
-    sheetAnimationStyle: AppMotion.allowsMovement(context)
-        ? null
-        : AnimationStyle.noAnimation,
+    sheetAnimationStyle:
+        AppMotion.allowsMovement(context) ? null : AnimationStyle.noAnimation,
     context: context,
     builder: (context) => SafeArea(child: builder(context)),
     useSafeArea: true, // ✅ Always enforced

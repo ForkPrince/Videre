@@ -40,7 +40,7 @@ import '../../player/models/playback_pitch.dart';
 import '../../player/models/video_display_mode.dart';
 import '../../player/states/player.dart';
 import '../../recommendations/recommendation_service.dart';
-import '../../videos/models/dearrow.dart';
+
 import '../../utils.dart';
 import '../../utils/desktop_window.dart';
 import '../../utils/motion.dart';
@@ -237,10 +237,10 @@ class SettingsCubit extends Cubit<SettingsState> {
   }
 
   Future<void> setNextRepeatMode() => _saveSettingInOrder(playerRepeat, () {
-    final next =
-        (state.playerRepeatMode.index + 1) % PlayerRepeat.values.length;
-    return next.toString();
-  });
+        final next =
+            (state.playerRepeatMode.index + 1) % PlayerRepeat.values.length;
+        return next.toString();
+      });
 
   Future<void> setLastSubtitle(String value) => _set(lastSubtitle, value);
 
@@ -265,8 +265,8 @@ class SettingsCubit extends Cubit<SettingsState> {
         final alreadyAllowed = await notifications.isNotificationAllowed();
         if (!current()) return EnableBackGroundNotificationResponse.cancelled;
         if (!alreadyAllowed) {
-          final allowed = await notifications
-              .requestPermissionToSendNotifications();
+          final allowed =
+              await notifications.requestPermissionToSendNotifications();
           if (!current()) return EnableBackGroundNotificationResponse.cancelled;
           if (!allowed) {
             return EnableBackGroundNotificationResponse.notificationsNotAllowed;
@@ -344,9 +344,8 @@ class SettingsCubit extends Cubit<SettingsState> {
         }
         if (encoded == null || !isCurrent() || !context.mounted) return;
         final date = DateTime.now().toIso8601String().split('T').first;
-        final name = fullBackup
-            ? 'videre-full-$date.json'
-            : 'videre-$date.json';
+        final name =
+            fullBackup ? 'videre-full-$date.json' : 'videre-$date.json';
         final saved = await files.invokeMethod<bool>('save', {
           'name': name,
           'text': encoded,
@@ -454,8 +453,8 @@ class SettingsCubit extends Cubit<SettingsState> {
         final message = fullBackup
             ? _fullBackupError(locals, error)
             : error is PlatformException
-            ? error.message ?? error.code
-            : error.toString();
+                ? error.message ?? error.code
+                : error.toString();
         showAlertDialog(context, locals.error, [Text(message)]);
       }
     } finally {
@@ -783,9 +782,9 @@ class SettingsCubit extends Cubit<SettingsState> {
   }
 
   Future<void> setPreserveAlbumTransitions(bool enabled) => _saveSettingInOrder(
-    preserveAlbumTransitionsSettingName,
-    enabled.toString,
-  );
+        preserveAlbumTransitionsSettingName,
+        enabled.toString,
+      );
 
   Future<void> setMusicStreamingQuality(MusicStreamingQuality quality) =>
       _saveSettingInOrder(musicStreamingQualitySettingName, () => quality.name);
@@ -813,10 +812,11 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> setMusicUnavailableSongAction(
     MusicUnavailableSongAction action,
-  ) => _saveSettingInOrder(
-    skipUnavailableSongsDuringAutoplaySettingName,
-    () => (action == MusicUnavailableSongAction.skip).toString(),
-  );
+  ) =>
+      _saveSettingInOrder(
+        skipUnavailableSongsDuringAutoplaySettingName,
+        () => (action == MusicUnavailableSongAction.skip).toString(),
+      );
 
   Future<void> setMusicRememberQueueAfterRestart(bool enabled) =>
       _saveSettingInOrder(
@@ -860,9 +860,9 @@ class SettingsCubit extends Cubit<SettingsState> {
       );
 
   Future<void> toggleMusicLibraryGridView() => _saveSettingInOrder(
-    musicLibraryGridViewSettingName,
-    () => (!state.musicLibraryGridView).toString(),
-  );
+        musicLibraryGridViewSettingName,
+        () => (!state.musicLibraryGridView).toString(),
+      );
 
   Future<void> setRouteRssByMediaType(bool enabled) =>
       _saveSettingInOrder(routeRssByMediaTypeSettingName, enabled.toString);
@@ -874,27 +874,30 @@ class SettingsCubit extends Cubit<SettingsState> {
     String name, {
     LocalMusicCategorySort? field,
     bool? descending,
-  }) => _saveSettingInOrder(name, () {
-    final current = LocalMusicCategoryOrder.fromValue(
-      state.settings[name]?.value,
-    );
-    return LocalMusicCategoryOrder(
-      field ?? current.field,
-      descending ?? current.descending,
-    ).value;
-  });
+  }) =>
+      _saveSettingInOrder(name, () {
+        final current = LocalMusicCategoryOrder.fromValue(
+          state.settings[name]?.value,
+        );
+        return LocalMusicCategoryOrder(
+          field ?? current.field,
+          descending ?? current.descending,
+        ).value;
+      });
 
   Future<void> updateMusicCollectionOrder(
     String name, {
     MusicCollectionSortField? field,
     bool? descending,
-  }) => _saveSettingInOrder(name, () {
-    final current = MusicCollectionOrder.decode(state.settings[name]?.value);
-    return MusicCollectionOrder(
-      field: field ?? current.field,
-      descending: descending ?? current.descending,
-    ).encode();
-  });
+  }) =>
+      _saveSettingInOrder(name, () {
+        final current =
+            MusicCollectionOrder.decode(state.settings[name]?.value);
+        return MusicCollectionOrder(
+          field: field ?? current.field,
+          descending: descending ?? current.descending,
+        ).encode();
+      });
 
   Future<void> setMusicDownloadOrder(MusicDownloadOrder order) =>
       _saveSettingInOrder(musicDownloadOrderSettingName, order.encode);
@@ -902,13 +905,14 @@ class SettingsCubit extends Cubit<SettingsState> {
   Future<void> updateMusicDownloadOrder({
     MusicDownloadSortField? field,
     bool? descending,
-  }) => _saveSettingInOrder(musicDownloadOrderSettingName, () {
-    final current = state.musicDownloadOrder;
-    return MusicDownloadOrder(
-      field: field ?? current.field,
-      descending: descending ?? current.descending,
-    ).encode();
-  });
+  }) =>
+      _saveSettingInOrder(musicDownloadOrderSettingName, () {
+        final current = state.musicDownloadOrder;
+        return MusicDownloadOrder(
+          field: field ?? current.field,
+          descending: descending ?? current.descending,
+        ).encode();
+      });
 
   Future<void> setMusicArtworkSwipe(bool enabled) =>
       _saveSettingInOrder(musicArtworkSwipeSettingName, enabled.toString);
@@ -944,9 +948,9 @@ class SettingsCubit extends Cubit<SettingsState> {
       _saveSettingInOrder(musicKeepPausedOnSkipSettingName, enabled.toString);
 
   Future<void> setMusicPlaybackVolume(double volume) => _saveSettingInOrder(
-    musicPlaybackVolumeSettingName,
-    () => (volume.isFinite ? volume.clamp(0.0, 1.0) : 1.0).toString(),
-  );
+        musicPlaybackVolumeSettingName,
+        () => (volume.isFinite ? volume.clamp(0.0, 1.0) : 1.0).toString(),
+      );
 
   Future<void> setMusicScreenPrivacy(bool enabled) =>
       _saveSettingInOrder(musicScreenPrivacySettingName, enabled.toString);
@@ -965,10 +969,11 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> setMusicCollectionDetailSongTapQueueScope(
     MusicSongTapQueueScope? scope,
-  ) => _saveSettingInOrder(
-    musicCollectionDetailSongTapQueueScopeSettingName,
-    () => scope?.name ?? 'inherit',
-  );
+  ) =>
+      _saveSettingInOrder(
+        musicCollectionDetailSongTapQueueScopeSettingName,
+        () => scope?.name ?? 'inherit',
+      );
 
   Future<void> setMusicRetainShuffleOnSongTap(bool enabled) =>
       _saveSettingInOrder(
@@ -987,7 +992,8 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   setNavigationBarLabelBehavior(
     NavigationDestinationLabelBehavior behavior,
-  ) async => await _set(navigationBarLabelBehaviorSettingName, behavior.name);
+  ) async =>
+      await _set(navigationBarLabelBehaviorSettingName, behavior.name);
 
   setDistractionFreeMode(bool b) async =>
       await _set(distractionFreeModeSettingName, b);
@@ -1115,8 +1121,9 @@ sealed class SettingsState with _$SettingsState {
   String? get locale => _get(localeSettingName)?.value;
 
   int get searchHistoryLimit => int.parse(
-    _get(searchHistoryLimitSettingName)?.value ?? searchHistoryDefaultLength,
-  );
+        _get(searchHistoryLimitSettingName)?.value ??
+            searchHistoryDefaultLength,
+      );
 
   double get lastSpeed => playbackSpeed(music: false);
 
@@ -1160,13 +1167,13 @@ sealed class SettingsState with _$SettingsState {
       getCountryFromCode(_get(browsingCountry)?.value ?? 'US');
 
   ThemePalette get themePalette => ThemePalette.values.firstWhere(
-    (value) => value.name == _get(themePaletteSettingName)?.value,
-    orElse: () => switch (_get(dynamicTheme)?.value) {
-      'true' => ThemePalette.dynamicColors,
-      'false' => ThemePalette.neutral,
-      _ => ThemePalette.classicPurple,
-    },
-  );
+        (value) => value.name == _get(themePaletteSettingName)?.value,
+        orElse: () => switch (_get(dynamicTheme)?.value) {
+          'true' => ThemePalette.dynamicColors,
+          'false' => ThemePalette.neutral,
+          _ => ThemePalette.classicPurple,
+        },
+      );
 
   bool get useDash => (_get(useDashSettingName)?.value ?? 'true') == 'true';
 
@@ -1203,14 +1210,14 @@ sealed class SettingsState with _$SettingsState {
       (_get(skipExponentialSettingName)?.value ?? 'true') == 'true';
 
   MotionPreference get motionPreference => MotionPreference.values.firstWhere(
-    (value) => value.name == _get(motionPreferenceSettingName)?.value,
-    orElse: () => MotionPreference.system,
-  );
+        (value) => value.name == _get(motionPreferenceSettingName)?.value,
+        orElse: () => MotionPreference.system,
+      );
 
   ThemeMode get themeMode => ThemeMode.values.firstWhere(
-    (element) => element.name == _get(themeModeSettingName)?.value,
-    orElse: () => ThemeMode.system,
-  );
+        (element) => element.name == _get(themeModeSettingName)?.value,
+        orElse: () => ThemeMode.system,
+      );
 
   bool get useSearchHistory =>
       (_get(useSearchHistorySettingName)?.value ?? 'true') == 'true';
@@ -1239,11 +1246,10 @@ sealed class SettingsState with _$SettingsState {
     var defaultLayout = HomeDataSource.defaultSettings();
     if (isTv) {
       final tvLayout = _get(tvAppLayoutSettingName)?.value;
-      final names =
-          (tvLayout ??
-                  savedLayout ??
-                  defaultLayout.map((e) => e.name).join(','))
-              .split(',');
+      final names = (tvLayout ??
+              savedLayout ??
+              defaultLayout.map((e) => e.name).join(','))
+          .split(',');
       final layout = [
         for (final name in names)
           for (final source in HomeDataSource.values)
@@ -1315,8 +1321,8 @@ sealed class SettingsState with _$SettingsState {
 
   MusicUnavailableSongAction get musicUnavailableSongAction =>
       _get(skipUnavailableSongsDuringAutoplaySettingName)?.value == 'true'
-      ? MusicUnavailableSongAction.skip
-      : MusicUnavailableSongAction.findAnotherVersion;
+          ? MusicUnavailableSongAction.skip
+          : MusicUnavailableSongAction.findAnotherVersion;
 
   bool get musicRememberQueueAfterRestart =>
       _get(musicRememberQueueAfterRestartSettingName)?.value != 'false';
@@ -1380,9 +1386,9 @@ sealed class SettingsState with _$SettingsState {
 
   MusicPreviousTrackPolicy get musicPreviousTrackPolicy =>
       _get(musicPreviousTrackPolicySettingName)?.value ==
-          MusicPreviousTrackPolicy.restartCurrentAfterThreshold.name
-      ? MusicPreviousTrackPolicy.restartCurrentAfterThreshold
-      : MusicPreviousTrackPolicy.previousTrack;
+              MusicPreviousTrackPolicy.restartCurrentAfterThreshold.name
+          ? MusicPreviousTrackPolicy.restartCurrentAfterThreshold
+          : MusicPreviousTrackPolicy.previousTrack;
 
   bool get musicPauseAtRepeat =>
       _get(musicPauseAtRepeatSettingName)?.value == 'true';
@@ -1436,8 +1442,8 @@ sealed class SettingsState with _$SettingsState {
 
   HomeContentMode get homeContentMode =>
       _get(homeContentModeSettingName)?.value == HomeContentMode.music.name
-      ? HomeContentMode.music
-      : HomeContentMode.videos;
+          ? HomeContentMode.music
+          : HomeContentMode.videos;
 
   NavigationDestinationLabelBehavior get navigationBarLabelBehavior =>
       NavigationDestinationLabelBehavior.values.firstWhere(

@@ -243,7 +243,8 @@ void main() {
 
     expect(video.title, 'Fresh Title');
     expect(video.deArrowThumbnailUrl, contains('time=5'));
-    expect(db.getDeArrowCache('variant-video')?.variant, 'js:ttrue:ntrue:ftrue');
+    expect(
+        db.getDeArrowCache('variant-video')?.variant, 'js:ttrue:ntrue:ftrue');
   });
 
   test('DeArrow metadata and thumbnail probes have a deadline', () async {

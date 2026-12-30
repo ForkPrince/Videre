@@ -7,7 +7,7 @@ import 'package:clipious/settings/views/tv/screens/settings.dart';
 import 'package:clipious/utils/views/tv/components/tv_button.dart';
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
 import 'package:clipious/utils/views/tv/components/tv_text_field.dart';
-import 'package:clipious/utils/views/tv/dialogs.dart';
+import 'package:clipious/utils.dart';
 
 @RoutePage()
 class TvReturnYoutubeDislikeSettingsScreen extends StatelessWidget {

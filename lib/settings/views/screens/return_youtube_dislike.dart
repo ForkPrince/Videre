@@ -6,7 +6,6 @@ import 'package:clipious/service.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/settings/views/components/proxy_source_tile.dart';
 import 'package:clipious/settings/views/screens/settings.dart';
-import 'package:clipious/utils.dart';
 import 'package:settings_ui/settings_ui.dart';
 
 @RoutePage()
@@ -27,7 +26,8 @@ class ReturnYoutubeDislikeSettingsScreen extends StatelessWidget {
             children: [
               TextField(
                 controller: controller,
-                decoration: InputDecoration(label: Text(locals.rydCustomInstance)),
+                decoration:
+                    InputDecoration(label: Text(locals.rydCustomInstance)),
               ),
               Text(
                 locals.rydCustomInstanceDescription,

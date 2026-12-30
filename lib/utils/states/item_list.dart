@@ -30,7 +30,8 @@ ItemListErrors _publicFeedError(Object err) {
       'missing' ||
       'signInRequired' ||
       'disabled' ||
-      'denied' => ItemListErrors.feedAccessDenied,
+      'denied' =>
+        ItemListErrors.feedAccessDenied,
       _ => ItemListErrors.couldNotFetchItems,
     };
   }
@@ -83,8 +84,7 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
     if (isClosed) return;
     final filter = _subscriptionList?.channelFilter?.value;
     final previous = _lastChannelFilter;
-    final changed =
-        previous?.exclude != filter?.exclude ||
+    final changed = previous?.exclude != filter?.exclude ||
         !setEquals(previous?.channelIds, filter?.channelIds);
     _lastChannelFilter = filter;
     if (changed) _filterRevision++;
@@ -147,8 +147,7 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
         !_loading &&
         !_sourceReloadPending &&
         state.itemList.getHasMore()) {
-      final position =
-          metrics ??
+      final position = metrics ??
           (scrollController.hasClients ? scrollController.position : null);
       if (position == null) return;
       if (position.maxScrollExtent * 0.9 < position.pixels) {
@@ -219,13 +218,11 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
             .isNotEmpty;
       }
 
-      for (
-        var i = 0;
-        i < additionalGroupPages &&
-            _subscriptionList?.canAutomaticallyPage == true &&
-            !hasNewMatches();
-        i++
-      ) {
+      for (var i = 0;
+          i < additionalGroupPages &&
+              _subscriptionList?.canAutomaticallyPage == true &&
+              !hasNewMatches();
+          i++) {
         // Successful pages stay retained, even if a later page fails.
         emit(state.copyWith(items: state.itemList.visibleItems(_items)));
         failedRequest = _appendPage;

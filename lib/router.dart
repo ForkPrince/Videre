@@ -31,6 +31,8 @@ import 'package:clipious/settings/views/screens/app_logs.dart';
 import 'package:clipious/settings/views/screens/appearance.dart';
 import 'package:clipious/settings/views/screens/browsing.dart';
 import 'package:clipious/settings/views/screens/dearrow.dart';
+import 'package:clipious/settings/views/screens/return_youtube_dislike.dart';
+import 'package:clipious/settings/views/tv/screens/return_youtube_dislike_settings.dart';
 import 'package:clipious/settings/views/screens/manage_servers.dart';
 import 'package:clipious/settings/views/screens/manage_single_server.dart';
 import 'package:clipious/settings/views/screens/notifications.dart';
@@ -153,6 +155,7 @@ class AppRouter extends RootStackRouter {
             AutoRoute(page: TvSelectFromListRoute.page),
             AutoRoute(page: TvTextFieldRoute.page),
             AutoRoute(page: TvDearrowSettingsRoute.page),
+            AutoRoute(page: TvReturnYoutubeDislikeSettingsRoute.page),
             AutoRoute(page: TvAppLayoutSettingsRoute.page),
             AutoRoute(page: TvFilterEditSettingsRoute.page),
             AutoRoute(page: TvFilterListSettingsRoute.page),

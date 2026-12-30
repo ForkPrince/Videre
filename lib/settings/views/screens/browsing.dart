@@ -6,7 +6,7 @@ import 'package:clipious/music/services/music_online_recents.dart';
 import 'package:clipious/recommendations/views/recommendation_settings.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
-import 'package:clipious/service.dart';
+
 import 'package:clipious/globals.dart';
 import 'package:clipious/router.dart';
 import 'package:clipious/settings/states/settings.dart';
@@ -61,7 +61,6 @@ class BrowsingSettingsScreen extends StatelessWidget {
         builder: (context) => const AlertDialog(
             content: SizedBox(width: 300, child: AppCustomizer())));
   }
-
 
   List<String> getCategories(BuildContext context) {
     var locals = AppLocalizations.of(context)!;

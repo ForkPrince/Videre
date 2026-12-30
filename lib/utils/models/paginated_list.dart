@@ -120,11 +120,11 @@ class PublicVideoFeedList extends SingleEndpointList<Video> {
   final PublicVideoFeed feed;
 
   PublicVideoFeedList(this.feed)
-    : super(
-        feed == PublicVideoFeed.popular
-            ? service.getPopular
-            : service.getTrending,
-      );
+      : super(
+          feed == PublicVideoFeed.popular
+              ? service.getPopular
+              : service.getTrending,
+        );
 }
 
 /// List of videos with no service calls, just a plain list
@@ -459,11 +459,9 @@ class SubscriptionVideoList extends PaginatedList<Video> {
 
       await Future.wait([
         loadAccount(),
-        for (
-          var i = 0;
-          i < queued.length && i < _maximumConcurrentChannels;
-          i++
-        )
+        for (var i = 0;
+            i < queued.length && i < _maximumConcurrentChannels;
+            i++)
           loadLocalChannels(),
       ]);
       final videos = [

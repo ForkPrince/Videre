@@ -782,6 +782,10 @@
       }
     }
   },
+  "rydReset": "Reset to default",
+  "@rydReset": {
+    "description": "Button to clear a custom RYD instance and use the default"
+  },
   "rydCustomInstance": "Custom RYD instance url",
   "@rydCustomInstance": {
     "description": "title for setting to set a custom ryd instance"
