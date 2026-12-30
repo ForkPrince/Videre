@@ -25,6 +25,7 @@ import 'package:share_plus/share_plus.dart';
 
 import 'utils/models/country.dart';
 import 'videos/models/video.dart';
+import 'videos/states/hidden_videos.dart';
 
 const phoneMax = 600;
 
@@ -32,8 +33,9 @@ var log = Logger('Utils');
 
 enum DeviceType { phone, tablet, tv }
 
-double tabletMaxVideoWidth =
-    getDeviceType() == DeviceType.phone ? double.infinity : 500;
+double tabletMaxVideoWidth = getDeviceType() == DeviceType.phone
+    ? double.infinity
+    : 500;
 
 bool isPhoneLandscape(BuildContext context) {
   var size = MediaQuery.sizeOf(context);
@@ -45,16 +47,18 @@ const List<LogicalKeyboardKey> selectKeys = [
   LogicalKeyboardKey.enter,
   LogicalKeyboardKey.numpadEnter,
   LogicalKeyboardKey.select,
-  LogicalKeyboardKey.open
+  LogicalKeyboardKey.open,
 ];
 const List<int> selectPhysicalKeys = [];
 
 bool isOk(LogicalKeyboardKey key, {PhysicalKeyboardKey? physicalKeyboardKey}) {
   log.fine(
-      'Received key event, Logical: ${key.debugName}, Physical ${physicalKeyboardKey?.debugName}');
+    'Received key event, Logical: ${key.debugName}, Physical ${physicalKeyboardKey?.debugName}',
+  );
   return selectKeys.any((element) => element == key) ||
-      selectPhysicalKeys
-          .any((element) => element == physicalKeyboardKey?.usbHidUsage);
+      selectPhysicalKeys.any(
+        (element) => element == physicalKeyboardKey?.usbHidUsage,
+      );
 }
 
 String prettyDurationCustom(Duration duration) {
@@ -79,8 +83,11 @@ NumberFormat compactCurrency = NumberFormat.compactCurrency(
 );
 
 Future<void> showAlertDialog(
-    BuildContext context, String title, List<Widget> body,
-    {List<Widget>? actions}) async {
+  BuildContext context,
+  String title,
+  List<Widget> body, {
+  List<Widget>? actions,
+}) async {
   var locals = AppLocalizations.of(context)!;
   return showDialog<void>(
     animationStyle: AppMotion.dialogStyle(context),
@@ -89,12 +96,9 @@ Future<void> showAlertDialog(
     builder: (BuildContext context) {
       return AlertDialog(
         title: Text(title),
-        content: SingleChildScrollView(
-          child: ListBody(
-            children: body,
-          ),
-        ),
-        actions: actions ??
+        content: SingleChildScrollView(child: ListBody(children: body)),
+        actions:
+            actions ??
             <Widget>[
               TextButton(
                 child: Text(locals.ok),
@@ -108,10 +112,13 @@ Future<void> showAlertDialog(
   );
 }
 
-void showSharingSheet(BuildContext context, ShareLinks links,
-    {bool showTimestampOption = false,
-    bool inPlayer = false,
-    bool Function()? isCurrent}) {
+void showSharingSheet(
+  BuildContext context,
+  ShareLinks links, {
+  bool showTimestampOption = false,
+  bool inPlayer = false,
+  bool Function()? isCurrent,
+}) {
   if (isCurrent?.call() == false) return;
   var locals = AppLocalizations.of(context)!;
   final profileId = db.profileId;
@@ -121,13 +128,15 @@ void showSharingSheet(BuildContext context, ShareLinks links,
   final selected = app?.state.server;
   // Capture this occurrence's position while it still uses the original
   // recording's timeline.
-  final playback =
-      showTimestampOption ? context.read<PlayerCubit>().state : null;
+  final playback = showTimestampOption
+      ? context.read<PlayerCubit>().state
+      : null;
   final online = playback?.currentlyPlaying;
   final timelineId = online == null
       ? playback?.offlineCurrentlyPlaying?.videoId
       : musicTimelineId(online);
-  final sharingPosition = playback != null &&
+  final sharingPosition =
+      playback != null &&
           links is Video &&
           links.videoId == timelineId &&
           !playback.hasEditedDownloadTimeline
@@ -189,14 +198,17 @@ void showSharingSheet(BuildContext context, ShareLinks links,
                   ? links.getYoutubeLink(position?.inSeconds)
                   : links.getInvidiousLink(
                       Server(
-                        url: owner
+                        url:
+                            owner
                                 .getSettings(sharingInstanceUrlSettingName)
                                 ?.value ??
                             server.url,
                       ),
-                      position?.inSeconds);
-              await SharePlus.instance
-                  .share(ShareParams(text: link.toString()));
+                      position?.inSeconds,
+                    );
+              await SharePlus.instance.share(
+                ShareParams(text: link.toString()),
+              );
               if (currentSession(context) &&
                   ModalRoute.of(context)?.isCurrent == true) {
                 Navigator.of(context).pop();
@@ -242,7 +254,7 @@ void showSharingSheet(BuildContext context, ShareLinks links,
                         Flexible(child: Text(locals.shareLinkWithTimestamp)),
                       ],
                     ),
-                  )
+                  ),
               ],
             ),
           );
@@ -256,7 +268,8 @@ void showSharingSheet(BuildContext context, ShareLinks links,
 
 DeviceType getDeviceType() {
   final data = MediaQueryData.fromView(
-      WidgetsBinding.instance.platformDispatcher.implicitView!);
+    WidgetsBinding.instance.platformDispatcher.implicitView!,
+  );
   return data.size.shortestSide < 600 ? DeviceType.phone : DeviceType.tablet;
 }
 
@@ -280,15 +293,21 @@ int getGridCount(BuildContext context) {
 
 double getGridAspectRatio(BuildContext context) {
   final fontSize = Theme.of(context).textTheme.bodyMedium?.fontSize ?? 14;
-  final scale =
-      max(1.0, MediaQuery.textScalerOf(context).scale(fontSize) / fontSize);
+  final scale = max(
+    1.0,
+    MediaQuery.textScalerOf(context).scale(fontSize) / fontSize,
+  );
   // Preserve the 16:9 artwork while giving labels their scaled vertical space.
   final labelHeight = getGridCount(context) > 1 ? 6 : 4;
   return 16 / (9 + labelHeight * scale);
 }
 
 okCancelDialog(
-    BuildContext context, String title, String message, Function() onOk) {
+  BuildContext context,
+  String title,
+  String message,
+  Function() onOk,
+) {
   var locals = AppLocalizations.of(context)!;
   showDialog(
     animationStyle: AppMotion.dialogStyle(context),
@@ -320,66 +339,85 @@ okCancelDialog(
 }
 
 Future<void> showTvAlertdialog(
-    BuildContext context, String title, List<Widget> body) {
+  BuildContext context,
+  String title,
+  List<Widget> body,
+) {
   var locals = AppLocalizations.of(context)!;
-  return showTvDialog(context: context, builder: (context) => body, actions: [
-    TvButton(
-      autofocus: true,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 16),
-        child: Text(locals.ok),
+  return showTvDialog(
+    context: context,
+    builder: (context) => body,
+    actions: [
+      TvButton(
+        autofocus: true,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 16),
+          child: Text(locals.ok),
+        ),
+        onPressed: (context) {
+          Navigator.of(context).pop();
+        },
       ),
-      onPressed: (context) {
-        Navigator.of(context).pop();
-      },
-    )
-  ]);
+    ],
+  );
 }
 
-Future<void> showTvDialog(
-    {required BuildContext context,
-    String? title,
-    required List<Widget> Function(BuildContext context) builder,
-    required List<Widget> actions}) {
+Future<void> showTvDialog({
+  required BuildContext context,
+  String? title,
+  required List<Widget> Function(BuildContext context) builder,
+  required List<Widget> actions,
+}) {
   var textTheme = Theme.of(context).textTheme;
 
-  return Navigator.of(context).push<void>(MaterialPageRoute<void>(
-    builder: (context) {
-      ColorScheme colors = Theme.of(context).colorScheme;
-      return Scaffold(
-        body: TvOverscan(
-          child: Column(children: [
-            if (title != null)
-              Text(title,
-                  style: textTheme.titleLarge?.copyWith(color: colors.primary)),
-            Expanded(
-              child: ListView(
-                children: builder(context),
-              ),
+  return Navigator.of(context).push<void>(
+    MaterialPageRoute<void>(
+      builder: (context) {
+        ColorScheme colors = Theme.of(context).colorScheme;
+        return Scaffold(
+          body: TvOverscan(
+            child: Column(
+              children: [
+                if (title != null)
+                  Text(
+                    title,
+                    style: textTheme.titleLarge?.copyWith(
+                      color: colors.primary,
+                    ),
+                  ),
+                Expanded(child: ListView(children: builder(context))),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: actions
+                      .map(
+                        (e) => Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: e,
+                        ),
+                      )
+                      .toList(),
+                ),
+              ],
             ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: actions
-                  .map((e) => Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: e,
-                      ))
-                  .toList(),
-            )
-          ]),
-        ),
-      );
-    },
-  ));
+          ),
+        );
+      },
+    ),
+  );
 }
 
 Country getCountryFromCode(String code) {
-  return countryCodes.firstWhere((element) => element.code == code,
-      orElse: () => Country('US', 'United States of America'));
+  return countryCodes.firstWhere(
+    (element) => element.code == code,
+    orElse: () => Country('US', 'United States of America'),
+  );
 }
 
 KeyEventResult onTvSelect(
-    KeyEvent event, BuildContext context, Function(BuildContext context) func) {
+  KeyEvent event,
+  BuildContext context,
+  Function(BuildContext context) func,
+) {
   if (event is KeyUpEvent) {
     log.fine('onTvSelect, ${event.logicalKey}, $event');
     if (isOk(event.logicalKey, physicalKeyboardKey: event.physicalKey)) {
@@ -398,33 +436,49 @@ Brightness resolveThemeBrightness(BuildContext context, ThemeMode mode) =>
       ThemeMode.system => MediaQuery.platformBrightnessOf(context),
     };
 
-ColorScheme getColorSchemeOutsideOfMaterial(BuildContext context,
-        {required ColorScheme dark, required ColorScheme light}) =>
+ColorScheme getColorSchemeOutsideOfMaterial(
+  BuildContext context, {
+  required ColorScheme dark,
+  required ColorScheme light,
+}) =>
     resolveThemeBrightness(
-                context, context.read<SettingsCubit>().state.themeMode) ==
-            Brightness.dark
-        ? dark
-        : light;
+          context,
+          context.read<SettingsCubit>().state.themeMode,
+        ) ==
+        Brightness.dark
+    ? dark
+    : light;
 
-SystemUiOverlayStyle getUiOverlayStyle(BuildContext context,
-    {required ColorScheme dark, required ColorScheme light}) {
-  var colorScheme =
-      getColorSchemeOutsideOfMaterial(context, dark: dark, light: light);
+SystemUiOverlayStyle getUiOverlayStyle(
+  BuildContext context, {
+  required ColorScheme dark,
+  required ColorScheme light,
+}) {
+  var colorScheme = getColorSchemeOutsideOfMaterial(
+    context,
+    dark: dark,
+    light: light,
+  );
 
   return SystemUiOverlayStyle(
-      systemNavigationBarColor: colorScheme.surface,
-      systemNavigationBarIconBrightness:
-          colorScheme.brightness == Brightness.dark
-              ? Brightness.light
-              : Brightness.dark,
-      statusBarColor: colorScheme.surface,
-      statusBarIconBrightness: colorScheme.brightness == Brightness.dark
-          ? Brightness.light
-          : Brightness.dark);
+    systemNavigationBarColor: colorScheme.surface,
+    systemNavigationBarIconBrightness: colorScheme.brightness == Brightness.dark
+        ? Brightness.light
+        : Brightness.dark,
+    statusBarColor: colorScheme.surface,
+    statusBarIconBrightness: colorScheme.brightness == Brightness.dark
+        ? Brightness.light
+        : Brightness.dark,
+  );
 }
 
-List<Video> filteredVideos(List<Video> videos) =>
-    videos.where((element) => !element.filterHide).toList();
+List<Video> filteredVideos(List<Video> videos) => videos
+    .where(
+      (element) =>
+          !element.filterHide &&
+          !HiddenVideos.instance.contains(element.videoId),
+    )
+    .toList();
 
 String getWeekdayName(int weekday) {
   final DateTime now = DateTime.now().toLocal();
@@ -447,7 +501,11 @@ TimeOfDay timeStringToTimeOfDay(String time) {
 }
 
 Orientation getOrientation() {
-  return (WidgetsBinding.instance.platformDispatcher.implicitView?.physicalSize
+  return (WidgetsBinding
+                  .instance
+                  .platformDispatcher
+                  .implicitView
+                  ?.physicalSize
                   .aspectRatio ??
               1) >
           1
@@ -474,8 +532,9 @@ Future<T?> showSafeModalBottomSheet<T>({
   RouteSettings? routeSettings,
 }) {
   return showModalBottomSheet<T>(
-    sheetAnimationStyle:
-        AppMotion.allowsMovement(context) ? null : AnimationStyle.noAnimation,
+    sheetAnimationStyle: AppMotion.allowsMovement(context)
+        ? null
+        : AnimationStyle.noAnimation,
     context: context,
     builder: (context) => SafeArea(child: builder(context)),
     useSafeArea: true, // ✅ Always enforced

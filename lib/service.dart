@@ -118,6 +118,19 @@ const urlGetDislikes = 'https://returnyoutubedislikeapi.com/votes?videoId=';
 const urlGetClearHistory = '/api/v1/auth/history';
 const urlAddDeleteHistory = '/api/v1/auth/history/:id';
 
+/// Optional third-party services that an instance may proxy.
+enum ThirdPartyService {
+  deArrow('dearrow', '/api/v1/third-party/dearrow/branding/:id'),
+  returnYoutubeDislike('return-youtube-dislike',
+      '/api/v1/third-party/return-youtube-dislike/:id');
+
+  const ThirdPartyService(this.kind, this.path);
+
+  /// Namespace of the cached support probe.
+  final String kind;
+  final String path;
+}
+
 /// The caller owns the visible lifetime of an interactive video load.
 class VideoLoadObserver {
   final bool Function() isCurrent;
@@ -3400,33 +3413,43 @@ class Service {
     return segments;
   }
 
-  /// Probes an instance's optional third-party proxy on first use.
+  /// Probes an instance's optional third-party proxy once.
   ///
   /// The probe uses an invalid video ID: fork instances answer 400 for it,
   /// stock instances answer 404 for the unknown route. A data request cannot
   /// distinguish those cases — a supported proxy may itself answer 404 when
   /// the upstream service has no data for a video — so support is cached
-  /// from the probe only, never from a data response.
-  Future<({Response response, String origin})?> _thirdPartyProxy(
-      String kind, String path,
-      {required String videoId}) async {
+  /// from the probe only, never from a data response. Returns null when the
+  /// probe could not determine support.
+  Future<bool?> thirdPartyProxyAvailable(ThirdPartyService thirdParty) async {
     try {
-      final probeRequest = await _buildRequest(path, pathParams: {':id': 'x'});
-      final key = '$kind@${probeRequest.uri.origin}';
-      final supported = _thirdPartyProxySupport[key];
-      if (supported == false) return null;
-      if (supported == null) {
-        final probe = await httpClient
-            .get(probeRequest.uri, headers: probeRequest.headers)
-            .timeout(const Duration(seconds: 3));
-        if (probe.statusCode == 404) {
-          _thirdPartyProxySupport[key] = false;
-          return null;
-        }
-        if (probe.statusCode != 400 && probe.statusCode != 200) return null;
-        _thirdPartyProxySupport[key] = true;
+      final probeRequest =
+          await _buildRequest(thirdParty.path, pathParams: {':id': 'x'});
+      final key = '${thirdParty.kind}@${probeRequest.uri.origin}';
+      final cached = _thirdPartyProxySupport[key];
+      if (cached != null) return cached;
+      final probe = await httpClient
+          .get(probeRequest.uri, headers: probeRequest.headers)
+          .timeout(const Duration(seconds: 3));
+      if (probe.statusCode == 404) {
+        return _thirdPartyProxySupport[key] = false;
       }
-      final request = await _buildRequest(path, pathParams: {':id': videoId});
+      if (probe.statusCode == 400 || probe.statusCode == 200) {
+        return _thirdPartyProxySupport[key] = true;
+      }
+    } catch (_) {
+      // No selected server or an unreachable probe.
+    }
+    return null;
+  }
+
+  Future<({Response response, String origin})?> _thirdPartyProxy(
+      ThirdPartyService thirdParty,
+      {required String videoId}) async {
+    if (await thirdPartyProxyAvailable(thirdParty) != true) return null;
+    try {
+      final request =
+          await _buildRequest(thirdParty.path, pathParams: {':id': videoId});
       final response = await httpClient
           .get(request.uri, headers: request.headers)
           .timeout(const Duration(seconds: 3));
@@ -3434,7 +3457,7 @@ class Service {
         return (response: response, origin: request.uri.origin);
       }
     } catch (_) {
-      // No selected server, unreachable proxy, or invalid response.
+      // No selected server or an unreachable data request.
     }
     return null;
   }
@@ -3456,9 +3479,8 @@ class Service {
   }
 
   Future<DeArrow?> getDeArrow(String videoId) async {
-    final proxy = await _thirdPartyProxy(
-        'dearrow', '/api/v1/third-party/dearrow/branding/:id',
-        videoId: videoId);
+    final proxy =
+        await _thirdPartyProxy(ThirdPartyService.deArrow, videoId: videoId);
     if (proxy != null) {
       final origin = proxy.origin;
       final parsed = _parseDeArrow(proxy.response, videoId,
@@ -6173,8 +6195,8 @@ class Service {
         db.getSettings(returnYoutubeDislikeUrlSettingName)?.value ?? '';
 
     if (customUrl.trim().isEmpty) {
-      final proxy = await _thirdPartyProxy('return-youtube-dislike',
-          '/api/v1/third-party/return-youtube-dislike/:id',
+      final proxy = await _thirdPartyProxy(
+          ThirdPartyService.returnYoutubeDislike,
           videoId: videoId);
       if (proxy != null) {
         try {

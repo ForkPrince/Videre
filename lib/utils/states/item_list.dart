@@ -8,6 +8,7 @@ import 'package:clipious/settings/models/errors/invidious_service_error.dart';
 import 'package:clipious/network/nerdvpn_access.dart';
 
 import '../models/paginated_list.dart';
+import '../../videos/states/hidden_videos.dart';
 
 part 'item_list.freezed.dart';
 
@@ -19,7 +20,7 @@ enum ItemListErrors {
   feedDisabled,
   feedAccessDenied,
   feedRateLimited,
-  feedInvalid
+  feedInvalid,
 }
 
 ItemListErrors _publicFeedError(Object err) {
@@ -29,8 +30,7 @@ ItemListErrors _publicFeedError(Object err) {
       'missing' ||
       'signInRequired' ||
       'disabled' ||
-      'denied' =>
-        ItemListErrors.feedAccessDenied,
+      'denied' => ItemListErrors.feedAccessDenied,
       _ => ItemListErrors.couldNotFetchItems,
     };
   }
@@ -75,6 +75,7 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
     _lastChannelFilter = _subscriptionList?.channelFilter?.value;
     state.itemList.changes?.addListener(_visibilityChanged);
     state.itemList.sourceChanges?.addListener(_sourceChanged);
+    HiddenVideos.instance.addListener(_visibilityChanged);
     onReady();
   }
 
@@ -82,7 +83,8 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
     if (isClosed) return;
     final filter = _subscriptionList?.channelFilter?.value;
     final previous = _lastChannelFilter;
-    final changed = previous?.exclude != filter?.exclude ||
+    final changed =
+        previous?.exclude != filter?.exclude ||
         !setEquals(previous?.channelIds, filter?.channelIds);
     _lastChannelFilter = filter;
     if (changed) _filterRevision++;
@@ -95,8 +97,13 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
         state.error == ItemListErrors.none &&
         _subscriptionList?.canAutomaticallyPage == true) {
       // This action starts with an additional page rather than page one.
-      unawaited(loadItems(_appendPage,
-          appends: true, additionalGroupPages: _additionalGroupPages - 1));
+      unawaited(
+        loadItems(
+          _appendPage,
+          appends: true,
+          additionalGroupPages: _additionalGroupPages - 1,
+        ),
+      );
     }
   }
 
@@ -123,6 +130,7 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
   Future<void> close() {
     state.itemList.changes?.removeListener(_visibilityChanged);
     state.itemList.sourceChanges?.removeListener(_sourceChanged);
+    HiddenVideos.instance.removeListener(_visibilityChanged);
     _loadMoreTimer?.cancel();
     _failedLoad = null;
     scrollController.dispose();
@@ -139,7 +147,8 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
         !_loading &&
         !_sourceReloadPending &&
         state.itemList.getHasMore()) {
-      final position = metrics ??
+      final position =
+          metrics ??
           (scrollController.hasClients ? scrollController.position : null);
       if (position == null) return;
       if (position.maxScrollExtent * 0.9 < position.pixels) {
@@ -180,9 +189,11 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
     }
   }
 
-  Future<void> loadItems(Future<List<T>> Function() refreshFunction,
-      {bool appends = false,
-      int additionalGroupPages = _additionalGroupPages}) async {
+  Future<void> loadItems(
+    Future<List<T>> Function() refreshFunction, {
+    bool appends = false,
+    int additionalGroupPages = _additionalGroupPages,
+  }) async {
     if (isClosed || _loading || _sourceReloadPending) return;
     _loadMoreTimer?.cancel();
     _loading = true;
@@ -208,11 +219,13 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
             .isNotEmpty;
       }
 
-      for (var i = 0;
-          i < additionalGroupPages &&
-              _subscriptionList?.canAutomaticallyPage == true &&
-              !hasNewMatches();
-          i++) {
+      for (
+        var i = 0;
+        i < additionalGroupPages &&
+            _subscriptionList?.canAutomaticallyPage == true &&
+            !hasNewMatches();
+        i++
+      ) {
         // Successful pages stay retained, even if a later page fails.
         emit(state.copyWith(items: state.itemList.visibleItems(_items)));
         failedRequest = _appendPage;
@@ -222,8 +235,12 @@ class ItemListCubit<T> extends Cubit<ItemListState<T>> {
         _items = next;
       }
       if (current()) {
-        emit(state.copyWith(
-            loading: false, items: state.itemList.visibleItems(_items)));
+        emit(
+          state.copyWith(
+            loading: false,
+            items: state.itemList.visibleItems(_items),
+          ),
+        );
       }
     } catch (err) {
       late ItemListErrors error;

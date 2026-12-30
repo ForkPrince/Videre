@@ -2,37 +2,16 @@ import 'package:auto_route/auto_route.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
+import 'package:clipious/service.dart';
 import 'package:clipious/settings/states/settings.dart';
+import 'package:clipious/settings/views/components/proxy_source_tile.dart';
 import 'package:clipious/settings/views/screens/settings.dart';
 import 'package:clipious/utils.dart';
-import 'package:clipious/videos/models/dearrow.dart';
 import 'package:settings_ui/settings_ui.dart';
 
 @RoutePage()
 class DeArrowSettingsScreen extends StatelessWidget {
   const DeArrowSettingsScreen({super.key});
-
-  Future<void> selectTitleMode(BuildContext context, SettingsCubit cubit,
-      SettingsState state, AppLocalizations locals) async {
-    final mode = await showDialog<DeArrowMode>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: Text(locals.deArrowTitleMode),
-        children: [
-          for (final option in DeArrowMode.values)
-            RadioListTile<DeArrowMode>(
-              title: Text(option == DeArrowMode.current
-                  ? locals.deArrowTitleModeCurrent
-                  : locals.deArrowTitleModeJs),
-              value: option,
-              groupValue: state.dearrowTitleMode,
-              onChanged: (value) => Navigator.pop(ctx, value),
-            ),
-        ],
-      ),
-    );
-    if (mode != null) await cubit.setDearrowTitleMode(mode);
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -42,64 +21,64 @@ class DeArrowSettingsScreen extends StatelessWidget {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(locals.browsing),
+        title: const Text('DeArrow'),
       ),
       body: SafeArea(child:
           BlocBuilder<SettingsCubit, SettingsState>(builder: (context, state) {
         var cubit = context.read<SettingsCubit>();
-        return DefaultTabController(
-          length: 2,
-          child: SettingsList(
-            lightTheme: theme,
-            darkTheme: theme,
-            sections: [
-              SettingsSection(
-                tiles: [
-                  SettingsTile.switchTile(
-                    title: const Text("DeArrow"),
-                    description: Text(locals.deArrowSettingDescription),
-                    initialValue: state.dearrow,
-                    onToggle: (value) {
-                      if (value) {
-                        okCancelDialog(
-                            context,
-                            "DeArrow",
-                            locals.deArrowWarning,
-                            () => cubit.setDearrow(value));
-                      } else {
-                        return cubit.setDearrow(value);
-                      }
-                    },
+        return SettingsList(
+          lightTheme: theme,
+          darkTheme: theme,
+          sections: [
+            SettingsSection(
+              tiles: [
+                SettingsTile.switchTile(
+                  title: const Text('DeArrow'),
+                  description: Text(locals.deArrowSettingDescription),
+                  initialValue: state.dearrow,
+                  onToggle: (value) {
+                    if (value) {
+                      okCancelDialog(context, 'DeArrow', locals.deArrowWarning,
+                          () => cubit.setDearrow(value));
+                    } else {
+                      return cubit.setDearrow(value);
+                    }
+                  },
+                ),
+                SettingsTile.switchTile(
+                  title: Text(locals.deArrowReplaceThumbnails),
+                  description: Text(locals.deArrowReplaceThumbnailsDescription),
+                  initialValue: state.dearrowThumbnails,
+                  onToggle: cubit.setDearrowThumbnails,
+                  enabled: state.dearrow,
+                ),
+                SettingsTile.switchTile(
+                  title: const Text('Replace with snapshots if no thumbnail'),
+                  initialValue: state.dearrowThumbnailFallback,
+                  onToggle: cubit.setDearrowThumbnailFallback,
+                  enabled: state.dearrow && state.dearrowThumbnails,
+                ),
+                SettingsTile.switchTile(
+                  title: const Text('Replace Titles'),
+                  initialValue: state.dearrowTitles,
+                  onToggle: cubit.setDearrowTitles,
+                  enabled: state.dearrow,
+                ),
+                SettingsTile.switchTile(
+                  title: Text(locals.deArrowNormalizeTitles),
+                  initialValue: state.dearrowNormalizeTitles,
+                  onToggle: cubit.setDearrowNormalizeTitles,
+                  enabled: state.dearrow && state.dearrowTitles,
+                ),
+                CustomSettingsTile(
+                  child: ProxySourceTile(
+                    thirdParty: ThirdPartyService.deArrow,
+                    publicSource: 'DeArrow API',
                   ),
-                  SettingsTile.switchTile(
-                    title: Text(locals.deArrowReplaceThumbnails),
-                    description:
-                        Text(locals.deArrowReplaceThumbnailsDescription),
-                    initialValue: state.dearrowThumbnails,
-                    onToggle: cubit.setDearrowThumbnails,
-                    enabled: state.dearrow,
-                  ),
-                  SettingsTile(
-                    title: Text(locals.deArrowTitleMode),
-                    description: Text(locals.deArrowTitleModeDescription),
-                    value: Text(state.dearrowTitleMode == DeArrowMode.current
-                        ? locals.deArrowTitleModeCurrent
-                        : locals.deArrowTitleModeJs),
-                    onPressed: state.dearrow
-                        ? (ctx) => selectTitleMode(ctx, cubit, state, locals)
-                        : null,
-                  ),
-                  SettingsTile.switchTile(
-                    title: Text(locals.deArrowNormalizeTitles),
-                    description: Text(locals.deArrowNormalizeTitlesDescription),
-                    initialValue: state.dearrowNormalizeTitles,
-                    onToggle: cubit.setDearrowNormalizeTitles,
-                    enabled: state.dearrow,
-                  ),
-                ],
-              ),
-            ],
-          ),
+                ),
+              ],
+            ),
+          ],
         );
       })),
     );

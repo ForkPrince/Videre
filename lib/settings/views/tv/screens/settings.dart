@@ -70,6 +70,10 @@ class TVSettingsScreen extends StatelessWidget {
     AutoRouter.of(context).push(const TvDearrowSettingsRoute());
   }
 
+  openRydSettings(BuildContext context) {
+    AutoRouter.of(context).push(const TvReturnYoutubeDislikeSettingsRoute());
+  }
+
   openSearchHistorySettings(BuildContext context) {
     AutoRouter.of(context).push(const TvSearchHistorySettingsRoute());
   }
@@ -118,80 +122,6 @@ class TVSettingsScreen extends StatelessWidget {
       onSelect: (selected) => cubit.setThemePalette(ThemePalette.values
           .firstWhere((value) => value.label(locals) == selected)),
     ));
-  }
-
-  showCustomRydUrl(BuildContext context) {
-    var locals = AppLocalizations.of(context)!;
-    var cubit = context.read<SettingsCubit>();
-    final controller =
-        TextEditingController(text: cubit.state.returnYoutubeDislikeUrl);
-
-    FocusNode focusNode = FocusNode();
-    showTvDialog(
-      title: 'URL',
-      context: context,
-      actions: [
-        TvButton(
-          onPressed: (context) {
-            Navigator.pop(context);
-          },
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 16),
-            child: Text(locals.cancel),
-          ),
-        ),
-        TvButton(
-          onPressed: (context) async {
-            String newUrl = controller.text.trim();
-
-            if (newUrl.isNotEmpty &&
-                !newUrl.startsWith("http://") &&
-                !newUrl.startsWith("https://")) {
-              showTvAlertdialog(context, locals.error,
-                  [Text(locals.customizeAppLayoutExplanation)]);
-              return;
-            }
-
-            newUrl = newUrl.trim();
-            if (newUrl.isNotEmpty && !newUrl.endsWith("/")) {
-              newUrl += "/";
-            }
-
-            cubit.setReturnYoutubeDislikeUrl(newUrl);
-            Navigator.of(context).pop();
-          },
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 16),
-            child: Text(locals.save),
-          ),
-        ),
-      ],
-      builder: (BuildContext context) => [
-        Padding(
-          padding: const EdgeInsets.all(8.0),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.start,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              TextField(
-                autofocus: true,
-                focusNode: focusNode,
-                textInputAction: TextInputAction.next,
-                controller: controller,
-                autocorrect: false,
-                enableSuggestions: false,
-                enableIMEPersonalizedLearning: false,
-              ),
-              const Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [],
-              ),
-            ],
-          ),
-        )
-      ],
-    );
   }
 
   @override
@@ -276,21 +206,10 @@ class TVSettingsScreen extends StatelessWidget {
                 ),
                 SettingsTile(
                   title: 'Return YouTube Dislike',
-                  description: locals.returnYoutubeDislikeDataDisclosure,
-                  onSelected: (context) => cubit.toggleReturnYoutubeDislike(
-                      !state.useReturnYoutubeDislike),
-                  trailing: ExcludeFocus(
-                    child: Switch(
-                        onChanged: cubit.toggleReturnYoutubeDislike,
-                        value: state.useReturnYoutubeDislike),
-                  ),
-                ),
-                SettingsTile(
-                  title: locals.rydCustomInstance,
-                  description:
-                      '${state.returnYoutubeDislikeUrl.isNotEmpty ? '${locals.currentServer(state.returnYoutubeDislikeUrl)}\n' : ''}${locals.rydCustomInstanceDescription}',
-                  enabled: state.useReturnYoutubeDislike,
-                  onSelected: (context) => showCustomRydUrl(context),
+                  description: state.useReturnYoutubeDislike
+                      ? locals.enabled
+                      : locals.returnYoutubeDislikeDataDisclosure,
+                  onSelected: openRydSettings,
                 ),
                 SettingsTile(
                   title: locals.searchHistory,

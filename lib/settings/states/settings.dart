@@ -69,7 +69,7 @@ enum EnableBackGroundNotificationResponse {
   ok,
   notificationsNotAllowed,
   needBatteryOptimization,
-  cancelled;
+  cancelled,
 }
 
 class SettingsCubit extends Cubit<SettingsState> {
@@ -133,9 +133,12 @@ class SettingsCubit extends Cubit<SettingsState> {
   }
 
   Future<void> selectCountry(String selected) async {
-    await setCountry(countryCodes.firstWhere(
+    await setCountry(
+      countryCodes.firstWhere(
         (element) => element.name == selected,
-        orElse: () => state.country));
+        orElse: () => state.country,
+      ),
+    );
   }
 
   toggleSslVerification(bool value) async {
@@ -165,8 +168,10 @@ class SettingsCubit extends Cubit<SettingsState> {
   }
 
   Future<void> changeSubtitleSize({required bool increase}) =>
-      _updateSubtitleSize((current) =>
-          increase ? current + 1 : (current - 1).clamp(1.0, double.infinity));
+      _updateSubtitleSize(
+        (current) =>
+            increase ? current + 1 : (current - 1).clamp(1.0, double.infinity),
+      );
 
   Future<void> setSubtitleSize(int value) =>
       _updateSubtitleSize((_) => value < 1 ? 1 : value.toDouble());
@@ -232,10 +237,10 @@ class SettingsCubit extends Cubit<SettingsState> {
   }
 
   Future<void> setNextRepeatMode() => _saveSettingInOrder(playerRepeat, () {
-        final next =
-            (state.playerRepeatMode.index + 1) % PlayerRepeat.values.length;
-        return next.toString();
-      });
+    final next =
+        (state.playerRepeatMode.index + 1) % PlayerRepeat.values.length;
+    return next.toString();
+  });
 
   Future<void> setLastSubtitle(String value) => _set(lastSubtitle, value);
 
@@ -247,7 +252,8 @@ class SettingsCubit extends Cubit<SettingsState> {
   }
 
   Future<EnableBackGroundNotificationResponse> setBackgroundNotifications(
-      bool enabled) async {
+    bool enabled,
+  ) async {
     final profile = db.profileId;
     final session = appCubit.state.sessionRevision;
     bool current() => _isInteractiveSession(profile, session);
@@ -259,8 +265,8 @@ class SettingsCubit extends Cubit<SettingsState> {
         final alreadyAllowed = await notifications.isNotificationAllowed();
         if (!current()) return EnableBackGroundNotificationResponse.cancelled;
         if (!alreadyAllowed) {
-          final allowed =
-              await notifications.requestPermissionToSendNotifications();
+          final allowed = await notifications
+              .requestPermissionToSendNotifications();
           if (!current()) return EnableBackGroundNotificationResponse.cancelled;
           if (!allowed) {
             return EnableBackGroundNotificationResponse.notificationsNotAllowed;
@@ -297,9 +303,12 @@ class SettingsCubit extends Cubit<SettingsState> {
     await setBackgroundNotificationFrequency(hours);
     if (!current() || !state.backgroundNotifications) return;
     EasyDebounce.debounce(
-        _backgroundRestartDebounce, const Duration(seconds: 2), () {
-      if (current() && state.backgroundNotifications) setupTasks(this);
-    });
+      _backgroundRestartDebounce,
+      const Duration(seconds: 2),
+      () {
+        if (current() && state.backgroundNotifications) setupTasks(this);
+      },
+    );
   }
 
   copySettingsAsJson(BuildContext context) {
@@ -308,8 +317,10 @@ class SettingsCubit extends Cubit<SettingsState> {
     Clipboard.setData(ClipboardData(text: json));
   }
 
-  Future<void> backupLibrary(BuildContext context,
-      {bool restore = false}) async {
+  Future<void> backupLibrary(
+    BuildContext context, {
+    bool restore = false,
+  }) async {
     if (isClosed || _backupBusy) return;
     _backupBusy = true;
     final locals = AppLocalizations.of(context)!;
@@ -333,15 +344,17 @@ class SettingsCubit extends Cubit<SettingsState> {
         }
         if (encoded == null || !isCurrent() || !context.mounted) return;
         final date = DateTime.now().toIso8601String().split('T').first;
-        final name =
-            fullBackup ? 'videre-full-$date.json' : 'videre-$date.json';
+        final name = fullBackup
+            ? 'videre-full-$date.json'
+            : 'videre-$date.json';
         final saved = await files.invokeMethod<bool>('save', {
           'name': name,
           'text': encoded,
         });
         if (saved == true && isCurrent() && context.mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text(locals.backupSaved)));
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(SnackBar(content: Text(locals.backupSaved)));
         }
         return;
       }
@@ -351,34 +364,45 @@ class SettingsCubit extends Cubit<SettingsState> {
       if (fullBackup) {
         if (source is! SembastSqfDb) throw FullBackupError.unsupported;
         await _restoreFullBackup(
-            context, source, text, profile, session, isCurrent);
+          context,
+          source,
+          text,
+          profile,
+          session,
+          isCurrent,
+        );
         return;
       }
       final backup = UserBackup.parse(text);
       final replace = await showDialog<bool>(
-          animationStyle: AppMotion.dialogStyle(context),
-          context: context,
-          builder: (context) => AlertDialog(
-                scrollable: true,
-                title: Text(locals.importBackup),
-                content: Text(locals.backupPreview(backup.itemCount)),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(context),
-                      child: Text(locals.cancel)),
-                  TextButton(
-                      onPressed: () => Navigator.pop(context, true),
-                      child: Text(locals.replaceBackup)),
-                  FilledButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: Text(locals.mergeBackup)),
-                ],
-              ));
+        animationStyle: AppMotion.dialogStyle(context),
+        context: context,
+        builder: (context) => AlertDialog(
+          scrollable: true,
+          title: Text(locals.importBackup),
+          content: Text(locals.backupPreview(backup.itemCount)),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(locals.cancel),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(locals.replaceBackup),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(locals.mergeBackup),
+            ),
+          ],
+        ),
+      );
       if (replace == null || !isCurrent() || !context.mounted) return;
       final player = context.read<PlayerCubit>();
       if (player.state.hasVideo) {
-        showAlertDialog(
-            context, locals.importBackup, [Text(locals.backupStopPlayback)]);
+        showAlertDialog(context, locals.importBackup, [
+          Text(locals.backupStopPlayback),
+        ]);
         return;
       }
       final downloads = backup.subscriptionsOnly
@@ -395,19 +419,27 @@ class SettingsCubit extends Cubit<SettingsState> {
           }
           await player.prepareForProfileSwitch();
           try {
-            await RecommendationService.forProfile(source, profile)
-                .restoreBackup(
-                    () => database.restoreBackup(backup, replace: replace));
+            await RecommendationService.forProfile(
+              source,
+              profile,
+            ).restoreBackup(
+              () => database.restoreBackup(backup, replace: replace),
+            );
             DeviceMusicArtworkPreferences.notifySettingsReloaded();
             MusicLibraryService.forProfile(source, profile).notifyChanged();
             unawaited(communityFilters.reloadForProfile());
             await downloads.setWifiOnly(
-                database.getSettings('downloads-wifi-only')?.value == 'true');
+              database.getSettings('downloads-wifi-only')?.value == 'true',
+            );
             if (!isClosed) {
-              emit(state.copyWith(settings: {
-                for (final setting in database.getAllSettings())
-                  setting.name: setting,
-              }));
+              emit(
+                state.copyWith(
+                  settings: {
+                    for (final setting in database.getAllSettings())
+                      setting.name: setting,
+                  },
+                ),
+              );
             }
           } finally {
             await player.reloadForProfile();
@@ -422,8 +454,8 @@ class SettingsCubit extends Cubit<SettingsState> {
         final message = fullBackup
             ? _fullBackupError(locals, error)
             : error is PlatformException
-                ? error.message ?? error.code
-                : error.toString();
+            ? error.message ?? error.code
+            : error.toString();
         showAlertDialog(context, locals.error, [Text(message)]);
       }
     } finally {
@@ -431,8 +463,11 @@ class SettingsCubit extends Cubit<SettingsState> {
     }
   }
 
-  Future<String?> _exportFullBackup(BuildContext context, SembastSqfDb source,
-      bool Function() isCurrent) async {
+  Future<String?> _exportFullBackup(
+    BuildContext context,
+    SembastSqfDb source,
+    bool Function() isCurrent,
+  ) async {
     final password = await requestBackupPassword(context, creating: true);
     if (password == null || !isCurrent() || !context.mounted) return null;
     return withFullBackupProgress(context, () async {
@@ -440,8 +475,9 @@ class SettingsCubit extends Cubit<SettingsState> {
       final sessions = <Map<String, Object?>>[];
       for (final account in archive.accounts) {
         if (!isCurrent()) return null;
-        final session =
-            await GatewaySessionBridge.instance.exportBackup(account);
+        final session = await GatewaySessionBridge.instance.exportBackup(
+          account,
+        );
         if (session.isNotEmpty) {
           sessions.add({
             'profileId': account.profileId,
@@ -457,20 +493,25 @@ class SettingsCubit extends Cubit<SettingsState> {
   }
 
   Future<void> _restoreFullBackup(
-      BuildContext context,
-      SembastSqfDb source,
-      String text,
-      String profile,
-      int session,
-      bool Function() isCurrent) async {
+    BuildContext context,
+    SembastSqfDb source,
+    String text,
+    String profile,
+    int session,
+    bool Function() isCurrent,
+  ) async {
     final locals = AppLocalizations.of(context)!;
     final password = await requestBackupPassword(context, creating: false);
     if (password == null || !isCurrent() || !context.mounted) return;
     final archive = await withFullBackupProgress(
-        context, () => FullBackup.decrypt(text, password));
+      context,
+      () => FullBackup.decrypt(text, password),
+    );
     if (!isCurrent() || !context.mounted) return;
-    final confirmed =
-        await confirmFullBackupRestore(context, archive.profileCount);
+    final confirmed = await confirmFullBackupRestore(
+      context,
+      archive.profileCount,
+    );
     if (!confirmed || !isCurrent() || !context.mounted) return;
     final messenger = ScaffoldMessenger.of(context);
     var signInIncomplete = false;
@@ -486,8 +527,10 @@ class SettingsCubit extends Cubit<SettingsState> {
               : source.forProfile(id).getAccount(entry.server.accountId);
           if (account == null ||
               account.url != entry.server.url ||
-              !await GatewaySessionBridge.instance
-                  .restoreBackup(account, entry.session)) {
+              !await GatewaySessionBridge.instance.restoreBackup(
+                account,
+                entry.session,
+              )) {
             signInIncomplete = true;
           }
         }
@@ -495,11 +538,15 @@ class SettingsCubit extends Cubit<SettingsState> {
       },
     );
     if (restored && messenger.mounted) {
-      messenger.showSnackBar(SnackBar(
-        content: Text(signInIncomplete
-            ? locals.fullBackupSignInIncomplete
-            : locals.fullBackupRestored),
-      ));
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            signInIncomplete
+                ? locals.fullBackupSignInIncomplete
+                : locals.fullBackupRestored,
+          ),
+        ),
+      );
     }
   }
 
@@ -522,10 +569,14 @@ class SettingsCubit extends Cubit<SettingsState> {
       !appCubit.state.sessionRecoveryRequired;
 
   void _publishSettings(Iterable<SettingsValue> saved) {
-    emit(state.copyWith(settings: {
-      ...state.settings,
-      for (final setting in saved) setting.name: setting,
-    }));
+    emit(
+      state.copyWith(
+        settings: {
+          ...state.settings,
+          for (final setting in saved) setting.name: setting,
+        },
+      ),
+    );
   }
 
   Future<void> saveSetting(SettingsValue setting) async {
@@ -553,7 +604,8 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> setVideoDisplayMode(VideoDisplayMode mode) =>
       _savePlaybackPreference(
-          SettingsValue(videoDisplayModeSettingName, mode.name));
+        SettingsValue(videoDisplayModeSettingName, mode.name),
+      );
 
   setForceTvUi(bool b) async => await _set(forceTvUiSettingName, b);
 
@@ -566,14 +618,20 @@ class SettingsCubit extends Cubit<SettingsState> {
       await _set(searchHistoryLimitSettingName, b);
 
   Future<void> setLastSpeed(double value, {bool music = false}) =>
-      _savePlaybackPreference(SettingsValue(
+      _savePlaybackPreference(
+        SettingsValue(
           music ? musicSpeedSettingName : videoSpeedSettingName,
-          value.toString()));
+          value.toString(),
+        ),
+      );
 
   Future<void> setLastPitch(int semitones, {required bool music}) =>
-      _savePlaybackPreference(SettingsValue(
+      _savePlaybackPreference(
+        SettingsValue(
           music ? musicPitchSettingName : videoPitchSettingName,
-          clampPitchSemitones(semitones).toString()));
+          clampPitchSemitones(semitones).toString(),
+        ),
+      );
 
   Future<void> setMusicSkipSilence(bool enabled) =>
       _saveSettingInOrder(musicSkipSilenceSettingName, enabled.toString);
@@ -609,8 +667,10 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> setCountry(Country c) async {
     String code = countryCodes
-        .firstWhere((element) => element.name == c.name,
-            orElse: () => state.country)
+        .firstWhere(
+          (element) => element.name == c.name,
+          orElse: () => state.country,
+        )
         .code;
     await _set(browsingCountry, code);
   }
@@ -629,10 +689,15 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> _updateSubtitleSize(double Function(double) update) =>
       _saveSettingInOrder(
-          subtitleSizeSettingName, () => update(state.subtitleSize).toString());
+        subtitleSizeSettingName,
+        () => update(state.subtitleSize).toString(),
+      );
 
-  Future<void> _saveSettingInOrder(String name, String Function() nextValue,
-      {Future<void> Function(IDbClient, SettingsValue)? persist}) {
+  Future<void> _saveSettingInOrder(
+    String name,
+    String Function() nextValue, {
+    Future<void> Function(IDbClient, SettingsValue)? persist,
+  }) {
     final profile = db.profileId;
     final session = appCubit.state.sessionRevision;
     final owner = db.forProfile(profile);
@@ -676,19 +741,25 @@ class SettingsCubit extends Cubit<SettingsState> {
   setAppLayout(List<HomeDataSource> layout) async {
     var layoutToString = layout.map((e) => e.name).join(",");
     await _set(
-        isTv ? tvAppLayoutSettingName : appLayoutSettingName, layoutToString);
+      isTv ? tvAppLayoutSettingName : appLayoutSettingName,
+      layoutToString,
+    );
   }
 
   Future<void> setAppLayoutAndStartup(
-      List<HomeDataSource> layout, int startupIndex) async {
+    List<HomeDataSource> layout,
+    int startupIndex,
+  ) async {
     if (isClosed) return;
     final profile = db.profileId;
     final session = appCubit.state.sessionRevision;
     // Both values belong to the original editor, even if it closes or the
     // active profile/interface changes while the write is pending.
     final settings = [
-      SettingsValue(isTv ? tvAppLayoutSettingName : appLayoutSettingName,
-          layout.map((source) => source.name).join(',')),
+      SettingsValue(
+        isTv ? tvAppLayoutSettingName : appLayoutSettingName,
+        layout.map((source) => source.name).join(','),
+      ),
       SettingsValue(onOpenSettingName, startupIndex.toString()),
     ];
     await db.forProfile(profile).saveSettings(settings);
@@ -712,14 +783,18 @@ class SettingsCubit extends Cubit<SettingsState> {
   }
 
   Future<void> setPreserveAlbumTransitions(bool enabled) => _saveSettingInOrder(
-      preserveAlbumTransitionsSettingName, enabled.toString);
+    preserveAlbumTransitionsSettingName,
+    enabled.toString,
+  );
 
   Future<void> setMusicStreamingQuality(MusicStreamingQuality quality) =>
       _saveSettingInOrder(musicStreamingQualitySettingName, () => quality.name);
 
   Future<void> setMusicResumeAfterAudioFocusLoss(bool enabled) =>
       _saveSettingInOrder(
-          musicResumeAfterAudioFocusLossSettingName, enabled.toString);
+        musicResumeAfterAudioFocusLossSettingName,
+        enabled.toString,
+      );
 
   Future<void> setMusicPauseAtZeroVolume(bool enabled) =>
       _saveSettingInOrder(musicPauseAtZeroVolumeSettingName, enabled.toString);
@@ -732,17 +807,23 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> setMusicResumeOnBluetoothReconnect(bool enabled) =>
       _saveSettingInOrder(
-          musicResumeOnBluetoothReconnectSettingName, enabled.toString);
+        musicResumeOnBluetoothReconnectSettingName,
+        enabled.toString,
+      );
 
   Future<void> setMusicUnavailableSongAction(
-          MusicUnavailableSongAction action) =>
-      _saveSettingInOrder(skipUnavailableSongsDuringAutoplaySettingName,
-          () => (action == MusicUnavailableSongAction.skip).toString());
+    MusicUnavailableSongAction action,
+  ) => _saveSettingInOrder(
+    skipUnavailableSongsDuringAutoplaySettingName,
+    () => (action == MusicUnavailableSongAction.skip).toString(),
+  );
 
   Future<void> setMusicRememberQueueAfterRestart(bool enabled) =>
       _saveSettingInOrder(
-          musicRememberQueueAfterRestartSettingName, enabled.toString,
-          persist: PlayerCubit.saveMusicQueueRestartPreference);
+        musicRememberQueueAfterRestartSettingName,
+        enabled.toString,
+        persist: PlayerCubit.saveMusicQueueRestartPreference,
+      );
 
   Future<void> setMusicTaskRemoval(MusicTaskRemoval behavior) =>
       _saveSettingInOrder(musicTaskRemovalSettingName, () => behavior.name);
@@ -752,13 +833,21 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> setMusicWiredHeadsetAutoplay(bool enabled) =>
       _saveSettingInOrder(
-          musicWiredHeadsetAutoplaySettingName, enabled.toString);
+        musicWiredHeadsetAutoplaySettingName,
+        enabled.toString,
+      );
 
   Future<void> setSongTransitionSeconds(int seconds) {
     RangeError.checkValueInInterval(
-        seconds, minSongTransitionSeconds, maxSongTransitionSeconds, 'seconds');
+      seconds,
+      minSongTransitionSeconds,
+      maxSongTransitionSeconds,
+      'seconds',
+    );
     return _saveSettingInOrder(
-        songTransitionSecondsSettingName, seconds.toString);
+      songTransitionSecondsSettingName,
+      seconds.toString,
+    );
   }
 
   Future<void> setMusicLayout(MusicLayout layout) =>
@@ -766,11 +855,14 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> updateMusicLayout(MusicLayout Function(MusicLayout) update) =>
       _saveSettingInOrder(
-          musicLayoutSettingName, () => update(state.musicLayout).encode());
+        musicLayoutSettingName,
+        () => update(state.musicLayout).encode(),
+      );
 
   Future<void> toggleMusicLibraryGridView() => _saveSettingInOrder(
-      musicLibraryGridViewSettingName,
-      () => (!state.musicLibraryGridView).toString());
+    musicLibraryGridViewSettingName,
+    () => (!state.musicLibraryGridView).toString(),
+  );
 
   Future<void> setRouteRssByMediaType(bool enabled) =>
       _saveSettingInOrder(routeRssByMediaTypeSettingName, enabled.toString);
@@ -778,58 +870,72 @@ class SettingsCubit extends Cubit<SettingsState> {
   Future<void> setMusicCollectionPreference(String name, String value) =>
       _saveSettingInOrder(name, () => value);
 
-  Future<void> updateLocalMusicCategoryOrder(String name,
-          {LocalMusicCategorySort? field, bool? descending}) =>
-      _saveSettingInOrder(name, () {
-        final current =
-            LocalMusicCategoryOrder.fromValue(state.settings[name]?.value);
-        return LocalMusicCategoryOrder(
-                field ?? current.field, descending ?? current.descending)
-            .value;
-      });
+  Future<void> updateLocalMusicCategoryOrder(
+    String name, {
+    LocalMusicCategorySort? field,
+    bool? descending,
+  }) => _saveSettingInOrder(name, () {
+    final current = LocalMusicCategoryOrder.fromValue(
+      state.settings[name]?.value,
+    );
+    return LocalMusicCategoryOrder(
+      field ?? current.field,
+      descending ?? current.descending,
+    ).value;
+  });
 
-  Future<void> updateMusicCollectionOrder(String name,
-          {MusicCollectionSortField? field, bool? descending}) =>
-      _saveSettingInOrder(name, () {
-        final current =
-            MusicCollectionOrder.decode(state.settings[name]?.value);
-        return MusicCollectionOrder(
-                field: field ?? current.field,
-                descending: descending ?? current.descending)
-            .encode();
-      });
+  Future<void> updateMusicCollectionOrder(
+    String name, {
+    MusicCollectionSortField? field,
+    bool? descending,
+  }) => _saveSettingInOrder(name, () {
+    final current = MusicCollectionOrder.decode(state.settings[name]?.value);
+    return MusicCollectionOrder(
+      field: field ?? current.field,
+      descending: descending ?? current.descending,
+    ).encode();
+  });
 
   Future<void> setMusicDownloadOrder(MusicDownloadOrder order) =>
       _saveSettingInOrder(musicDownloadOrderSettingName, order.encode);
 
-  Future<void> updateMusicDownloadOrder(
-          {MusicDownloadSortField? field, bool? descending}) =>
-      _saveSettingInOrder(musicDownloadOrderSettingName, () {
-        final current = state.musicDownloadOrder;
-        return MusicDownloadOrder(
-                field: field ?? current.field,
-                descending: descending ?? current.descending)
-            .encode();
-      });
+  Future<void> updateMusicDownloadOrder({
+    MusicDownloadSortField? field,
+    bool? descending,
+  }) => _saveSettingInOrder(musicDownloadOrderSettingName, () {
+    final current = state.musicDownloadOrder;
+    return MusicDownloadOrder(
+      field: field ?? current.field,
+      descending: descending ?? current.descending,
+    ).encode();
+  });
 
   Future<void> setMusicArtworkSwipe(bool enabled) =>
       _saveSettingInOrder(musicArtworkSwipeSettingName, enabled.toString);
 
   Future<void> setMusicArtworkDoubleTapSeek(bool enabled) =>
       _saveSettingInOrder(
-          musicArtworkDoubleTapSeekSettingName, enabled.toString);
+        musicArtworkDoubleTapSeekSettingName,
+        enabled.toString,
+      );
 
   Future<void> setMusicSongSwipeTowardEnd(MusicSongRowSwipeAction action) =>
       _saveSettingInOrder(
-          musicSongSwipeTowardEndSettingName, () => action.name);
+        musicSongSwipeTowardEndSettingName,
+        () => action.name,
+      );
 
   Future<void> setMusicSongSwipeTowardStart(MusicSongRowSwipeAction action) =>
       _saveSettingInOrder(
-          musicSongSwipeTowardStartSettingName, () => action.name);
+        musicSongSwipeTowardStartSettingName,
+        () => action.name,
+      );
 
   Future<void> setMusicPreviousTrackPolicy(MusicPreviousTrackPolicy policy) =>
       _saveSettingInOrder(
-          musicPreviousTrackPolicySettingName, () => policy.name);
+        musicPreviousTrackPolicySettingName,
+        () => policy.name,
+      );
 
   Future<void> setMusicPauseAtRepeat(bool enabled) =>
       _saveSettingInOrder(musicPauseAtRepeatSettingName, enabled.toString);
@@ -838,8 +944,9 @@ class SettingsCubit extends Cubit<SettingsState> {
       _saveSettingInOrder(musicKeepPausedOnSkipSettingName, enabled.toString);
 
   Future<void> setMusicPlaybackVolume(double volume) => _saveSettingInOrder(
-      musicPlaybackVolumeSettingName,
-      () => (volume.isFinite ? volume.clamp(0.0, 1.0) : 1.0).toString());
+    musicPlaybackVolumeSettingName,
+    () => (volume.isFinite ? volume.clamp(0.0, 1.0) : 1.0).toString(),
+  );
 
   Future<void> setMusicScreenPrivacy(bool enabled) =>
       _saveSettingInOrder(musicScreenPrivacySettingName, enabled.toString);
@@ -849,19 +956,25 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> setMusicMiniPlayerShortcut(MusicMiniPlayerShortcut shortcut) =>
       _saveSettingInOrder(
-          musicMiniPlayerShortcutSettingName, () => shortcut.name);
+        musicMiniPlayerShortcutSettingName,
+        () => shortcut.name,
+      );
 
   Future<void> setMusicSongTapQueueScope(MusicSongTapQueueScope scope) =>
       _saveSettingInOrder(musicSongTapQueueScopeSettingName, () => scope.name);
 
   Future<void> setMusicCollectionDetailSongTapQueueScope(
-          MusicSongTapQueueScope? scope) =>
-      _saveSettingInOrder(musicCollectionDetailSongTapQueueScopeSettingName,
-          () => scope?.name ?? 'inherit');
+    MusicSongTapQueueScope? scope,
+  ) => _saveSettingInOrder(
+    musicCollectionDetailSongTapQueueScopeSettingName,
+    () => scope?.name ?? 'inherit',
+  );
 
   Future<void> setMusicRetainShuffleOnSongTap(bool enabled) =>
       _saveSettingInOrder(
-          musicRetainShuffleOnSongTapSettingName, enabled.toString);
+        musicRetainShuffleOnSongTapSettingName,
+        enabled.toString,
+      );
 
   Future<void> setMusicMiniPlayerLyrics(bool enabled) =>
       _saveSettingInOrder(musicMiniPlayerLyricsSettingName, enabled.toString);
@@ -873,8 +986,8 @@ class SettingsCubit extends Cubit<SettingsState> {
       _set(homeContentModeSettingName, mode.name);
 
   setNavigationBarLabelBehavior(
-          NavigationDestinationLabelBehavior behavior) async =>
-      await _set(navigationBarLabelBehaviorSettingName, behavior.name);
+    NavigationDestinationLabelBehavior behavior,
+  ) async => await _set(navigationBarLabelBehaviorSettingName, behavior.name);
 
   setDistractionFreeMode(bool b) async =>
       await _set(distractionFreeModeSettingName, b);
@@ -900,8 +1013,10 @@ class SettingsCubit extends Cubit<SettingsState> {
   setDearrowThumbnails(bool b) async =>
       await _set(dearrowThumbnailsSettingName, b);
 
-  setDearrowTitleMode(DeArrowMode mode) async =>
-      await _set(dearrowTitleModeSettingName, mode.name);
+  setDearrowTitles(bool b) async => await _set(dearrowTitlesSettingName, b);
+
+  setDearrowThumbnailFallback(bool b) async =>
+      await _set(dearrowThumbnailFallbackSettingName, b);
 
   setDearrowNormalizeTitles(bool b) async =>
       await _set(dearrowNormalizeTitlesSettingName, b);
@@ -955,14 +1070,19 @@ class SettingsCubit extends Cubit<SettingsState> {
 
 @freezed
 sealed class SettingsState with _$SettingsState {
-  const factory SettingsState(
-      {required Map<String, SettingsValue> settings,
-      required PackageInfo packageInfo,
-      @Default(false) subscriptionNotifications}) = _SettingsState;
+  const factory SettingsState({
+    required Map<String, SettingsValue> settings,
+    required PackageInfo packageInfo,
+    @Default(false) subscriptionNotifications,
+  }) = _SettingsState;
 
   static SettingsState init() {
-    PackageInfo packageInfo =
-        PackageInfo(appName: '', packageName: '', version: '', buildNumber: '');
+    PackageInfo packageInfo = PackageInfo(
+      appName: '',
+      packageName: '',
+      version: '',
+      buildNumber: '',
+    );
     var allSettings = db.getAllSettings();
     var settings = {for (var s in allSettings) s.name: s};
 
@@ -995,7 +1115,8 @@ sealed class SettingsState with _$SettingsState {
   String? get locale => _get(localeSettingName)?.value;
 
   int get searchHistoryLimit => int.parse(
-      _get(searchHistoryLimitSettingName)?.value ?? searchHistoryDefaultLength);
+    _get(searchHistoryLimitSettingName)?.value ?? searchHistoryDefaultLength,
+  );
 
   double get lastSpeed => playbackSpeed(music: false);
 
@@ -1038,13 +1159,14 @@ sealed class SettingsState with _$SettingsState {
   Country get country =>
       getCountryFromCode(_get(browsingCountry)?.value ?? 'US');
 
-  ThemePalette get themePalette => ThemePalette.values
-      .firstWhere((value) => value.name == _get(themePaletteSettingName)?.value,
-          orElse: () => switch (_get(dynamicTheme)?.value) {
-                'true' => ThemePalette.dynamicColors,
-                'false' => ThemePalette.neutral,
-                _ => ThemePalette.classicPurple,
-              });
+  ThemePalette get themePalette => ThemePalette.values.firstWhere(
+    (value) => value.name == _get(themePaletteSettingName)?.value,
+    orElse: () => switch (_get(dynamicTheme)?.value) {
+      'true' => ThemePalette.dynamicColors,
+      'false' => ThemePalette.neutral,
+      _ => ThemePalette.classicPurple,
+    },
+  );
 
   bool get useDash => (_get(useDashSettingName)?.value ?? 'true') == 'true';
 
@@ -1081,12 +1203,14 @@ sealed class SettingsState with _$SettingsState {
       (_get(skipExponentialSettingName)?.value ?? 'true') == 'true';
 
   MotionPreference get motionPreference => MotionPreference.values.firstWhere(
-      (value) => value.name == _get(motionPreferenceSettingName)?.value,
-      orElse: () => MotionPreference.system);
+    (value) => value.name == _get(motionPreferenceSettingName)?.value,
+    orElse: () => MotionPreference.system,
+  );
 
   ThemeMode get themeMode => ThemeMode.values.firstWhere(
-      (element) => element.name == _get(themeModeSettingName)?.value,
-      orElse: () => ThemeMode.system);
+    (element) => element.name == _get(themeModeSettingName)?.value,
+    orElse: () => ThemeMode.system,
+  );
 
   bool get useSearchHistory =>
       (_get(useSearchHistorySettingName)?.value ?? 'true') == 'true';
@@ -1115,16 +1239,17 @@ sealed class SettingsState with _$SettingsState {
     var defaultLayout = HomeDataSource.defaultSettings();
     if (isTv) {
       final tvLayout = _get(tvAppLayoutSettingName)?.value;
-      final names = (tvLayout ??
-              savedLayout ??
-              defaultLayout.map((e) => e.name).join(','))
-          .split(',');
+      final names =
+          (tvLayout ??
+                  savedLayout ??
+                  defaultLayout.map((e) => e.name).join(','))
+              .split(',');
       final layout = [
         for (final name in names)
           for (final source in HomeDataSource.values)
             if (source.name == name &&
                 source.showOn != HomeDataSourceAppearance.phone)
-              source
+              source,
       ].toSet().toList();
       // Older TV layouts predate History. A TV-specific save makes later
       // opt-outs explicit without changing the phone/tablet layout.
@@ -1136,8 +1261,10 @@ sealed class SettingsState with _$SettingsState {
     return (savedLayout ?? defaultLayout.map((e) => e.name).join(","))
         .split(',')
         .where((element) => element.isNotEmpty)
-        .map((e) =>
-            HomeDataSource.values.firstWhere((element) => element.name == e))
+        .map(
+          (e) =>
+              HomeDataSource.values.firstWhere((element) => element.name == e),
+        )
         .toList();
   }
 
@@ -1152,7 +1279,8 @@ sealed class SettingsState with _$SettingsState {
 
   SongTransitionMode get songTransitionMode =>
       SongTransitionMode.fromStorage(
-          _get(songTransitionModeSettingName)?.value) ??
+        _get(songTransitionModeSettingName)?.value,
+      ) ??
       SongTransitionMode.seamless;
 
   bool get preserveAlbumTransitions =>
@@ -1166,7 +1294,8 @@ sealed class SettingsState with _$SettingsState {
 
   MusicStreamingQuality get musicStreamingQuality =>
       MusicStreamingQuality.fromStorage(
-          _get(musicStreamingQualitySettingName)?.value) ??
+        _get(musicStreamingQualitySettingName)?.value,
+      ) ??
       MusicStreamingQuality.auto;
 
   bool get musicResumeAfterAudioFocusLoss =>
@@ -1186,8 +1315,8 @@ sealed class SettingsState with _$SettingsState {
 
   MusicUnavailableSongAction get musicUnavailableSongAction =>
       _get(skipUnavailableSongsDuringAutoplaySettingName)?.value == 'true'
-          ? MusicUnavailableSongAction.skip
-          : MusicUnavailableSongAction.findAnotherVersion;
+      ? MusicUnavailableSongAction.skip
+      : MusicUnavailableSongAction.findAnotherVersion;
 
   bool get musicRememberQueueAfterRestart =>
       _get(musicRememberQueueAfterRestartSettingName)?.value != 'false';
@@ -1198,15 +1327,17 @@ sealed class SettingsState with _$SettingsState {
 
   MusicAudioOffload get musicAudioOffload =>
       MusicAudioOffload.fromStorage(
-          _get(musicAudioOffloadSettingName)?.value) ??
+        _get(musicAudioOffloadSettingName)?.value,
+      ) ??
       MusicAudioOffload.disabled;
 
   bool get musicWiredHeadsetAutoplay =>
       _get(musicWiredHeadsetAutoplaySettingName)?.value == 'true';
 
   int get songTransitionSeconds {
-    final saved =
-        int.tryParse(_get(songTransitionSecondsSettingName)?.value ?? '');
+    final saved = int.tryParse(
+      _get(songTransitionSecondsSettingName)?.value ?? '',
+    );
     return saved != null &&
             saved >= minSongTransitionSeconds &&
             saved <= maxSongTransitionSeconds
@@ -1225,7 +1356,8 @@ sealed class SettingsState with _$SettingsState {
 
   MusicDownloadOrder get musicDownloadOrder =>
       MusicDownloadOrder.fromStorage(
-          _get(musicDownloadOrderSettingName)?.value) ??
+        _get(musicDownloadOrderSettingName)?.value,
+      ) ??
       const MusicDownloadOrder();
 
   bool get musicArtworkSwipe =>
@@ -1236,19 +1368,21 @@ sealed class SettingsState with _$SettingsState {
 
   MusicSongRowSwipeAction get musicSongSwipeTowardEnd =>
       MusicSongRowSwipeAction.fromStorage(
-          _get(musicSongSwipeTowardEndSettingName)?.value) ??
+        _get(musicSongSwipeTowardEndSettingName)?.value,
+      ) ??
       MusicSongRowSwipeAction.off;
 
   MusicSongRowSwipeAction get musicSongSwipeTowardStart =>
       MusicSongRowSwipeAction.fromStorage(
-          _get(musicSongSwipeTowardStartSettingName)?.value) ??
+        _get(musicSongSwipeTowardStartSettingName)?.value,
+      ) ??
       MusicSongRowSwipeAction.off;
 
   MusicPreviousTrackPolicy get musicPreviousTrackPolicy =>
       _get(musicPreviousTrackPolicySettingName)?.value ==
-              MusicPreviousTrackPolicy.restartCurrentAfterThreshold.name
-          ? MusicPreviousTrackPolicy.restartCurrentAfterThreshold
-          : MusicPreviousTrackPolicy.previousTrack;
+          MusicPreviousTrackPolicy.restartCurrentAfterThreshold.name
+      ? MusicPreviousTrackPolicy.restartCurrentAfterThreshold
+      : MusicPreviousTrackPolicy.previousTrack;
 
   bool get musicPauseAtRepeat =>
       _get(musicPauseAtRepeatSettingName)?.value == 'true';
@@ -1257,8 +1391,9 @@ sealed class SettingsState with _$SettingsState {
       _get(musicKeepPausedOnSkipSettingName)?.value == 'true';
 
   double get musicPlaybackVolume {
-    final saved =
-        double.tryParse(_get(musicPlaybackVolumeSettingName)?.value ?? '');
+    final saved = double.tryParse(
+      _get(musicPlaybackVolumeSettingName)?.value ?? '',
+    );
     return saved != null && saved.isFinite ? saved.clamp(0.0, 1.0) : 1.0;
   }
 
@@ -1267,24 +1402,29 @@ sealed class SettingsState with _$SettingsState {
 
   MusicMiniPlayerLayout get musicMiniPlayerLayout =>
       MusicMiniPlayerLayout.fromStorage(
-          _get(musicMiniPlayerLayoutSettingName)?.value) ??
+        _get(musicMiniPlayerLayoutSettingName)?.value,
+      ) ??
       MusicMiniPlayerLayout.automatic;
 
   MusicMiniPlayerShortcut get musicMiniPlayerShortcut =>
       MusicMiniPlayerShortcut.fromStorage(
-          _get(musicMiniPlayerShortcutSettingName)?.value) ??
+        _get(musicMiniPlayerShortcutSettingName)?.value,
+      ) ??
       MusicMiniPlayerShortcut.automatic;
 
   MusicSongTapQueueScope get musicSongTapQueueScope =>
       MusicSongTapQueueScope.fromStorage(
-          _get(musicSongTapQueueScopeSettingName)?.value);
+        _get(musicSongTapQueueScopeSettingName)?.value,
+      );
 
   MusicSongTapQueueScope? get musicCollectionDetailSongTapQueueScope =>
-      MusicSongTapQueueScope.values.asNameMap()[
-          _get(musicCollectionDetailSongTapQueueScopeSettingName)?.value];
+      MusicSongTapQueueScope.values.asNameMap()[_get(
+        musicCollectionDetailSongTapQueueScopeSettingName,
+      )?.value];
 
-  MusicSongTapQueueScope resolveMusicSongTapQueueScope(
-          {required bool collectionDetail}) =>
+  MusicSongTapQueueScope resolveMusicSongTapQueueScope({
+    required bool collectionDetail,
+  }) =>
       (collectionDetail ? musicCollectionDetailSongTapQueueScope : null) ??
       musicSongTapQueueScope;
 
@@ -1296,14 +1436,16 @@ sealed class SettingsState with _$SettingsState {
 
   HomeContentMode get homeContentMode =>
       _get(homeContentModeSettingName)?.value == HomeContentMode.music.name
-          ? HomeContentMode.music
-          : HomeContentMode.videos;
+      ? HomeContentMode.music
+      : HomeContentMode.videos;
 
   NavigationDestinationLabelBehavior get navigationBarLabelBehavior =>
-      NavigationDestinationLabelBehavior.values.firstWhere((e) =>
-          e.name ==
-          (_get(navigationBarLabelBehaviorSettingName)?.value ??
-              NavigationDestinationLabelBehavior.onlyShowSelected.name));
+      NavigationDestinationLabelBehavior.values.firstWhere(
+        (e) =>
+            e.name ==
+            (_get(navigationBarLabelBehaviorSettingName)?.value ??
+                NavigationDestinationLabelBehavior.onlyShowSelected.name),
+      );
 
   bool get distractionFreeMode =>
       _get(distractionFreeModeSettingName)?.value == "true";
@@ -1330,12 +1472,14 @@ sealed class SettingsState with _$SettingsState {
   bool get dearrowThumbnails =>
       _get(dearrowThumbnailsSettingName)?.value == 'true';
 
-  DeArrowMode get dearrowTitleMode =>
-      DeArrowMode.fromStorage(_get(dearrowTitleModeSettingName)?.value) ??
-      DeArrowMode.current;
+  bool get dearrowTitles =>
+      (_get(dearrowTitlesSettingName)?.value ?? 'true') == 'true';
+
+  bool get dearrowThumbnailFallback =>
+      (_get(dearrowThumbnailFallbackSettingName)?.value ?? 'true') == 'true';
 
   bool get dearrowNormalizeTitles =>
-      _get(dearrowNormalizeTitlesSettingName)?.value == 'true';
+      (_get(dearrowNormalizeTitlesSettingName)?.value ?? 'true') == 'true';
 
   bool get fullscreenOnRotate =>
       (_get(fullScreenOnLandscapeSettingName)?.value ?? "true") == "true";

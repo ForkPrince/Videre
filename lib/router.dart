@@ -232,6 +232,7 @@ class AppRouter extends RootStackRouter {
                 AutoRoute(page: PlaylistViewRoute.page),
                 // AutoRoute(page: SubscriptionRoute.page),
                 AutoRoute(page: DeArrowSettingsRoute.page),
+                AutoRoute(page: ReturnYoutubeDislikeSettingsRoute.page),
               ],
             ),
             AutoRoute(

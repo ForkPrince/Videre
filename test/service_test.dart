@@ -43,20 +43,24 @@ class _DeferredLinkRequestService extends Service {
   final releaseRequest = Completer<void>();
 
   @override
-  Future<ServerRequest> buildRequest(String baseUrl,
-      {Map<String, String>? pathParams,
-      Map<String, String?>? query,
-      bool authenticated = false,
-      String accept = 'application/json',
-      bool forceJson = false,
-      Server? serverOverride}) async {
-    final request = await super.buildRequest(baseUrl,
-        pathParams: pathParams,
-        query: query,
-        authenticated: authenticated,
-        accept: accept,
-        forceJson: forceJson,
-        serverOverride: serverOverride);
+  Future<ServerRequest> buildRequest(
+    String baseUrl, {
+    Map<String, String>? pathParams,
+    Map<String, String?>? query,
+    bool authenticated = false,
+    String accept = 'application/json',
+    bool forceJson = false,
+    Server? serverOverride,
+  }) async {
+    final request = await super.buildRequest(
+      baseUrl,
+      pathParams: pathParams,
+      query: query,
+      authenticated: authenticated,
+      accept: accept,
+      forceJson: forceJson,
+      serverOverride: serverOverride,
+    );
     requestReady.complete();
     await releaseRequest.future;
     return request;
@@ -64,39 +68,42 @@ class _DeferredLinkRequestService extends Service {
 }
 
 void main() {
-  test('an optional thumbnail failure keeps the filtered, enriched page',
-      () async {
-    final previousService = service;
-    db = await SembastSqfDb.createInMemory();
-    final owner = db;
-    final client = MockClient((request) async {
-      if (request.method == 'HEAD') throw http.ClientException('Unavailable');
-      return http.Response(
+  test(
+    'an optional thumbnail failure keeps the filtered, enriched page',
+    () async {
+      final previousService = service;
+      db = await SembastSqfDb.createInMemory();
+      final owner = db;
+      final client = MockClient((request) async {
+        if (request.method == 'HEAD') throw http.ClientException('Unavailable');
+        return http.Response(
           '{"titles":[{"title":"Improved title"}],'
           '"thumbnails":[{"timestamp":30}]}',
-          200);
-    });
-    service = Service(httpClient: client);
-    addTearDown(() async {
-      service = previousService;
-      client.close();
-      await owner.close();
-    });
-    await db.saveSettings([
-      SettingsValue(dearrowSettingName, 'true'),
-      SettingsValue(dearrowThumbnailsSettingName, 'true'),
-    ]);
+          200,
+        );
+      });
+      service = Service(httpClient: client);
+      addTearDown(() async {
+        service = previousService;
+        client.close();
+        await owner.close();
+      });
+      await db.saveSettings([
+        SettingsValue(dearrowSettingName, 'true'),
+        SettingsValue(dearrowThumbnailsSettingName, 'true'),
+      ]);
 
-    final videos = await postProcessVideos(const [
-      Video(videoId: 'available', title: 'Original title'),
-      Video(videoId: 'private', title: privateVideoString),
-    ]);
+      final videos = await postProcessVideos(const [
+        Video(videoId: 'available', title: 'Original title'),
+        Video(videoId: 'private', title: privateVideoString),
+      ]);
 
-    expect(videos.single.videoId, 'available');
-    expect(videos.single.title, 'Improved title');
-    expect(videos.single.deArrowThumbnailUrl, isNull);
-    expect(db.getDeArrowCache('available')?.url, isNull);
-  });
+      expect(videos.single.videoId, 'available');
+      expect(videos.single.title, 'Improved title');
+      expect(videos.single.deArrowThumbnailUrl, isNull);
+      expect(db.getDeArrowCache('available')?.url, isNull);
+    },
+  );
 
   test('a slow DeArrow thumbnail cannot undo ready browsing titles', () async {
     final previous = service;
@@ -115,12 +122,15 @@ void main() {
       }
       if (request.url.queryParameters['videoID'] == 'slow-image') {
         return http.Response(
-            '{"titles":[{"title":"Title with slow image"}],'
-            '"thumbnails":[{"timestamp":10}]}',
-            200);
+          '{"titles":[{"title":"Title with slow image"}],'
+          '"thumbnails":[{"timestamp":10}]}',
+          200,
+        );
       }
       return http.Response(
-          '{"titles":[{"title":"Ready title"}],"thumbnails":[]}', 200);
+        '{"titles":[{"title":"Ready title"}],"thumbnails":[]}',
+        200,
+      );
     });
     service = Service(httpClient: client);
     addTearDown(() async {
@@ -140,52 +150,61 @@ void main() {
     );
     await requested.future.timeout(const Duration(seconds: 1));
     final result = await pending;
-    expect(result.map((video) => video.title),
-        ['Title with slow image', 'Ready title']);
+    expect(result.map((video) => video.title), [
+      'Title With Slow Image',
+      'Ready Title',
+    ]);
     expect(result.first.deArrowThumbnailUrl, isNull);
   });
 
-  test('revoking DeArrow thumbnails while branding loads prevents the probe',
-      () async {
-    final previous = service;
-    final owner = db = await SembastSqfDb.createInMemory();
-    await owner.saveSettings([
-      SettingsValue(dearrowSettingName, 'true'),
-      SettingsValue(dearrowThumbnailsSettingName, 'true'),
-    ]);
-    final brandingStarted = Completer<void>();
-    final branding = Completer<http.Response>();
-    final methods = <String>[];
-    final client = MockClient((request) async {
-      methods.add(request.method);
-      if (request.method == 'GET') {
-        brandingStarted.complete();
-        return branding.future;
-      }
-      return http.Response('', 200);
-    });
-    service = Service(httpClient: client);
-    addTearDown(() async {
-      service = previous;
-      client.close();
-      await owner.close();
-    });
+  test(
+    'revoking DeArrow thumbnails while branding loads prevents the probe',
+    () async {
+      final previous = service;
+      final owner = db = await SembastSqfDb.createInMemory();
+      await owner.saveSettings([
+        SettingsValue(dearrowSettingName, 'true'),
+        SettingsValue(dearrowThumbnailsSettingName, 'true'),
+      ]);
+      final brandingStarted = Completer<void>();
+      final branding = Completer<http.Response>();
+      final methods = <String>[];
+      final client = MockClient((request) async {
+        methods.add(request.method);
+        if (request.method == 'GET') {
+          brandingStarted.complete();
+          return branding.future;
+        }
+        return http.Response('', 200);
+      });
+      service = Service(httpClient: client);
+      addTearDown(() async {
+        service = previous;
+        client.close();
+        await owner.close();
+      });
 
-    final pending = DeArrow.processVideos(
-        const [Video(videoId: 'song', title: 'Published title')]);
-    await brandingStarted.future.timeout(const Duration(seconds: 1));
-    await owner
-        .saveSetting(SettingsValue(dearrowThumbnailsSettingName, 'false'));
-    branding.complete(http.Response(
-        '{"titles":[{"title":"Community title"}],'
-        '"thumbnails":[{"timestamp":10}]}',
-        200));
+      final pending = DeArrow.processVideos(const [
+        Video(videoId: 'song', title: 'Published title'),
+      ]);
+      await brandingStarted.future.timeout(const Duration(seconds: 1));
+      await owner.saveSetting(
+        SettingsValue(dearrowThumbnailsSettingName, 'false'),
+      );
+      branding.complete(
+        http.Response(
+          '{"titles":[{"title":"Community title"}],'
+          '"thumbnails":[{"timestamp":10}]}',
+          200,
+        ),
+      );
 
-    final video = (await pending).single;
-    expect(video.title, 'Community title');
-    expect(video.deArrowThumbnailUrl, isNull);
-    expect(methods, ['GET']);
-  });
+      final video = (await pending).single;
+      expect(video.title, 'Community Title');
+      expect(video.deArrowThumbnailUrl, isNull);
+      expect(methods, ['GET']);
+    },
+  );
 
   test('a stale DeArrow cache variant refetches title and thumbnail', () async {
     final previous = service;
@@ -195,17 +214,20 @@ void main() {
       SettingsValue(dearrowThumbnailsSettingName, 'true'),
       SettingsValue(dearrowNormalizeTitlesSettingName, 'true'),
     ]);
-    await owner.upsertDeArrowCache(DeArrowCache('variant-video')
-      ..title = 'stale title'
-      ..url =
-          'https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=variant-video&time=30'
-      ..variant = 'current:false');
+    await owner.upsertDeArrowCache(
+      DeArrowCache('variant-video')
+        ..title = 'stale title'
+        ..url =
+            'https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=variant-video&time=30'
+        ..variant = 'current:false',
+    );
     final client = MockClient((request) async {
       if (request.method == 'HEAD') return http.Response('', 200);
       return http.Response(
-          '{"titles":[{"title":"fresh title"}],'
-          '"thumbnails":[{"timestamp":5}]}',
-          200);
+        '{"titles":[{"title":"fresh title"}],'
+        '"thumbnails":[{"timestamp":5}]}',
+        200,
+      );
     });
     service = Service(httpClient: client);
     addTearDown(() async {
@@ -214,13 +236,14 @@ void main() {
       await owner.close();
     });
 
-    final video = (await DeArrow.processVideos(
-            const [Video(videoId: 'variant-video', title: 'Original title')]))
+    final video = (await DeArrow.processVideos(const [
+      Video(videoId: 'variant-video', title: 'Original title'),
+    ]))
         .single;
 
     expect(video.title, 'Fresh Title');
     expect(video.deArrowThumbnailUrl, contains('time=5'));
-    expect(db.getDeArrowCache('variant-video')?.variant, 'current:true');
+    expect(db.getDeArrowCache('variant-video')?.variant, 'js:ttrue:ntrue:ftrue');
   });
 
   test('DeArrow metadata and thumbnail probes have a deadline', () async {
@@ -248,32 +271,47 @@ void main() {
     final client = MockClient((request) async {
       expect(request.method, 'POST');
       expect(request.bodyFields['email'], 'user');
-      return http.Response('', 302,
-          headers: {'set-cookie': 'SID=test-session; Secure; HttpOnly'});
+      return http.Response(
+        '',
+        302,
+        headers: {'set-cookie': 'SID=test-session; Secure; HttpOnly'},
+      );
     });
     addTearDown(client.close);
     expect(
-        await Service(httpClient: client)
-            .loginWithCookies('https://instance.example', 'user', 'password'),
-        'SID=test-session');
+      await Service(
+        httpClient: client,
+      ).loginWithCookies('https://instance.example', 'user', 'password'),
+      'SID=test-session',
+    );
   });
 
-  test('failed cookie login does not disclose response cookies in logs',
-      () async {
-    final records = <LogRecord>[];
-    final subscription = Logger('Service').onRecord.listen(records.add);
-    addTearDown(subscription.cancel);
-    final client = MockClient((_) async => http.Response('', 401,
-        headers: {'set-cookie': 'SID=private-session-value; HttpOnly'}));
-    addTearDown(client.close);
-    final api = Service(httpClient: client);
+  test(
+    'failed cookie login does not disclose response cookies in logs',
+    () async {
+      final records = <LogRecord>[];
+      final subscription = Logger('Service').onRecord.listen(records.add);
+      addTearDown(subscription.cancel);
+      final client = MockClient(
+        (_) async => http.Response(
+          '',
+          401,
+          headers: {'set-cookie': 'SID=private-session-value; HttpOnly'},
+        ),
+      );
+      addTearDown(client.close);
+      final api = Service(httpClient: client);
 
-    await expectLater(
+      await expectLater(
         api.loginWithCookies('https://instance.example', 'user', 'password'),
-        throwsA(isA<InvidiousServiceError>()));
-    expect(records.map((record) => '${record.message} ${record.error}').join(),
-        isNot(contains('private-session-value')));
-  });
+        throwsA(isA<InvidiousServiceError>()),
+      );
+      expect(
+        records.map((record) => '${record.message} ${record.error}').join(),
+        isNot(contains('private-session-value')),
+      );
+    },
+  );
 
   group('incoming content resolution', () {
     setUp(() async {
@@ -282,71 +320,86 @@ void main() {
     });
     tearDown(() => db.close());
 
-    test('keeps the captured account and does not log the source address',
-        () async {
-      final records = <LogRecord>[];
-      final subscription = Logger('Service').onRecord.listen(records.add);
-      addTearDown(subscription.cancel);
-      const captured = Server(
-        url: 'https://private-instance.example/iv',
-        id: 'source-account',
-        authToken: 'captured-account-token',
-        customHeaders: {'Cookie': 'COMPANION_ID=7'},
-      );
-      final original = ContentLink.parseAddress(
-          'https://www.youtube.com/@private-handle?si=private-tracking')!;
-      final requests = <http.Request>[];
-      final client = MockClient((request) async {
-        requests.add(request);
-        const replacement = Server(url: 'https://new-selection.example');
-        await db.upsertServer(replacement);
-        await db.useServer(replacement);
-        return http.Response(
+    test(
+      'keeps the captured account and does not log the source address',
+      () async {
+        final records = <LogRecord>[];
+        final subscription = Logger('Service').onRecord.listen(records.add);
+        addTearDown(subscription.cancel);
+        const captured = Server(
+          url: 'https://private-instance.example/iv',
+          id: 'source-account',
+          authToken: 'captured-account-token',
+          customHeaders: {'Cookie': 'COMPANION_ID=7'},
+        );
+        final original = ContentLink.parseAddress(
+          'https://www.youtube.com/@private-handle?si=private-tracking',
+        )!;
+        final requests = <http.Request>[];
+        final client = MockClient((request) async {
+          requests.add(request);
+          const replacement = Server(url: 'https://new-selection.example');
+          await db.upsertServer(replacement);
+          await db.useServer(replacement);
+          return http.Response(
             '{"browseId":"UC_kRDKYrUlrbtrSiyu5Tflg","pageType":"WEB_PAGE_TYPE_CHANNEL"}',
             200,
             request: request,
-            headers: {'content-type': 'application/json'});
-      });
-      addTearDown(client.close);
+            headers: {'content-type': 'application/json'},
+          );
+        });
+        addTearDown(client.close);
 
-      final result = await Service(httpClient: client)
-          .resolveContentLink(original, server: captured);
+        final result = await Service(
+          httpClient: client,
+        ).resolveContentLink(original, server: captured);
 
-      expect(result?.kind, ContentLinkKind.channel);
-      expect(result?.id, 'UC_kRDKYrUlrbtrSiyu5Tflg');
-      expect(requests, hasLength(1));
-      final request = requests.single;
-      expect(request.url.origin, 'https://private-instance.example');
-      expect(request.url.path, '/iv/api/v1/resolveurl');
-      expect(request.url.queryParameters['url'],
-          'https://www.youtube.com/@private-handle');
-      expect(request.url.queryParameters['local'], 'true');
-      expect(request.followRedirects, isFalse);
-      expect(request.headers['Authorization'], 'Bearer captured-account-token');
-      expect(request.headers['Cookie'], 'COMPANION_ID=7');
-      expect(request.headers[gatewayContextHeader],
-          captured.headersForUrl(captured.url)![gatewayContextHeader]);
-      final logText =
-          records.map((record) => '${record.message} ${record.error}').join();
-      expect(logText, isNot(contains('private-handle')));
-      expect(logText, isNot(contains('private-tracking')));
-      expect(logText, isNot(contains('captured-account-token')));
-    });
+        expect(result?.kind, ContentLinkKind.channel);
+        expect(result?.id, 'UC_kRDKYrUlrbtrSiyu5Tflg');
+        expect(requests, hasLength(1));
+        final request = requests.single;
+        expect(request.url.origin, 'https://private-instance.example');
+        expect(request.url.path, '/iv/api/v1/resolveurl');
+        expect(
+          request.url.queryParameters['url'],
+          'https://www.youtube.com/@private-handle',
+        );
+        expect(request.url.queryParameters['local'], 'true');
+        expect(request.followRedirects, isFalse);
+        expect(
+          request.headers['Authorization'],
+          'Bearer captured-account-token',
+        );
+        expect(request.headers['Cookie'], 'COMPANION_ID=7');
+        expect(
+          request.headers[gatewayContextHeader],
+          captured.headersForUrl(captured.url)![gatewayContextHeader],
+        );
+        final logText =
+            records.map((record) => '${record.message} ${record.error}').join();
+        expect(logText, isNot(contains('private-handle')));
+        expect(logText, isNot(contains('private-tracking')));
+        expect(logText, isNot(contains('captured-account-token')));
+      },
+    );
 
     test('keeps a resolved Music playlist in the music domain', () async {
       final original = ContentLink.parseAddress(
-          'https://music.youtube.com/browse/MPREb_K8qWMWVqXGi')!;
+        'https://music.youtube.com/browse/MPREb_K8qWMWVqXGi',
+      )!;
       final client = MockClient((request) async {
         expect(request.url.host, 'inv.example');
         return http.Response(
-            '{"playlistId":"PLresolved_playlist","pageType":"WEB_PAGE_TYPE_PLAYLIST"}',
-            200);
+          '{"playlistId":"PLresolved_playlist","pageType":"WEB_PAGE_TYPE_PLAYLIST"}',
+          200,
+        );
       });
       addTearDown(client.close);
 
       final result = await Service(httpClient: client).resolveContentLink(
-          original,
-          server: await db.getCurrentlySelectedServer());
+        original,
+        server: await db.getCurrentlySelectedServer(),
+      );
 
       expect(result?.kind, ContentLinkKind.playlist);
       expect(result?.id, 'PLresolved_playlist');
@@ -365,151 +418,187 @@ void main() {
       (status: 302, body: ''),
     ]) {
       test(
-          'rejects unsupported resolver response ${fixture.status} ${fixture.body}',
-          () async {
-        final records = <LogRecord>[];
-        final subscription = Logger('Service').onRecord.listen(records.add);
-        addTearDown(subscription.cancel);
-        final original =
-            ContentLink.parseAddress('https://youtube.com/@private-handle')!;
-        var calls = 0;
-        final client = MockClient((request) async {
-          calls++;
-          expect(request.url.host, 'inv.example');
-          expect(request.followRedirects, isFalse);
-          return http.Response(fixture.body, fixture.status,
+        'rejects unsupported resolver response ${fixture.status} ${fixture.body}',
+        () async {
+          final records = <LogRecord>[];
+          final subscription = Logger('Service').onRecord.listen(records.add);
+          addTearDown(subscription.cancel);
+          final original = ContentLink.parseAddress(
+            'https://youtube.com/@private-handle',
+          )!;
+          var calls = 0;
+          final client = MockClient((request) async {
+            calls++;
+            expect(request.url.host, 'inv.example');
+            expect(request.followRedirects, isFalse);
+            return http.Response(
+              fixture.body,
+              fixture.status,
               request: request,
-              headers: {'location': 'https://youtube.com/@private-handle'});
-        });
-        addTearDown(client.close);
+              headers: {'location': 'https://youtube.com/@private-handle'},
+            );
+          });
+          addTearDown(client.close);
 
-        expect(
-            await Service(httpClient: client).resolveContentLink(original,
-                server: await db.getCurrentlySelectedServer()),
-            isNull);
-        expect(calls, 1);
-        final logText =
-            records.map((record) => '${record.message} ${record.error}').join();
-        expect(logText, isNot(contains('private-handle')));
-        expect(logText, isNot(contains('private upstream detail')));
-      });
+          expect(
+            await Service(httpClient: client).resolveContentLink(
+              original,
+              server: await db.getCurrentlySelectedServer(),
+            ),
+            isNull,
+          );
+          expect(calls, 1);
+          final logText = records
+              .map((record) => '${record.message} ${record.error}')
+              .join();
+          expect(logText, isNot(contains('private-handle')));
+          expect(logText, isNot(contains('private upstream detail')));
+        },
+      );
     }
 
-    test('does not resolve known IDs or use an official destination instance',
-        () async {
-      final client = MockClient((_) async {
-        fail('This input must not cause a network request');
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
-      expect(
+    test(
+      'does not resolve known IDs or use an official destination instance',
+      () async {
+        final client = MockClient((_) async {
+          fail('This input must not cause a network request');
+        });
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
+        expect(
           await api.resolveContentLink(
-              ContentLink.parseAddress('https://youtu.be/dQw4w9WgXcQ')!,
-              server: await db.getCurrentlySelectedServer()),
-          isNull);
-      expect(
+            ContentLink.parseAddress('https://youtu.be/dQw4w9WgXcQ')!,
+            server: await db.getCurrentlySelectedServer(),
+          ),
+          isNull,
+        );
+        expect(
           await api.resolveContentLink(
-              ContentLink.parseAddress('https://youtube.com/@example')!,
-              server: const Server(url: 'https://www.youtube.com')),
-          isNull);
-    });
+            ContentLink.parseAddress('https://youtube.com/@example')!,
+            server: const Server(url: 'https://www.youtube.com'),
+          ),
+          isNull,
+        );
+      },
+    );
 
     for (final changeProxy in [false, true]) {
       test(
-          'does not dispatch a prepared resolver request after ${changeProxy ? 'proxy change' : 'newer navigation'}',
-          () async {
-        var calls = 0;
-        final client = MockClient((_) async {
-          calls++;
-          return http.Response('{"videoId":"dQw4w9WgXcQ"}', 200);
-        });
-        addTearDown(client.close);
-        final api = _DeferredLinkRequestService(client);
-        var current = true;
-        final pending = api.resolveContentLink(
+        'does not dispatch a prepared resolver request after ${changeProxy ? 'proxy change' : 'newer navigation'}',
+        () async {
+          var calls = 0;
+          final client = MockClient((_) async {
+            calls++;
+            return http.Response('{"videoId":"dQw4w9WgXcQ"}', 200);
+          });
+          addTearDown(client.close);
+          final api = _DeferredLinkRequestService(client);
+          var current = true;
+          final pending = api.resolveContentLink(
             ContentLink.parseAddress('https://youtube.com/@example')!,
             server: await db.getCurrentlySelectedServer(),
-            isCurrent: () => current);
-        await api.requestReady.future;
-        if (changeProxy) {
-          await NetworkProxy.instance
-              .initialize(saved: '{}', configureNative: false);
-        } else {
-          current = false;
-        }
-        api.releaseRequest.complete();
+            isCurrent: () => current,
+          );
+          await api.requestReady.future;
+          if (changeProxy) {
+            await NetworkProxy.instance.initialize(
+              saved: '{}',
+              configureNative: false,
+            );
+          } else {
+            current = false;
+          }
+          api.releaseRequest.complete();
 
-        expect(await pending, isNull);
-        expect(calls, 0);
-      });
+          expect(await pending, isNull);
+          expect(calls, 0);
+        },
+      );
     }
 
-    test('discards a resolver response after the proxy configuration changes',
-        () async {
-      final started = Completer<void>();
-      final response = Completer<http.Response>();
-      final client = MockClient((_) {
-        started.complete();
-        return response.future;
-      });
-      addTearDown(client.close);
-      final pending = Service(httpClient: client).resolveContentLink(
+    test(
+      'discards a resolver response after the proxy configuration changes',
+      () async {
+        final started = Completer<void>();
+        final response = Completer<http.Response>();
+        final client = MockClient((_) {
+          started.complete();
+          return response.future;
+        });
+        addTearDown(client.close);
+        final pending = Service(httpClient: client).resolveContentLink(
           ContentLink.parseAddress('https://youtube.com/@example')!,
-          server: await db.getCurrentlySelectedServer());
-      await started.future;
-      await NetworkProxy.instance
-          .initialize(saved: '{}', configureNative: false);
-      response.complete(http.Response('{"videoId":"dQw4w9WgXcQ"}', 200));
+          server: await db.getCurrentlySelectedServer(),
+        );
+        await started.future;
+        await NetworkProxy.instance.initialize(
+          saved: '{}',
+          configureNative: false,
+        );
+        response.complete(http.Response('{"videoId":"dQw4w9WgXcQ"}', 200));
 
-      expect(await pending, isNull);
-    });
+        expect(await pending, isNull);
+      },
+    );
   });
 
   group('history synchronization', () {
-    test('awaits memberships without manufacturing completed playback',
-        () async {
-      final database = await SembastSqfDb.createInMemory();
-      db = database;
-      await database.upsertServer(const Server(
-          url: 'https://instance.example', authToken: 'test-history-token'));
-      await database.saveProgress(Progress(0.4, 'partial'));
-      final client = MockClient((request) async {
-        expect(request.url.path, '/api/v1/auth/history');
-        expect(request.headers['Authorization'], 'Bearer test-history-token');
-        return http.Response('["first","partial","second"]', 200);
-      });
-      addTearDown(() async {
-        client.close();
-        await database.close();
-      });
-      await Service(httpClient: client).syncHistory();
-      expect(database.getVideoProgress('partial'), 0.4);
-      expect(database.getVideoProgress('first'), 0);
-      expect(WatchRepository(database).isWatched('first'), isTrue);
-      expect(WatchRepository(database).isWatched('partial'), isFalse);
-      expect(WatchRepository(database).isWatched('second'), isTrue);
-    });
+    test(
+      'awaits memberships without manufacturing completed playback',
+      () async {
+        final database = await SembastSqfDb.createInMemory();
+        db = database;
+        await database.upsertServer(
+          const Server(
+            url: 'https://instance.example',
+            authToken: 'test-history-token',
+          ),
+        );
+        await database.saveProgress(Progress(0.4, 'partial'));
+        final client = MockClient((request) async {
+          expect(request.url.path, '/api/v1/auth/history');
+          expect(request.headers['Authorization'], 'Bearer test-history-token');
+          return http.Response('["first","partial","second"]', 200);
+        });
+        addTearDown(() async {
+          client.close();
+          await database.close();
+        });
+        await Service(httpClient: client).syncHistory();
+        expect(database.getVideoProgress('partial'), 0.4);
+        expect(database.getVideoProgress('first'), 0);
+        expect(WatchRepository(database).isWatched('first'), isTrue);
+        expect(WatchRepository(database).isWatched('partial'), isFalse);
+        expect(WatchRepository(database).isWatched('second'), isTrue);
+      },
+    );
 
-    test('failed server pulls preserve local positions and pending intent',
-        () async {
-      final database = await SembastSqfDb.createInMemory();
-      db = database;
-      const account =
-          Server(url: 'https://instance.example', authToken: 'token');
-      await database.upsertServer(account);
-      await database.saveProgress(Progress(0.4, 'partial'));
-      final repository = WatchRepository(database);
-      await repository.mark('pending', true, account: account);
-      final client = MockClient((_) async => http.Response('Unavailable', 503));
-      addTearDown(() async {
-        client.close();
-        await database.close();
-      });
-      await Service(httpClient: client).syncHistory();
-      expect(database.getVideoProgress('partial'), 0.4);
-      expect(repository.pending(account.accountId), hasLength(1));
-      expect(repository.syncStatus(account.accountId)?['state'], 'pending');
-    });
+    test(
+      'failed server pulls preserve local positions and pending intent',
+      () async {
+        final database = await SembastSqfDb.createInMemory();
+        db = database;
+        const account = Server(
+          url: 'https://instance.example',
+          authToken: 'token',
+        );
+        await database.upsertServer(account);
+        await database.saveProgress(Progress(0.4, 'partial'));
+        final repository = WatchRepository(database);
+        await repository.mark('pending', true, account: account);
+        final client = MockClient(
+          (_) async => http.Response('Unavailable', 503),
+        );
+        addTearDown(() async {
+          client.close();
+          await database.close();
+        });
+        await Service(httpClient: client).syncHistory();
+        expect(database.getVideoProgress('partial'), 0.4);
+        expect(repository.pending(account.accountId), hasLength(1));
+        expect(repository.syncStatus(account.accountId)?['state'], 'pending');
+      },
+    );
   });
 
   test('the votes request parses valid like estimates independently', () async {
@@ -545,44 +634,59 @@ void main() {
       expect(votes.dislikes, expectedDislikes, reason: '$data');
     }
     expect(
-        requests,
-        List.filled(
-            cases.length,
-            Uri.parse(
-                'https://returnyoutubedislikeapi.com/votes?videoId=video-id')));
+      requests,
+      List.filled(
+        cases.length,
+        Uri.parse('https://returnyoutubedislikeapi.com/votes?videoId=video-id'),
+      ),
+    );
 
-    await db.saveSetting(SettingsValue(
-        returnYoutubeDislikeUrlSettingName, 'https://votes.example/custom/'));
+    await db.saveSetting(
+      SettingsValue(
+        returnYoutubeDislikeUrlSettingName,
+        'https://votes.example/custom/',
+      ),
+    );
     payload = {'likes': 123, 'dislikes': 71};
     final customVotes = await service.getDislikes('video-id');
     expect(customVotes.likes, 123);
     expect(customVotes.dislikes, 71);
-    expect(requests.last,
-        Uri.parse('https://votes.example/custom/votes?videoId=video-id'));
+    expect(
+      requests.last,
+      Uri.parse('https://votes.example/custom/votes?videoId=video-id'),
+    );
     expect(requests, hasLength(cases.length + 1));
   });
 
-  test('a stalled dislike request times out', () async {
-    db = await SembastSqfDb.createInMemory();
-    final client = MockClient((_) => Completer<http.Response>().future);
-    addTearDown(() async {
-      client.close();
-      await db.close();
-    });
+  test(
+    'a stalled dislike request times out',
+    () async {
+      db = await SembastSqfDb.createInMemory();
+      final client = MockClient((_) => Completer<http.Response>().future);
+      addTearDown(() async {
+        client.close();
+        await db.close();
+      });
 
-    await expectLater(Service(httpClient: client).getDislikes('video-id'),
-        throwsA(isA<TimeoutException>()));
-  }, timeout: const Timeout(Duration(seconds: 5)));
+      await expectLater(
+        Service(httpClient: client).getDislikes('video-id'),
+        throwsA(isA<TimeoutException>()),
+      );
+    },
+    timeout: const Timeout(Duration(seconds: 5)),
+  );
 
   group('Invidious endpoint compatibility', () {
-    test('keeps the current video and authenticated subscription endpoints',
-        () {
-      expect(urlGetVideo, '/api/v1/videos/:id');
-      expect(urlGetUserFeed, '/api/v1/auth/feed');
-      expect(urlGetSubscriptions, '/api/v1/auth/subscriptions');
-      expect(urlGetTranscript, '/api/v1/transcripts/:id');
-      expect(urlGetCaptions, '/api/v1/captions/:id');
-    });
+    test(
+      'keeps the current video and authenticated subscription endpoints',
+      () {
+        expect(urlGetVideo, '/api/v1/videos/:id');
+        expect(urlGetUserFeed, '/api/v1/auth/feed');
+        expect(urlGetSubscriptions, '/api/v1/auth/subscriptions');
+        expect(urlGetTranscript, '/api/v1/transcripts/:id');
+        expect(urlGetCaptions, '/api/v1/captions/:id');
+      },
+    );
   });
 
   group('Service request encoding', () {
@@ -593,19 +697,24 @@ void main() {
 
     tearDown(() => db.close());
 
-    test('all requests proxy media even with a legacy direct-playback setting',
-        () async {
-      final api = Service();
-      addTearDown(api.httpClient.close);
-      for (final value in [null, 'true', '', 'invalid', 'FALSE', 'false']) {
-        if (value != null) {
-          await db.saveSetting(SettingsValue(useProxySettingName, value));
+    test(
+      'all requests proxy media even with a legacy direct-playback setting',
+      () async {
+        final api = Service();
+        addTearDown(api.httpClient.close);
+        for (final value in [null, 'true', '', 'invalid', 'FALSE', 'false']) {
+          if (value != null) {
+            await db.saveSetting(SettingsValue(useProxySettingName, value));
+          }
+          final request = await api.buildRequest('/api/v1/videos/example');
+          expect(
+            request.uri.queryParameters['local'],
+            'true',
+            reason: 'stored preference: $value',
+          );
         }
-        final request = await api.buildRequest('/api/v1/videos/example');
-        expect(request.uri.queryParameters['local'], 'true',
-            reason: 'stored preference: $value');
-      }
-    });
+      },
+    );
 
     test('continuations survive every paginated endpoint unchanged', () async {
       const continuation = 'next+page/==&cursor=%2B#fragment';
@@ -630,137 +739,161 @@ void main() {
     });
 
     test(
-        'Shorts preview requests only duration metadata and caches it by session',
-        () async {
-      const id = 'short00000A';
-      final requests = <Uri>[];
-      final client = MockClient((request) async {
-        requests.add(request.url);
-        return http.Response('{"videoId":"$id","lengthSeconds":37}', 200);
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
+      'Shorts preview requests only duration metadata and caches it by session',
+      () async {
+        const id = 'short00000A';
+        final requests = <Uri>[];
+        final client = MockClient((request) async {
+          requests.add(request.url);
+          return http.Response('{"videoId":"$id","lengthSeconds":37}', 200);
+        });
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
 
-      expect(await api.getShortPreviewDuration(id), 37);
-      expect(await api.getShortPreviewDuration(id), 37);
-      expect(requests.single.path, '/api/v1/videos/$id');
-      expect(
-          requests.single.queryParameters['fields'], 'videoId,lengthSeconds');
+        expect(await api.getShortPreviewDuration(id), 37);
+        expect(await api.getShortPreviewDuration(id), 37);
+        expect(requests.single.path, '/api/v1/videos/$id');
+        expect(
+          requests.single.queryParameters['fields'],
+          'videoId,lengthSeconds',
+        );
 
-      api.clearSessionCaches();
-      expect(await api.getShortPreviewDuration(id), 37);
-      expect(requests, hasLength(2));
-    });
+        api.clearSessionCaches();
+        expect(await api.getShortPreviewDuration(id), 37);
+        expect(requests, hasLength(2));
+      },
+    );
 
-    test('Shorts previews ignore mismatched, missing and failed details',
-        () async {
-      const id = 'short00000A';
-      final replies = [
-        http.Response('{"videoId":"short00000B","lengthSeconds":10}', 200),
-        http.Response('{"videoId":"$id"}', 200),
-        http.Response('{"videoId":"$id","lengthSeconds":0}', 200),
-        http.Response('{"error":"Unavailable"}', 503),
-        http.Response('{"videoId":"$id","lengthSeconds":60}', 200,
-            headers: {'cache-control': 'no-store'}),
-        http.Response('{"videoId":"$id","lengthSeconds":51}', 200),
-      ];
-      var calls = 0;
-      final client = MockClient((_) async => replies[calls++]);
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
+    test(
+      'Shorts previews ignore mismatched, missing and failed details',
+      () async {
+        const id = 'short00000A';
+        final replies = [
+          http.Response('{"videoId":"short00000B","lengthSeconds":10}', 200),
+          http.Response('{"videoId":"$id"}', 200),
+          http.Response('{"videoId":"$id","lengthSeconds":0}', 200),
+          http.Response('{"error":"Unavailable"}', 503),
+          http.Response(
+            '{"videoId":"$id","lengthSeconds":60}',
+            200,
+            headers: {'cache-control': 'no-store'},
+          ),
+          http.Response('{"videoId":"$id","lengthSeconds":51}', 200),
+        ];
+        var calls = 0;
+        final client = MockClient((_) async => replies[calls++]);
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
 
-      expect(await api.getShortPreviewDuration('../invalid'), isNull);
-      expect(
-          await api.getShortPreviewDuration(id,
-              expectedServer: const Server(url: 'https://other.example')),
-          isNull);
-      expect(calls, 0);
-      for (var index = 0; index < 4; index++) {
-        expect(await api.getShortPreviewDuration(id), isNull);
-      }
-      expect(await api.getShortPreviewDuration(id), 60);
-      expect(await api.getShortPreviewDuration(id), 51);
-      expect(await api.getShortPreviewDuration(id), 51);
-      expect(calls, replies.length);
-    });
-
-    test('a Shorts preview response is discarded after session retirement',
-        () async {
-      const id = 'short00000A';
-      final started = Completer<void>();
-      final stale = Completer<http.Response>();
-      var calls = 0;
-      final client = MockClient((_) async {
-        if (++calls == 1) {
-          started.complete();
-          return stale.future;
+        expect(await api.getShortPreviewDuration('../invalid'), isNull);
+        expect(
+          await api.getShortPreviewDuration(
+            id,
+            expectedServer: const Server(url: 'https://other.example'),
+          ),
+          isNull,
+        );
+        expect(calls, 0);
+        for (var index = 0; index < 4; index++) {
+          expect(await api.getShortPreviewDuration(id), isNull);
         }
-        return http.Response('{"videoId":"$id","lengthSeconds":42}', 200);
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
-      final waiting = api.getShortPreviewDuration(id);
-      await started.future;
-      api.clearSessionCaches();
-      stale
-          .complete(http.Response('{"videoId":"$id","lengthSeconds":14}', 200));
+        expect(await api.getShortPreviewDuration(id), 60);
+        expect(await api.getShortPreviewDuration(id), 51);
+        expect(await api.getShortPreviewDuration(id), 51);
+        expect(calls, replies.length);
+      },
+    );
 
-      expect(await waiting, isNull);
-      expect(await api.getShortPreviewDuration(id), 42);
-      expect(calls, 2);
-    });
+    test(
+      'a Shorts preview response is discarded after session retirement',
+      () async {
+        const id = 'short00000A';
+        final started = Completer<void>();
+        final stale = Completer<http.Response>();
+        var calls = 0;
+        final client = MockClient((_) async {
+          if (++calls == 1) {
+            started.complete();
+            return stale.future;
+          }
+          return http.Response('{"videoId":"$id","lengthSeconds":42}', 200);
+        });
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
+        final waiting = api.getShortPreviewDuration(id);
+        await started.future;
+        api.clearSessionCaches();
+        stale.complete(
+          http.Response('{"videoId":"$id","lengthSeconds":14}', 200),
+        );
 
-    test('Shorts preview lookups limit parallel requests and skip stale cards',
-        () async {
-      final ids = [for (var i = 0; i < 5; i++) 'short00000$i'];
-      final firstWave = Completer<void>();
-      final secondWave = Completer<void>();
-      final waiting = <String, Completer<http.Response>>{};
-      final cancelled = <String>{};
-      final client = MockClient((request) {
-        final id = request.url.pathSegments.last;
-        final response = waiting.putIfAbsent(id, Completer<http.Response>.new);
-        if (waiting.length == 3) firstWave.complete();
-        if (waiting.length == 4) secondWave.complete();
-        return response.future;
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
-      final lookups = [
-        for (final id in ids)
-          api.getShortPreviewDuration(id,
-              isCurrent: () => !cancelled.contains(id)),
-      ];
-      await firstWave.future;
-      expect(waiting, hasLength(3));
-      cancelled.add(ids.firstWhere((id) => !waiting.containsKey(id)));
-      final first = waiting.keys.first;
-      waiting[first]!.complete(
-          http.Response('{"videoId":"$first","lengthSeconds":27}', 200));
-      await secondWave.future;
+        expect(await waiting, isNull);
+        expect(await api.getShortPreviewDuration(id), 42);
+        expect(calls, 2);
+      },
+    );
 
-      for (final MapEntry(:key, :value) in waiting.entries) {
-        if (!value.isCompleted) {
-          value.complete(
-              http.Response('{"videoId":"$key","lengthSeconds":27}', 200));
+    test(
+      'Shorts preview lookups limit parallel requests and skip stale cards',
+      () async {
+        final ids = [for (var i = 0; i < 5; i++) 'short00000$i'];
+        final firstWave = Completer<void>();
+        final secondWave = Completer<void>();
+        final waiting = <String, Completer<http.Response>>{};
+        final cancelled = <String>{};
+        final client = MockClient((request) {
+          final id = request.url.pathSegments.last;
+          final response = waiting.putIfAbsent(
+            id,
+            Completer<http.Response>.new,
+          );
+          if (waiting.length == 3) firstWave.complete();
+          if (waiting.length == 4) secondWave.complete();
+          return response.future;
+        });
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
+        final lookups = [
+          for (final id in ids)
+            api.getShortPreviewDuration(
+              id,
+              isCurrent: () => !cancelled.contains(id),
+            ),
+        ];
+        await firstWave.future;
+        expect(waiting, hasLength(3));
+        cancelled.add(ids.firstWhere((id) => !waiting.containsKey(id)));
+        final first = waiting.keys.first;
+        waiting[first]!.complete(
+          http.Response('{"videoId":"$first","lengthSeconds":27}', 200),
+        );
+        await secondWave.future;
+
+        for (final MapEntry(:key, :value) in waiting.entries) {
+          if (!value.isCompleted) {
+            value.complete(
+              http.Response('{"videoId":"$key","lengthSeconds":27}', 200),
+            );
+          }
         }
-      }
-      expect(await Future.wait(lookups), [
-        for (final id in ids) cancelled.contains(id) ? null : 27,
-      ]);
-      expect(waiting, hasLength(4));
-    });
+        expect(await Future.wait(lookups), [
+          for (final id in ids) cancelled.contains(id) ? null : 27,
+        ]);
+        expect(waiting, hasLength(4));
+      },
+    );
 
     test('search and suggestions encode query text exactly once', () async {
       const query = 'C++ & 50% #music / caf\u00e9';
       final client = MockClient((request) async {
         expect(request.url.queryParameters['q'], query);
         return http.Response(
-            request.url.path == urlSearch
-                ? '[]'
-                : jsonEncode({'query': query, 'suggestions': <String>[]}),
-            200,
-            headers: {'content-type': 'application/json; charset=utf-8'});
+          request.url.path == urlSearch
+              ? '[]'
+              : jsonEncode({'query': query, 'suggestions': <String>[]}),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
       });
       addTearDown(client.close);
       final api = Service(httpClient: client);
@@ -773,8 +906,9 @@ void main() {
       await db.saveSetting(SettingsValue(useProxySettingName, 'true'));
       const query = {'continuation': 'next+page', 'omitted': null};
       final request = await Service().buildRequest(
-          '/api/v1/comments/video-id?source=youtube',
-          query: query);
+        '/api/v1/comments/video-id?source=youtube',
+        query: query,
+      );
 
       expect(request.uri.queryParameters, {
         'source': 'youtube',
@@ -784,33 +918,39 @@ void main() {
       expect(query, {'continuation': 'next+page', 'omitted': null});
     });
 
-    test('suggestions decode entities without treating text as markup',
-        () async {
-      final client = MockClient((_) async => http.Response(
-          jsonEncode({
-            'query': 'test',
-            'suggestions': [
-              'it&#x27;s &#39;quoted&#39; &amp; named',
-              'music &#x1F3B5;',
-              '<b>literal</b> &lt;tag&gt;',
-              'plain  text; &#oops; &#;',
-              'bad codepoint: &#1114112;',
-            ]
-          }),
-          200));
-      addTearDown(client.close);
+    test(
+      'suggestions decode entities without treating text as markup',
+      () async {
+        final client = MockClient(
+          (_) async => http.Response(
+            jsonEncode({
+              'query': 'test',
+              'suggestions': [
+                'it&#x27;s &#39;quoted&#39; &amp; named',
+                'music &#x1F3B5;',
+                '<b>literal</b> &lt;tag&gt;',
+                'plain  text; &#oops; &#;',
+                'bad codepoint: &#1114112;',
+              ],
+            }),
+            200,
+          ),
+        );
+        addTearDown(client.close);
 
-      final result =
-          await Service(httpClient: client).getSearchSuggestion('test');
+        final result = await Service(
+          httpClient: client,
+        ).getSearchSuggestion('test');
 
-      expect(result.suggestions, [
-        "it's 'quoted' & named",
-        'music \u{1F3B5}',
-        '<b>literal</b> <tag>',
-        'plain  text; &#oops; &#;',
-        'bad codepoint: \uFFFD',
-      ]);
-    });
+        expect(result.suggestions, [
+          "it's 'quoted' & named",
+          'music \u{1F3B5}',
+          '<b>literal</b> <tag>',
+          'plain  text; &#oops; &#;',
+          'bad codepoint: \uFFFD',
+        ]);
+      },
+    );
   });
 
   group('Service.handleResponse', () {
@@ -921,108 +1061,118 @@ void main() {
       await db.close();
     });
 
-    test('returns the structured transcript without requesting captions',
-        () async {
-      final requests = <http.Request>[];
-      final client = MockClient((request) async {
-        requests.add(request);
-        return http.Response(
-          '''{"transcript":{"languageCode":"en","autoGenerated":true,"label":"English (auto-generated) & commentary","body":[{"type":"regular","startMs":0.0,"endMs":1500.0,"line":"Transcript text"}]}}''',
-          200,
-          headers: {'content-type': 'application/json'},
-        );
-      });
-
-      final transcript =
-          await Service(httpClient: client).getTranscript('video-id', caption);
-
-      expect(requests, hasLength(1));
-      expect(requests.single.url.path, '/api/v1/transcripts/video-id');
-      expect(
-        requests.single.url.queryParameters['label'],
-        caption.label,
-      );
-      expect(
-        requests.single.headers['Authorization'],
-        'Basic private-instance',
-      );
-      expect(transcript, isA<VideoTranscript>());
-      expect(transcript.lines.single.text, 'Transcript text');
-      expect(transcript.label, caption.label);
-      expect(transcript.languageCode, 'en');
-      expect(transcript.autoGenerated, isTrue);
-    });
-
-    test('falls back to WebVTT with the same label and custom headers',
-        () async {
-      final requests = <http.Request>[];
-      final client = MockClient((request) async {
-        requests.add(request);
-        if (request.url.path.startsWith('/api/v1/transcripts/')) {
+    test(
+      'returns the structured transcript without requesting captions',
+      () async {
+        final requests = <http.Request>[];
+        final client = MockClient((request) async {
+          requests.add(request);
           return http.Response(
-            '{"error":"Not found"}',
-            404,
+            '''{"transcript":{"languageCode":"en","autoGenerated":true,"label":"English (auto-generated) & commentary","body":[{"type":"regular","startMs":0.0,"endMs":1500.0,"line":"Transcript text"}]}}''',
+            200,
             headers: {'content-type': 'application/json'},
           );
-        }
-        return http.Response(
-          'WEBVTT\n\n00:01.000 --> 00:02.000\nFallback text\n',
-          200,
-          headers: {'content-type': 'text/vtt; charset=utf-8'},
+        });
+
+        final transcript = await Service(
+          httpClient: client,
+        ).getTranscript('video-id', caption);
+
+        expect(requests, hasLength(1));
+        expect(requests.single.url.path, '/api/v1/transcripts/video-id');
+        expect(requests.single.url.queryParameters['label'], caption.label);
+        expect(
+          requests.single.headers['Authorization'],
+          'Basic private-instance',
         );
-      });
+        expect(transcript, isA<VideoTranscript>());
+        expect(transcript.lines.single.text, 'Transcript text');
+        expect(transcript.label, caption.label);
+        expect(transcript.languageCode, 'en');
+        expect(transcript.autoGenerated, isTrue);
+      },
+    );
 
-      final transcript =
-          await Service(httpClient: client).getTranscript('video-id', caption);
+    test(
+      'falls back to WebVTT with the same label and custom headers',
+      () async {
+        final requests = <http.Request>[];
+        final client = MockClient((request) async {
+          requests.add(request);
+          if (request.url.path.startsWith('/api/v1/transcripts/')) {
+            return http.Response(
+              '{"error":"Not found"}',
+              404,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          return http.Response(
+            'WEBVTT\n\n00:01.000 --> 00:02.000\nFallback text\n',
+            200,
+            headers: {'content-type': 'text/vtt; charset=utf-8'},
+          );
+        });
 
-      expect(requests, hasLength(2));
-      expect(requests[0].url.path, '/api/v1/transcripts/video-id');
-      expect(requests[1].url.path, '/api/v1/captions/video-id');
-      for (final request in requests) {
-        expect(request.url.queryParameters['label'], caption.label);
-        expect(request.headers['Authorization'], 'Basic private-instance');
-      }
-      expect(transcript.lines.single.text, 'Fallback text');
-    });
+        final transcript = await Service(
+          httpClient: client,
+        ).getTranscript('video-id', caption);
+
+        expect(requests, hasLength(2));
+        expect(requests[0].url.path, '/api/v1/transcripts/video-id');
+        expect(requests[1].url.path, '/api/v1/captions/video-id');
+        for (final request in requests) {
+          expect(request.url.queryParameters['label'], caption.label);
+          expect(request.headers['Authorization'], 'Basic private-instance');
+        }
+        expect(transcript.lines.single.text, 'Fallback text');
+      },
+    );
 
     for (final track in [
       '/api/v1/captions/video-id?label=English&check=private%2Bsigned',
       '/companion/api/v1/captions/video-id?label=English&check=private%2Bsigned',
       '/api/v1/captions/video-id?label=English&lang=en&tlang=en&check=private%2Bsigned',
     ]) {
-      test('direct transcript preserves a matching signed caption track $track',
-          () async {
-        final requests = <http.Request>[];
-        final records = <LogRecord>[];
-        final subscription = Logger('Service').onRecord.listen(records.add);
-        addTearDown(subscription.cancel);
-        final client = MockClient((request) async {
-          requests.add(request);
-          if (requests.length == 1) return http.Response('', 500);
-          expect(request.url.path, Uri.parse(track).path);
-          expect(request.url.query, Uri.parse(track).query);
-          return http.Response(
+      test(
+        'direct transcript preserves a matching signed caption track $track',
+        () async {
+          final requests = <http.Request>[];
+          final records = <LogRecord>[];
+          final subscription = Logger('Service').onRecord.listen(records.add);
+          addTearDown(subscription.cancel);
+          final client = MockClient((request) async {
+            requests.add(request);
+            if (requests.length == 1) return http.Response('', 500);
+            expect(request.url.path, Uri.parse(track).path);
+            expect(request.url.query, Uri.parse(track).query);
+            return http.Response(
               'WEBVTT\n\n00:01.000 --> 00:02.000\nSigned caption\n\n'
               '00:03.000 --> 00:04.000\nSigned caption\n\n',
               200,
-              headers: {'content-type': 'text/vtt'});
-        });
-        addTearDown(client.close);
+              headers: {'content-type': 'text/vtt'},
+            );
+          });
+          addTearDown(client.close);
 
-        final transcript = await Service(httpClient: client)
-            .getTranscript('video-id', Caption('English', 'en', track));
+          final transcript = await Service(
+            httpClient: client,
+          ).getTranscript('video-id', Caption('English', 'en', track));
 
-        expect(requests, hasLength(2));
-        expect(requests.last.followRedirects, isFalse);
-        expect(
-            requests.last.headers['Authorization'], 'Basic private-instance');
-        expect(transcript.label, 'English');
-        expect(transcript.languageCode, 'en');
-        expect(transcript.lines.single.text, 'Signed caption');
-        expect(
+          expect(requests, hasLength(2));
+          expect(requests.last.followRedirects, isFalse);
+          expect(
+            requests.last.headers['Authorization'],
+            'Basic private-instance',
+          );
+          expect(transcript.label, 'English');
+          expect(transcript.languageCode, 'en');
+          expect(transcript.lines.single.text, 'Signed caption');
+          expect(
             records.map((record) => '${record.message} ${record.error}').join(),
-            isNot(contains('private%2Bsigned')));
-      });
+            isNot(contains('private%2Bsigned')),
+          );
+        },
+      );
     }
 
     for (final track in [
@@ -1037,128 +1187,162 @@ void main() {
       'https://youtube.com/api/v1/captions/video-id?label=English&check=private',
     ]) {
       test(
-          'direct transcript retains canonical track for mismatched advertisement $track',
-          () async {
+        'direct transcript retains canonical track for mismatched advertisement $track',
+        () async {
+          final requests = <http.Request>[];
+          final client = MockClient((request) async {
+            requests.add(request);
+            if (requests.length == 1) return http.Response('', 500);
+            return http.Response(
+              'WEBVTT\n\n00:01.000 --> 00:02.000\nCanonical caption\n\n',
+              200,
+              headers: {'content-type': 'text/vtt'},
+            );
+          });
+          addTearDown(client.close);
+
+          final transcript = await Service(
+            httpClient: client,
+          ).getTranscript('video-id', Caption('English', 'en', track));
+
+          expect(requests, hasLength(2));
+          expect(requests.last.url.origin, 'https://inv.example');
+          expect(requests.last.url.path, '/api/v1/captions/video-id');
+          expect(requests.last.url.queryParameters['label'], 'English');
+          expect(
+            requests.last.url.queryParameters.containsKey('check'),
+            isFalse,
+          );
+          expect(transcript.lines.single.text, 'Canonical caption');
+        },
+      );
+    }
+
+    test(
+      'throws an Invidious error when all instance transcript routes fail',
+      () async {
         final requests = <http.Request>[];
         final client = MockClient((request) async {
           requests.add(request);
-          if (requests.length == 1) return http.Response('', 500);
-          return http.Response(
-              'WEBVTT\n\n00:01.000 --> 00:02.000\nCanonical caption\n\n', 200,
-              headers: {'content-type': 'text/vtt'});
+          return http.Response('Unavailable', 503);
         });
-        addTearDown(client.close);
 
-        final transcript = await Service(httpClient: client)
-            .getTranscript('video-id', Caption('English', 'en', track));
+        await expectLater(
+          Service(httpClient: client).getTranscript('video-id', caption),
+          throwsA(isA<InvidiousServiceError>()),
+        );
 
-        expect(requests, hasLength(2));
-        expect(requests.last.url.origin, 'https://inv.example');
-        expect(requests.last.url.path, '/api/v1/captions/video-id');
-        expect(requests.last.url.queryParameters['label'], 'English');
-        expect(requests.last.url.queryParameters.containsKey('check'), isFalse);
-        expect(transcript.lines.single.text, 'Canonical caption');
-      });
-    }
-
-    test('throws an Invidious error when all instance transcript routes fail',
-        () async {
-      final requests = <http.Request>[];
-      final client = MockClient((request) async {
-        requests.add(request);
-        return http.Response('Unavailable', 503);
-      });
-
-      await expectLater(
-        Service(httpClient: client).getTranscript('video-id', caption),
-        throwsA(isA<InvidiousServiceError>()),
-      );
-
-      expect(requests, hasLength(3));
-      expect(
-        requests.every((request) => request.url.host == 'inv.example'),
-        isTrue,
-      );
-    });
+        expect(requests, hasLength(3));
+        expect(
+          requests.every((request) => request.url.host == 'inv.example'),
+          isTrue,
+        );
+      },
+    );
 
     test(
-        'direct transcript uses the captured NerdVPN watch track once and deduplicates',
-        () async {
-      final requests = <http.Request>[];
-      const server = Server(
+      'direct transcript uses the captured NerdVPN watch track once and deduplicates',
+      () async {
+        final requests = <http.Request>[];
+        const server = Server(
           url: 'https://invidious.nerdvpn.de',
           id: 'transcript-account',
-          customHeaders: {'Cookie': 'COMPANION_ID=7'});
-      final client = MockClient((request) async {
-        requests.add(request);
-        if (request.url.path.startsWith('/api/v1/transcripts/')) {
-          const replacement = Server(url: 'https://new-selection.example');
-          await db.upsertServer(replacement);
-          await db.useServer(replacement);
-          return http.Response('{"error":"Transcript unavailable"}', 500);
-        }
-        if (request.url.path == '/api/v1/captions/video-id') {
-          return http.Response('WEBVTT\n\nKind: captions\n', 200,
-              headers: {'content-type': 'text/vtt'});
-        }
-        if (request.url.path == '/watch') {
-          return http.Response(
+          customHeaders: {'Cookie': 'COMPANION_ID=7'},
+        );
+        final client = MockClient((request) async {
+          requests.add(request);
+          if (request.url.path.startsWith('/api/v1/transcripts/')) {
+            const replacement = Server(url: 'https://new-selection.example');
+            await db.upsertServer(replacement);
+            await db.useServer(replacement);
+            return http.Response('{"error":"Transcript unavailable"}', 500);
+          }
+          if (request.url.path == '/api/v1/captions/video-id') {
+            return http.Response(
+              'WEBVTT\n\nKind: captions\n',
+              200,
+              headers: {'content-type': 'text/vtt'},
+            );
+          }
+          if (request.url.path == '/watch') {
+            return http.Response(
               '''<video id="player"><track kind="captions"
               label="English" src="/companion/api/v1/captions/video-id?label=English&amp;check=private%2Bsigned"></video>''',
               200,
-              headers: {'content-type': 'text/html'});
-        }
-        expect(request.url.query, 'label=English&check=private%2Bsigned');
-        return http.Response(
+              headers: {'content-type': 'text/html'},
+            );
+          }
+          expect(request.url.query, 'label=English&check=private%2Bsigned');
+          return http.Response(
             'WEBVTT\n\n00:01.000 --> 00:02.000\nRepeated\n\n'
             '00:03.000 --> 00:04.000\nRepeated\n\n'
             '00:05.000 --> 00:06.000\nNext line\n\n',
             200,
-            headers: {'content-type': 'text/vtt'});
-      });
-      addTearDown(client.close);
+            headers: {'content-type': 'text/vtt'},
+          );
+        });
+        addTearDown(client.close);
 
-      final transcript = await Service(httpClient: client).getTranscript(
-          'video-id', Caption('English', 'en', '/api/v1/captions/video-id'),
-          serverOverride: server);
+        final transcript = await Service(httpClient: client).getTranscript(
+          'video-id',
+          Caption('English', 'en', '/api/v1/captions/video-id'),
+          serverOverride: server,
+        );
 
-      expect(requests.map((request) => request.url.path), [
-        '/api/v1/transcripts/video-id',
-        '/api/v1/captions/video-id',
-        '/watch',
-        '/companion/api/v1/captions/video-id'
-      ]);
-      expect(transcript.label, 'English');
-      expect(transcript.languageCode, 'en');
-      expect(
-          transcript.lines.map((line) => line.text), ['Repeated', 'Next line']);
-      expect(transcript.lines.first.startMs, 1000);
-      for (final request in requests) {
-        expect(request.url.origin, server.url);
-        expect(request.followRedirects, isFalse);
-        expect(request.headers['Cookie'], 'COMPANION_ID=7');
-        expect(request.headers[gatewayContextHeader],
-            server.headersForUrl(server.url)![gatewayContextHeader]);
-      }
-    });
+        expect(requests.map((request) => request.url.path), [
+          '/api/v1/transcripts/video-id',
+          '/api/v1/captions/video-id',
+          '/watch',
+          '/companion/api/v1/captions/video-id',
+        ]);
+        expect(transcript.label, 'English');
+        expect(transcript.languageCode, 'en');
+        expect(transcript.lines.map((line) => line.text), [
+          'Repeated',
+          'Next line',
+        ]);
+        expect(transcript.lines.first.startMs, 1000);
+        for (final request in requests) {
+          expect(request.url.origin, server.url);
+          expect(request.followRedirects, isFalse);
+          expect(request.headers['Cookie'], 'COMPANION_ID=7');
+          expect(
+            request.headers[gatewayContextHeader],
+            server.headersForUrl(server.url)![gatewayContextHeader],
+          );
+        }
+      },
+    );
 
     for (final refusedAt in [1, 2]) {
       for (final status in [401, 403, 429, 503]) {
         test(
-            'direct transcript HTTP $status at request $refusedAt stops fallback',
-            () async {
-          var calls = 0;
-          final client = MockClient((_) async => ++calls == refusedAt
-              ? http.Response.bytes([0xff], status,
-                  headers: {'retry-after': '60'})
-              : http.Response('', 500));
-          addTearDown(client.close);
-          await expectLater(
+          'direct transcript HTTP $status at request $refusedAt stops fallback',
+          () async {
+            var calls = 0;
+            final client = MockClient(
+              (_) async => ++calls == refusedAt
+                  ? http.Response.bytes(
+                      [0xff],
+                      status,
+                      headers: {'retry-after': '60'},
+                    )
+                  : http.Response('', 500),
+            );
+            addTearDown(client.close);
+            await expectLater(
               Service(httpClient: client).getTranscript('video-id', caption),
-              throwsA(isA<InvidiousServiceError>()
-                  .having((error) => error.statusCode, 'status', status)));
-          expect(calls, refusedAt);
-        });
+              throwsA(
+                isA<InvidiousServiceError>().having(
+                  (error) => error.statusCode,
+                  'status',
+                  status,
+                ),
+              ),
+            );
+            expect(calls, refusedAt);
+          },
+        );
       }
       for (final failure in [
         const NerdVpnAccessRequired('waiting'),
@@ -1169,43 +1353,53 @@ void main() {
         StateError('HttpClient is closed'),
       ]) {
         test(
-            'direct transcript ${failure.runtimeType} at request $refusedAt stops fallback',
-            () async {
-          var calls = 0;
-          final client = MockClient((_) async {
-            if (++calls == refusedAt) throw failure;
-            return http.Response('', 500);
-          });
-          addTearDown(client.close);
-          await expectLater(
+          'direct transcript ${failure.runtimeType} at request $refusedAt stops fallback',
+          () async {
+            var calls = 0;
+            final client = MockClient((_) async {
+              if (++calls == refusedAt) throw failure;
+              return http.Response('', 500);
+            });
+            addTearDown(client.close);
+            await expectLater(
               Service(httpClient: client).getTranscript('video-id', caption),
-              throwsA(same(failure)));
-          expect(calls, refusedAt);
-        });
+              throwsA(same(failure)),
+            );
+            expect(calls, refusedAt);
+          },
+        );
       }
     }
 
-    test('direct transcript never follows an off-origin watch caption track',
-        () async {
-      final requests = <http.Request>[];
-      final client = MockClient((request) async {
-        requests.add(request);
-        return request.url.path == '/watch'
-            ? http.Response(
-                '''<video id="player"><track kind="captions" label="English"
+    test(
+      'direct transcript never follows an off-origin watch caption track',
+      () async {
+        final requests = <http.Request>[];
+        final client = MockClient((request) async {
+          requests.add(request);
+          return request.url.path == '/watch'
+              ? http.Response(
+                  '''<video id="player"><track kind="captions" label="English"
                 src="https://youtube.com/api/v1/captions/video-id"></video>''',
-                200)
-            : http.Response('', 500);
-      });
-      addTearDown(client.close);
-      await expectLater(
-          Service(httpClient: client).getTranscript('video-id',
-              Caption('English', 'en', '/api/v1/captions/video-id')),
-          throwsA(isA<InvidiousServiceError>()));
-      expect(requests, hasLength(3));
-      expect(requests.every((request) => request.url.host == 'inv.example'),
-          isTrue);
-    });
+                  200,
+                )
+              : http.Response('', 500);
+        });
+        addTearDown(client.close);
+        await expectLater(
+          Service(httpClient: client).getTranscript(
+            'video-id',
+            Caption('English', 'en', '/api/v1/captions/video-id'),
+          ),
+          throwsA(isA<InvidiousServiceError>()),
+        );
+        expect(requests, hasLength(3));
+        expect(
+          requests.every((request) => request.url.host == 'inv.example'),
+          isTrue,
+        );
+      },
+    );
 
     for (final origin in [
       'https://invidious.nerdvpn.de',
@@ -1213,111 +1407,133 @@ void main() {
     ]) {
       for (final generated in [false, true]) {
         test(
-            'playback captions use the video account on $origin (auto=$generated)',
-            () async {
-          final requests = <http.Request>[];
-          final server = Server(
-            url: origin,
-            id: 'playing-account',
-            customHeaders: {'Cookie': 'COMPANION_ID=7'},
-          );
-          final selectedCaption = Caption(
-            generated ? 'English (auto-generated)' : 'English',
-            'en',
-            '/api/v1/captions/playing-video?label=English',
-          );
-          final client = MockClient((request) async {
-            requests.add(request);
-            if (request.url.path.startsWith('/api/v1/captions/')) {
-              // The affected instances advertise a valid caption URL but the
-              // legacy timedtext endpoint returns a successful, empty body.
-              return http.Response('', 200,
-                  headers: {'content-type': 'text/vtt'});
-            }
-            return http.Response(
-              jsonEncode({
-                'transcript': {
-                  'autoGenerated': generated,
-                  'body': [
-                    {
-                      'type': 'heading',
-                      'startMs': 0,
-                      'endMs': 9000,
-                      'line': 'Chapter'
-                    },
-                    {
-                      'type': 'regular',
-                      'startMs': 1000,
-                      'endMs': 2000,
-                      'line': 'Same &lt;words&gt; &amp; sound'
-                    },
-                    {
-                      'type': 'regular',
-                      'startMs': 3000,
-                      'endMs': 4000,
-                      'line': 'Same &lt;words&gt; &amp; sound'
-                    },
-                  ],
-                },
-              }),
-              200,
-              headers: {'content-type': 'application/json'},
+          'playback captions use the video account on $origin (auto=$generated)',
+          () async {
+            final requests = <http.Request>[];
+            final server = Server(
+              url: origin,
+              id: 'playing-account',
+              customHeaders: {'Cookie': 'COMPANION_ID=7'},
             );
-          });
-          addTearDown(client.close);
-          final captions = await Service(httpClient: client)
-              .getPlaybackCaptions('playing-video', selectedCaption,
-                  server: server);
+            final selectedCaption = Caption(
+              generated ? 'English (auto-generated)' : 'English',
+              'en',
+              '/api/v1/captions/playing-video?label=English',
+            );
+            final client = MockClient((request) async {
+              requests.add(request);
+              if (request.url.path.startsWith('/api/v1/captions/')) {
+                // The affected instances advertise a valid caption URL but the
+                // legacy timedtext endpoint returns a successful, empty body.
+                return http.Response(
+                  '',
+                  200,
+                  headers: {'content-type': 'text/vtt'},
+                );
+              }
+              return http.Response(
+                jsonEncode({
+                  'transcript': {
+                    'autoGenerated': generated,
+                    'body': [
+                      {
+                        'type': 'heading',
+                        'startMs': 0,
+                        'endMs': 9000,
+                        'line': 'Chapter',
+                      },
+                      {
+                        'type': 'regular',
+                        'startMs': 1000,
+                        'endMs': 2000,
+                        'line': 'Same &lt;words&gt; &amp; sound',
+                      },
+                      {
+                        'type': 'regular',
+                        'startMs': 3000,
+                        'endMs': 4000,
+                        'line': 'Same &lt;words&gt; &amp; sound',
+                      },
+                    ],
+                  },
+                }),
+                200,
+                headers: {'content-type': 'application/json'},
+              );
+            });
+            addTearDown(client.close);
+            final captions =
+                await Service(httpClient: client).getPlaybackCaptions(
+              'playing-video',
+              selectedCaption,
+              server: server,
+            );
 
-          expect(requests, hasLength(1));
-          final request = requests.single;
-          expect(request.url.origin, origin);
-          expect(request.url.path, '/api/v1/transcripts/playing-video');
-          expect(request.url.queryParameters['label'], selectedCaption.label);
-          expect(request.headers['Cookie'], 'COMPANION_ID=7');
-          final marker = request.headers[gatewayContextHeader];
-          final expected = GatewayRequestContext.forAccount(
-              server.profileId, server.accountId, server.url)!;
-          expect(marker, expected.encoded);
-          expect(captions, contains('00:00:01.000 --> 00:00:02.000'));
-          expect(captions, contains('00:00:03.000 --> 00:00:04.000'));
-          expect(captions, isNot(contains('Chapter')));
-          expect(RegExp('Same &lt;words&gt; &amp; sound').allMatches(captions),
-              hasLength(2));
-          expect((await db.getCurrentlySelectedServer()).url,
-              'https://inv.example');
-        });
+            expect(requests, hasLength(1));
+            final request = requests.single;
+            expect(request.url.origin, origin);
+            expect(request.url.path, '/api/v1/transcripts/playing-video');
+            expect(request.url.queryParameters['label'], selectedCaption.label);
+            expect(request.headers['Cookie'], 'COMPANION_ID=7');
+            final marker = request.headers[gatewayContextHeader];
+            final expected = GatewayRequestContext.forAccount(
+              server.profileId,
+              server.accountId,
+              server.url,
+            )!;
+            expect(marker, expected.encoded);
+            expect(captions, contains('00:00:01.000 --> 00:00:02.000'));
+            expect(captions, contains('00:00:03.000 --> 00:00:04.000'));
+            expect(captions, isNot(contains('Chapter')));
+            expect(
+              RegExp('Same &lt;words&gt; &amp; sound').allMatches(captions),
+              hasLength(2),
+            );
+            expect(
+              (await db.getCurrentlySelectedServer()).url,
+              'https://inv.example',
+            );
+          },
+        );
       }
     }
 
-    test('caption fallback retains its account when the active server changes',
-        () async {
-      final requests = <http.Request>[];
-      final client = MockClient((request) async {
-        requests.add(request);
-        if (requests.length == 1) {
-          const replacement = Server(url: 'https://new-selection.example');
-          await db.upsertServer(replacement);
-          await db.useServer(replacement);
-          return http.Response('{"error":"Not found"}', 404);
-        }
-        return http.Response(
-          'WEBVTT\n\n00:01.000 --> 00:02.000\nRepeated\n\n'
-          '00:03.000 --> 00:04.000\nRepeated\n\n',
-          200,
-          headers: {'content-type': 'text/vtt'},
+    test(
+      'caption fallback retains its account when the active server changes',
+      () async {
+        final requests = <http.Request>[];
+        final client = MockClient((request) async {
+          requests.add(request);
+          if (requests.length == 1) {
+            const replacement = Server(url: 'https://new-selection.example');
+            await db.upsertServer(replacement);
+            await db.useServer(replacement);
+            return http.Response('{"error":"Not found"}', 404);
+          }
+          return http.Response(
+            'WEBVTT\n\n00:01.000 --> 00:02.000\nRepeated\n\n'
+            '00:03.000 --> 00:04.000\nRepeated\n\n',
+            200,
+            headers: {'content-type': 'text/vtt'},
+          );
+        });
+        addTearDown(client.close);
+        final captured = await db.getCurrentlySelectedServer();
+        final captions = await Service(
+          httpClient: client,
+        ).getPlaybackCaptions('video-id', caption, server: captured);
+        expect(requests, hasLength(2));
+        expect(
+          requests.every((request) => request.url.host == 'inv.example'),
+          isTrue,
         );
-      });
-      addTearDown(client.close);
-      final captured = await db.getCurrentlySelectedServer();
-      final captions = await Service(httpClient: client)
-          .getPlaybackCaptions('video-id', caption, server: captured);
-      expect(requests, hasLength(2));
-      expect(requests.every((request) => request.url.host == 'inv.example'),
-          isTrue);
-      expect(requests.last.headers['Authorization'], 'Basic private-instance');
-      expect(RegExp('Repeated').allMatches(captions), hasLength(2));
-    });
+        expect(
+          requests.last.headers['Authorization'],
+          'Basic private-instance',
+        );
+        expect(RegExp('Repeated').allMatches(captions), hasLength(2));
+      },
+    );
 
     for (final advertised in [
       '/companion/api/v1/captions/video-id?label=English%20%28auto-generated%29&check=opaque%2Bcheck',
@@ -1329,45 +1545,55 @@ void main() {
       'https://inv.example:8443/api/v1/captions/video-id',
       'https://[invalid',
     ]) {
-      test('playback fallback scopes advertised caption URL $advertised',
-          () async {
-        final requests = <http.Request>[];
-        final client = MockClient((request) async {
-          requests.add(request);
-          if (requests.length == 1) return http.Response('Unavailable', 404);
-          return http.Response(
-            'WEBVTT\n\n00:01.000 --> 00:02.000\nTrusted fallback\n\n',
-            200,
-            headers: {'content-type': 'text/vtt'},
+      test(
+        'playback fallback scopes advertised caption URL $advertised',
+        () async {
+          final requests = <http.Request>[];
+          final client = MockClient((request) async {
+            requests.add(request);
+            if (requests.length == 1) return http.Response('Unavailable', 404);
+            return http.Response(
+              'WEBVTT\n\n00:01.000 --> 00:02.000\nTrusted fallback\n\n',
+              200,
+              headers: {'content-type': 'text/vtt'},
+            );
+          });
+          addTearDown(client.close);
+          final captions =
+              await Service(httpClient: client).getPlaybackCaptions(
+            'video-id',
+            Caption('English', 'en', advertised),
+            server: await db.getCurrentlySelectedServer(),
           );
-        });
-        addTearDown(client.close);
-        final captions = await Service(httpClient: client).getPlaybackCaptions(
-          'video-id',
-          Caption('English', 'en', advertised),
-          server: await db.getCurrentlySelectedServer(),
-        );
-        expect(captions, contains('Trusted fallback'));
-        expect(requests, hasLength(2));
-        final fallback = requests.last;
-        expect(fallback.url.origin, 'https://inv.example');
-        expect(fallback.headers['Authorization'], 'Basic private-instance');
-        final trusted = advertised.startsWith('/companion/') ||
-            advertised.startsWith('https://inv.example/companion/');
-        expect(
+          expect(captions, contains('Trusted fallback'));
+          expect(requests, hasLength(2));
+          final fallback = requests.last;
+          expect(fallback.url.origin, 'https://inv.example');
+          expect(fallback.headers['Authorization'], 'Basic private-instance');
+          final trusted = advertised.startsWith('/companion/') ||
+              advertised.startsWith('https://inv.example/companion/');
+          expect(
             fallback.url.path,
             trusted
                 ? '/companion/api/v1/captions/video-id'
-                : '/api/v1/captions/video-id');
-        expect(fallback.url.queryParameters['check'],
-            trusted ? 'opaque+check' : null);
-        expect(fallback.url.queryParameters['label'],
-            trusted ? 'English (auto-generated)' : 'English');
-        if (trusted) {
-          expect(fallback.url.query,
-              'label=English%20%28auto-generated%29&check=opaque%2Bcheck');
-        }
-      });
+                : '/api/v1/captions/video-id',
+          );
+          expect(
+            fallback.url.queryParameters['check'],
+            trusted ? 'opaque+check' : null,
+          );
+          expect(
+            fallback.url.queryParameters['label'],
+            trusted ? 'English (auto-generated)' : 'English',
+          );
+          if (trusted) {
+            expect(
+              fallback.url.query,
+              'label=English%20%28auto-generated%29&check=opaque%2Bcheck',
+            );
+          }
+        },
+      );
     }
 
     for (final structured in [
@@ -1376,27 +1602,34 @@ void main() {
       '{"transcript":{"body":[{"type":"regular","startMs":2000,"endMs":1000,"line":"Invalid"}]}}',
     ]) {
       test(
-          'unplayable transcript tries captions and rejects an empty fallback ($structured)',
-          () async {
-        final requests = <http.Request>[];
-        final client = MockClient((request) async {
-          requests.add(request);
-          return http.Response(requests.length == 1 ? structured : '', 200,
+        'unplayable transcript tries captions and rejects an empty fallback ($structured)',
+        () async {
+          final requests = <http.Request>[];
+          final client = MockClient((request) async {
+            requests.add(request);
+            return http.Response(
+              requests.length == 1 ? structured : '',
+              200,
               headers: {
                 'content-type':
-                    requests.length == 1 ? 'application/json' : 'text/vtt'
-              });
-        });
-        addTearDown(client.close);
-        await expectLater(
-          Service(httpClient: client).getPlaybackCaptions('video-id', caption,
-              server: await db.getCurrentlySelectedServer()),
-          throwsA(isA<InvidiousServiceError>()),
-        );
-        expect(requests, hasLength(3));
-        expect(requests[1].url.path, '/api/v1/captions/video-id');
-        expect(requests.last.url.path, '/watch');
-      });
+                    requests.length == 1 ? 'application/json' : 'text/vtt',
+              },
+            );
+          });
+          addTearDown(client.close);
+          await expectLater(
+            Service(httpClient: client).getPlaybackCaptions(
+              'video-id',
+              caption,
+              server: await db.getCurrentlySelectedServer(),
+            ),
+            throwsA(isA<InvidiousServiceError>()),
+          );
+          expect(requests, hasLength(3));
+          expect(requests[1].url.path, '/api/v1/captions/video-id');
+          expect(requests.last.url.path, '/watch');
+        },
+      );
     }
 
     const captionBody =
@@ -1407,27 +1640,27 @@ void main() {
     ]) {
       for (final generated in [false, true]) {
         test(
-            'watch fallback selects exact caption on $origin (auto=$generated)',
-            () async {
-          final requests = <http.Request>[];
-          final records = <LogRecord>[];
-          final subscription = Logger('Service').onRecord.listen(records.add);
-          addTearDown(subscription.cancel);
-          final server = Server(
-            url: origin,
-            id: 'caption-account',
-            customHeaders: {'Cookie': 'COMPANION_ID=7'},
-          );
-          final requestedLabel =
-              generated ? 'English (auto-generated)' : 'English';
-          final query = generated
-              ? 'label=English%20%28auto-generated%29&check=private%2Bauto'
-              : 'label=English&check=private%2Bmanual';
-          final client = MockClient((request) async {
-            requests.add(request);
-            if (request.url.path == '/watch') {
-              expect(request.url.queryParameters['v'], 'video-id');
-              return http.Response(
+          'watch fallback selects exact caption on $origin (auto=$generated)',
+          () async {
+            final requests = <http.Request>[];
+            final records = <LogRecord>[];
+            final subscription = Logger('Service').onRecord.listen(records.add);
+            addTearDown(subscription.cancel);
+            final server = Server(
+              url: origin,
+              id: 'caption-account',
+              customHeaders: {'Cookie': 'COMPANION_ID=7'},
+            );
+            final requestedLabel =
+                generated ? 'English (auto-generated)' : 'English';
+            final query = generated
+                ? 'label=English%20%28auto-generated%29&check=private%2Bauto'
+                : 'label=English&check=private%2Bmanual';
+            final client = MockClient((request) async {
+              requests.add(request);
+              if (request.url.path == '/watch') {
+                expect(request.url.queryParameters['v'], 'video-id');
+                return http.Response(
                   '''<video id="player">
                 <track kind="captions" label="English" srclang="en"
                   src="/companion/api/v1/captions/video-id?label=English&amp;check=private%2Bmanual">
@@ -1435,57 +1668,72 @@ void main() {
                   src="/companion/api/v1/captions/video-id?label=English%20%28auto-generated%29&amp;check=private%2Bauto">
               </video>''',
                   200,
-                  headers: {'content-type': 'text/html'});
+                  headers: {'content-type': 'text/html'},
+                );
+              }
+              if (request.url.path == '/companion/api/v1/captions/video-id') {
+                expect(request.url.query, query);
+                return http.Response(
+                  captionBody,
+                  200,
+                  headers: {'content-type': 'text/vtt'},
+                );
+              }
+              return request.url.path.startsWith('/api/v1/transcripts/')
+                  ? http.Response(
+                      '{"error":"YouTube API error"}',
+                      500,
+                      headers: {'content-type': 'application/json'},
+                    )
+                  : http.Response(
+                      'WEBVTT\n\nKind: captions\nLanguage: en\n',
+                      200,
+                      headers: {'content-type': 'text/vtt'},
+                    );
+            });
+            addTearDown(client.close);
+            final result =
+                await Service(httpClient: client).getPlaybackCaptions(
+              'video-id',
+              Caption(requestedLabel, 'en', '/api/v1/captions/video-id'),
+              server: server,
+            );
+            expect(result, contains('Companion caption'));
+            expect(requests, hasLength(4));
+            for (final request in requests) {
+              expect(request.url.origin, origin);
+              expect(request.followRedirects, isFalse);
+              expect(request.headers['Cookie'], 'COMPANION_ID=7');
+              expect(
+                request.headers[gatewayContextHeader],
+                server.headersForUrl(server.url)![gatewayContextHeader],
+              );
             }
-            if (request.url.path == '/companion/api/v1/captions/video-id') {
-              expect(request.url.query, query);
-              return http.Response(captionBody, 200,
-                  headers: {'content-type': 'text/vtt'});
-            }
-            return request.url.path.startsWith('/api/v1/transcripts/')
-                ? http.Response('{"error":"YouTube API error"}', 500,
-                    headers: {'content-type': 'application/json'})
-                : http.Response('WEBVTT\n\nKind: captions\nLanguage: en\n', 200,
-                    headers: {'content-type': 'text/vtt'});
-          });
-          addTearDown(client.close);
-          final result = await Service(httpClient: client).getPlaybackCaptions(
-            'video-id',
-            Caption(requestedLabel, 'en', '/api/v1/captions/video-id'),
-            server: server,
-          );
-          expect(result, contains('Companion caption'));
-          expect(requests, hasLength(4));
-          for (final request in requests) {
-            expect(request.url.origin, origin);
-            expect(request.followRedirects, isFalse);
-            expect(request.headers['Cookie'], 'COMPANION_ID=7');
-            expect(request.headers[gatewayContextHeader],
-                server.headersForUrl(server.url)![gatewayContextHeader]);
-          }
-          expect(
+            expect(
               records
                   .map((record) => '${record.message} ${record.error}')
                   .join(),
-              isNot(contains('private')));
-        });
+              isNot(contains('private')),
+            );
+          },
+        );
       }
     }
 
     for (final languageCode in ['en', null]) {
       test(
-          'watch fallback accepts a sole exact-label track without srclang (metadata=$languageCode)',
-          () async {
-        final requests = <http.Request>[];
-        final server = Server(
-          url: 'https://invidious.nerdvpn.de',
-          id: 'caption-account',
-          customHeaders: {'Cookie': 'COMPANION_ID=7'},
-        );
-        final client = MockClient((request) async {
-          requests.add(request);
-          if (request.url.path == '/watch') {
-            return http.Response(
+        'watch fallback accepts a sole exact-label track without srclang (metadata=$languageCode)',
+        () async {
+          final requests = <http.Request>[];
+          final server = Server(
+            url: 'https://invidious.nerdvpn.de',
+            id: 'caption-account',
+            customHeaders: {'Cookie': 'COMPANION_ID=7'},
+          );
+          final client = MockClient((request) async {
+            requests.add(request);
+            if (request.url.path == '/watch') {
+              return http.Response(
                 '''<video id="player">
             <track kind="captions" label="English"
               src="/companion/api/v1/captions/video-id?label=English&amp;check=private%2Bmanual">
@@ -1493,33 +1741,40 @@ void main() {
               src="/companion/api/v1/captions/video-id?label=English%20%28auto-generated%29&amp;check=private%2Bauto">
           </video>''',
                 200,
-                headers: {'content-type': 'text/html'});
-          }
-          if (request.url.path == '/companion/api/v1/captions/video-id') {
-            expect(request.url.query, 'label=English&check=private%2Bmanual');
-            return http.Response(captionBody, 200,
-                headers: {'content-type': 'text/vtt'});
-          }
-          return http.Response('', 500);
-        });
-        addTearDown(client.close);
+                headers: {'content-type': 'text/html'},
+              );
+            }
+            if (request.url.path == '/companion/api/v1/captions/video-id') {
+              expect(request.url.query, 'label=English&check=private%2Bmanual');
+              return http.Response(
+                captionBody,
+                200,
+                headers: {'content-type': 'text/vtt'},
+              );
+            }
+            return http.Response('', 500);
+          });
+          addTearDown(client.close);
 
-        final result = await Service(httpClient: client).getPlaybackCaptions(
-          'video-id',
-          Caption('English', languageCode, '/api/v1/captions/video-id'),
-          server: server,
-        );
+          final result = await Service(httpClient: client).getPlaybackCaptions(
+            'video-id',
+            Caption('English', languageCode, '/api/v1/captions/video-id'),
+            server: server,
+          );
 
-        expect(result, contains('Companion caption'));
-        expect(requests, hasLength(4));
-        for (final request in requests) {
-          expect(request.url.origin, server.url);
-          expect(request.followRedirects, isFalse);
-          expect(request.headers['Cookie'], 'COMPANION_ID=7');
-          expect(request.headers[gatewayContextHeader],
-              server.headersForUrl(server.url)![gatewayContextHeader]);
-        }
-      });
+          expect(result, contains('Companion caption'));
+          expect(requests, hasLength(4));
+          for (final request in requests) {
+            expect(request.url.origin, server.url);
+            expect(request.followRedirects, isFalse);
+            expect(request.headers['Cookie'], 'COMPANION_ID=7');
+            expect(
+              request.headers[gatewayContextHeader],
+              server.headersForUrl(server.url)![gatewayContextHeader],
+            );
+          }
+        },
+      );
     }
 
     for (final fixture in [
@@ -1527,37 +1782,44 @@ void main() {
       (language: '', attribute: ' srclang=""', count: 1),
     ]) {
       test(
-          'watch fallback rejects ambiguous or empty language metadata (${fixture.language})',
-          () async {
-        final requests = <http.Request>[];
-        final track =
-            '<track kind="captions" label="English"${fixture.attribute} '
-            'src="/companion/api/v1/captions/video-id?check=same">';
-        final client = MockClient((request) async {
-          requests.add(request);
-          if (request.url.path == '/watch') {
-            return http.Response(
+        'watch fallback rejects ambiguous or empty language metadata (${fixture.language})',
+        () async {
+          final requests = <http.Request>[];
+          final track =
+              '<track kind="captions" label="English"${fixture.attribute} '
+              'src="/companion/api/v1/captions/video-id?check=same">';
+          final client = MockClient((request) async {
+            requests.add(request);
+            if (request.url.path == '/watch') {
+              return http.Response(
                 '<video id="player">${List.filled(fixture.count, track).join()}</video>',
                 200,
-                headers: {'content-type': 'text/html'});
-          }
-          if (request.url.path == '/companion/api/v1/captions/video-id') {
-            return http.Response(captionBody, 200,
-                headers: {'content-type': 'text/vtt'});
-          }
-          return http.Response('', 500);
-        });
-        addTearDown(client.close);
+                headers: {'content-type': 'text/html'},
+              );
+            }
+            if (request.url.path == '/companion/api/v1/captions/video-id') {
+              return http.Response(
+                captionBody,
+                200,
+                headers: {'content-type': 'text/vtt'},
+              );
+            }
+            return http.Response('', 500);
+          });
+          addTearDown(client.close);
 
-        await expectLater(
-          Service(httpClient: client).getPlaybackCaptions('video-id',
+          await expectLater(
+            Service(httpClient: client).getPlaybackCaptions(
+              'video-id',
               Caption('English', fixture.language, '/api/v1/captions/video-id'),
-              server: await db.getCurrentlySelectedServer()),
-          throwsA(isA<InvidiousServiceError>()),
-        );
-        expect(requests, hasLength(3));
-        expect(requests.last.url.path, '/watch');
-      });
+              server: await db.getCurrentlySelectedServer(),
+            ),
+            throwsA(isA<InvidiousServiceError>()),
+          );
+          expect(requests, hasLength(3));
+          expect(requests.last.url.path, '/watch');
+        },
+      );
     }
 
     for (final track in [
@@ -1580,61 +1842,79 @@ void main() {
       '<track kind="captions" label="English" src="/companion/api/v1/captions/video-id?check=first">'
           '<track kind="captions" label="English" src="https://outside.example/api/v1/captions/video-id?check=second">',
     ]) {
-      test('watch fallback rejects an unsafe or different track $track',
-          () async {
-        final requests = <http.Request>[];
-        final client = MockClient((request) async {
-          requests.add(request);
-          return request.url.path == '/watch'
-              ? http.Response('<video id="player">$track</video>', 200,
-                  headers: {'content-type': 'text/html'})
-              : http.Response('', 500);
-        });
-        addTearDown(client.close);
-        await expectLater(
-          Service(httpClient: client).getPlaybackCaptions(
-              'video-id', Caption('English', 'en', '/api/v1/captions/video-id'),
-              server: await db.getCurrentlySelectedServer()),
-          throwsA(isA<InvidiousServiceError>()),
-        );
-        expect(requests, hasLength(3));
-        expect(requests.last.url.path, '/watch');
-        expect(requests.every((request) => !request.followRedirects), isTrue);
-      });
+      test(
+        'watch fallback rejects an unsafe or different track $track',
+        () async {
+          final requests = <http.Request>[];
+          final client = MockClient((request) async {
+            requests.add(request);
+            return request.url.path == '/watch'
+                ? http.Response(
+                    '<video id="player">$track</video>',
+                    200,
+                    headers: {'content-type': 'text/html'},
+                  )
+                : http.Response('', 500);
+          });
+          addTearDown(client.close);
+          await expectLater(
+            Service(httpClient: client).getPlaybackCaptions(
+              'video-id',
+              Caption('English', 'en', '/api/v1/captions/video-id'),
+              server: await db.getCurrentlySelectedServer(),
+            ),
+            throwsA(isA<InvidiousServiceError>()),
+          );
+          expect(requests, hasLength(3));
+          expect(requests.last.url.path, '/watch');
+          expect(requests.every((request) => !request.followRedirects), isTrue);
+        },
+      );
     }
 
     for (final redirectAt in [
       '/watch',
-      '/companion/api/v1/captions/video-id'
+      '/companion/api/v1/captions/video-id',
     ]) {
-      test('watch fallback never follows a redirect from $redirectAt',
-          () async {
-        final requests = <http.Request>[];
-        final client = MockClient((request) async {
-          requests.add(request);
-          if (request.url.path == redirectAt) {
-            return http.Response('', 302,
-                headers: {'location': 'https://youtube.com/api/timedtext'});
-          }
-          if (request.url.path == '/watch') {
-            return http.Response('''<video id="player"><track kind="captions"
+      test(
+        'watch fallback never follows a redirect from $redirectAt',
+        () async {
+          final requests = <http.Request>[];
+          final client = MockClient((request) async {
+            requests.add(request);
+            if (request.url.path == redirectAt) {
+              return http.Response(
+                '',
+                302,
+                headers: {'location': 'https://youtube.com/api/timedtext'},
+              );
+            }
+            if (request.url.path == '/watch') {
+              return http.Response(
+                '''<video id="player"><track kind="captions"
                 label="English" srclang="en"
                 src="/companion/api/v1/captions/video-id?check=private"></video>''',
-                200);
-          }
-          return http.Response('', 500);
-        });
-        addTearDown(client.close);
-        await expectLater(
-          Service(httpClient: client).getPlaybackCaptions(
-              'video-id', Caption('English', 'en', '/api/v1/captions/video-id'),
-              server: await db.getCurrentlySelectedServer()),
-          throwsA(isA<InvidiousServiceError>()),
-        );
-        expect(requests, hasLength(redirectAt == '/watch' ? 3 : 4));
-        expect(requests.every((request) => request.url.host == 'inv.example'),
-            isTrue);
-      });
+                200,
+              );
+            }
+            return http.Response('', 500);
+          });
+          addTearDown(client.close);
+          await expectLater(
+            Service(httpClient: client).getPlaybackCaptions(
+              'video-id',
+              Caption('English', 'en', '/api/v1/captions/video-id'),
+              server: await db.getCurrentlySelectedServer(),
+            ),
+            throwsA(isA<InvidiousServiceError>()),
+          );
+          expect(requests, hasLength(redirectAt == '/watch' ? 3 : 4));
+          expect(
+            requests.every((request) => request.url.host == 'inv.example'),
+            isTrue,
+          );
+        },
+      );
     }
 
     for (final refusal in [
@@ -1645,193 +1925,265 @@ void main() {
     ]) {
       final refusedAt = refusal.at;
       test(
-          'caption access ${refusal.status} at request $refusedAt stops all fallback (malformed=${refusal.malformed})',
-          () async {
-        final requests = <http.Request>[];
-        final client = MockClient((request) async {
-          requests.add(request);
-          return http.Response.bytes(refusal.malformed ? [0xff] : [],
+        'caption access ${refusal.status} at request $refusedAt stops all fallback (malformed=${refusal.malformed})',
+        () async {
+          final requests = <http.Request>[];
+          final client = MockClient((request) async {
+            requests.add(request);
+            return http.Response.bytes(
+              refusal.malformed ? [0xff] : [],
               requests.length == refusedAt ? refusal.status : 500,
               headers:
-                  requests.length == refusedAt ? {'retry-after': '60'} : {});
-        });
-        addTearDown(client.close);
-        await expectLater(
-          Service(httpClient: client).getPlaybackCaptions('video-id', caption,
-              server: await db.getCurrentlySelectedServer()),
-          throwsA(isA<InvidiousServiceError>()
-              .having((e) => e.statusCode, 'status', refusal.status)
-              .having((e) => e.retryAfter, 'retry delay',
-                  const Duration(seconds: 60))),
-        );
-        expect(requests, hasLength(refusedAt));
-      });
+                  requests.length == refusedAt ? {'retry-after': '60'} : {},
+            );
+          });
+          addTearDown(client.close);
+          await expectLater(
+            Service(httpClient: client).getPlaybackCaptions(
+              'video-id',
+              caption,
+              server: await db.getCurrentlySelectedServer(),
+            ),
+            throwsA(
+              isA<InvidiousServiceError>()
+                  .having((e) => e.statusCode, 'status', refusal.status)
+                  .having(
+                    (e) => e.retryAfter,
+                    'retry delay',
+                    const Duration(seconds: 60),
+                  ),
+            ),
+          );
+          expect(requests, hasLength(refusedAt));
+        },
+      );
     }
 
     for (final refusedAt in [1, 2]) {
       for (final retryAfter in ['60', 'invalid']) {
         test(
-            'caption cooldown at request $refusedAt stops fallback ($retryAfter)',
-            () async {
-          var calls = 0;
-          final client = MockClient((_) async {
-            calls++;
-            return calls == refusedAt
-                ? http.Response.bytes([0xff], 503,
-                    headers: {'retry-after': retryAfter})
-                : http.Response('', 500);
-          });
-          addTearDown(client.close);
-          await expectLater(
-            Service(httpClient: client).getPlaybackCaptions('video-id', caption,
-                server: await db.getCurrentlySelectedServer()),
-            throwsA(isA<InvidiousServiceError>()
-                .having((e) => e.statusCode, 'status', 503)
-                .having((e) => e.retryAfterIsInvalid, 'invalid cooldown',
-                    retryAfter == 'invalid')
-                .having((e) => e.retryAfter, 'retry delay',
-                    retryAfter == '60' ? const Duration(seconds: 60) : null)),
-          );
-          expect(calls, refusedAt);
-        });
+          'caption cooldown at request $refusedAt stops fallback ($retryAfter)',
+          () async {
+            var calls = 0;
+            final client = MockClient((_) async {
+              calls++;
+              return calls == refusedAt
+                  ? http.Response.bytes(
+                      [0xff],
+                      503,
+                      headers: {'retry-after': retryAfter},
+                    )
+                  : http.Response('', 500);
+            });
+            addTearDown(client.close);
+            await expectLater(
+              Service(httpClient: client).getPlaybackCaptions(
+                'video-id',
+                caption,
+                server: await db.getCurrentlySelectedServer(),
+              ),
+              throwsA(
+                isA<InvidiousServiceError>()
+                    .having((e) => e.statusCode, 'status', 503)
+                    .having(
+                      (e) => e.retryAfterIsInvalid,
+                      'invalid cooldown',
+                      retryAfter == 'invalid',
+                    )
+                    .having(
+                      (e) => e.retryAfter,
+                      'retry delay',
+                      retryAfter == '60' ? const Duration(seconds: 60) : null,
+                    ),
+              ),
+            );
+            expect(calls, refusedAt);
+          },
+        );
       }
       for (final failure in [
         const SocketException('Direct official endpoint blocked'),
         const HandshakeException('Certificate rejected'),
       ]) {
-        test('caption ${failure.runtimeType} at request $refusedAt is terminal',
-            () async {
-          var calls = 0;
-          final client = MockClient((_) async {
-            if (++calls == refusedAt) throw failure;
-            return http.Response('', 500);
-          });
-          addTearDown(client.close);
-          await expectLater(
-            Service(httpClient: client).getPlaybackCaptions('video-id', caption,
-                server: await db.getCurrentlySelectedServer()),
-            throwsA(same(failure)),
-          );
-          expect(calls, refusedAt);
-        });
+        test(
+          'caption ${failure.runtimeType} at request $refusedAt is terminal',
+          () async {
+            var calls = 0;
+            final client = MockClient((_) async {
+              if (++calls == refusedAt) throw failure;
+              return http.Response('', 500);
+            });
+            addTearDown(client.close);
+            await expectLater(
+              Service(httpClient: client).getPlaybackCaptions(
+                'video-id',
+                caption,
+                server: await db.getCurrentlySelectedServer(),
+              ),
+              throwsA(same(failure)),
+            );
+            expect(calls, refusedAt);
+          },
+        );
       }
     }
 
-    test('an empty companion response fails after the fourth request',
-        () async {
-      final requests = <http.Request>[];
-      final client = MockClient((request) async {
-        requests.add(request);
-        if (request.url.path == '/watch') {
-          return http.Response('''<video id="player"><track kind="captions"
+    test(
+      'an empty companion response fails after the fourth request',
+      () async {
+        final requests = <http.Request>[];
+        final client = MockClient((request) async {
+          requests.add(request);
+          if (request.url.path == '/watch') {
+            return http.Response(
+              '''<video id="player"><track kind="captions"
               label="English" srclang="en"
               src="/companion/api/v1/captions/video-id?check=private"></video>''',
-              200);
-        }
-        return http.Response('WEBVTT\n\nKind: captions\n', 200,
-            headers: {'content-type': 'text/vtt'});
-      });
-      addTearDown(client.close);
-      await expectLater(
-        Service(httpClient: client).getPlaybackCaptions(
-            'video-id', Caption('English', 'en', '/api/v1/captions/video-id'),
-            server: await db.getCurrentlySelectedServer()),
-        throwsA(isA<InvidiousServiceError>()),
-      );
-      expect(requests, hasLength(4));
-    });
-
-    test('streamed refusal wins even when its body and cancellation stall',
-        () async {
-      final cancellation = Completer<void>();
-      var cancelled = false;
-      final body = StreamController<List<int>>(onCancel: () {
-        cancelled = true;
-        return cancellation.future;
-      });
-      var calls = 0;
-      final client = MockClient.streaming((_, __) async {
-        calls++;
-        return http.StreamedResponse(body.stream, 429,
-            headers: {'retry-after': '60'});
-      });
-      addTearDown(client.close);
-      try {
+              200,
+            );
+          }
+          return http.Response(
+            'WEBVTT\n\nKind: captions\n',
+            200,
+            headers: {'content-type': 'text/vtt'},
+          );
+        });
+        addTearDown(client.close);
         await expectLater(
-          Service(httpClient: client)
-              .getPlaybackCaptions('video-id', caption,
-                  server: await db.getCurrentlySelectedServer())
-              .timeout(const Duration(seconds: 1)),
-          throwsA(isA<InvidiousServiceError>()
-              .having((e) => e.statusCode, 'status', 429)
-              .having((e) => e.retryAfter, 'retry delay',
-                  const Duration(seconds: 60))),
+          Service(httpClient: client).getPlaybackCaptions(
+            'video-id',
+            Caption('English', 'en', '/api/v1/captions/video-id'),
+            server: await db.getCurrentlySelectedServer(),
+          ),
+          throwsA(isA<InvidiousServiceError>()),
         );
-        expect(calls, 1);
-        expect(cancelled, isTrue);
-      } finally {
-        cancellation.complete();
-        await body.close();
-      }
-    });
+        expect(requests, hasLength(4));
+      },
+    );
+
+    test(
+      'streamed refusal wins even when its body and cancellation stall',
+      () async {
+        final cancellation = Completer<void>();
+        var cancelled = false;
+        final body = StreamController<List<int>>(
+          onCancel: () {
+            cancelled = true;
+            return cancellation.future;
+          },
+        );
+        var calls = 0;
+        final client = MockClient.streaming((_, __) async {
+          calls++;
+          return http.StreamedResponse(
+            body.stream,
+            429,
+            headers: {'retry-after': '60'},
+          );
+        });
+        addTearDown(client.close);
+        try {
+          await expectLater(
+            Service(httpClient: client)
+                .getPlaybackCaptions(
+                  'video-id',
+                  caption,
+                  server: await db.getCurrentlySelectedServer(),
+                )
+                .timeout(const Duration(seconds: 1)),
+            throwsA(
+              isA<InvidiousServiceError>()
+                  .having((e) => e.statusCode, 'status', 429)
+                  .having(
+                    (e) => e.retryAfter,
+                    'retry delay',
+                    const Duration(seconds: 60),
+                  ),
+            ),
+          );
+          expect(calls, 1);
+          expect(cancelled, isTrue);
+        } finally {
+          cancellation.complete();
+          await body.close();
+        }
+      },
+    );
 
     for (final oversized in [false, true]) {
       testWidgets(
-          'caption fallback releases a ${oversized ? 'too large' : 'timed-out'} response',
-          (tester) async {
-        var cancelled = false;
-        final body = StreamController<List<int>>(onCancel: () {
-          cancelled = true;
-        });
-        if (oversized) body.add(Uint8List(4 * 1024 * 1024 + 1));
-        var calls = 0;
-        final client = MockClient.streaming((_, __) async {
-          if (++calls == 1) return http.StreamedResponse(body.stream, 200);
-          return http.StreamedResponse(
-              Stream.value(utf8.encode(captionBody)), 200);
-        });
-        addTearDown(client.close);
-        String? result;
-        Object? failure;
-        unawaited(Service(httpClient: client)
-            .getPlaybackCaptions('video-id', caption,
-                server: const Server(url: 'https://instance.example'))
-            .then<void>((value) => result = value,
-                onError: (Object error) => failure = error));
-        try {
-          await tester.pump();
-          if (!oversized) await tester.pump(const Duration(seconds: 15));
-          await tester.pump();
-          expect(cancelled, isTrue);
-          expect(failure, isNull);
-          expect(result, contains('Companion caption'));
-          expect(calls, 2);
-        } finally {
-          unawaited(body.close());
-          await tester.pump();
-        }
-      });
+        'caption fallback releases a ${oversized ? 'too large' : 'timed-out'} response',
+        (tester) async {
+          var cancelled = false;
+          final body = StreamController<List<int>>(
+            onCancel: () {
+              cancelled = true;
+            },
+          );
+          if (oversized) body.add(Uint8List(4 * 1024 * 1024 + 1));
+          var calls = 0;
+          final client = MockClient.streaming((_, __) async {
+            if (++calls == 1) return http.StreamedResponse(body.stream, 200);
+            return http.StreamedResponse(
+              Stream.value(utf8.encode(captionBody)),
+              200,
+            );
+          });
+          addTearDown(client.close);
+          String? result;
+          Object? failure;
+          unawaited(
+            Service(httpClient: client)
+                .getPlaybackCaptions(
+                  'video-id',
+                  caption,
+                  server: const Server(url: 'https://instance.example'),
+                )
+                .then<void>(
+                  (value) => result = value,
+                  onError: (Object error) => failure = error,
+                ),
+          );
+          try {
+            await tester.pump();
+            if (!oversized) await tester.pump(const Duration(seconds: 15));
+            await tester.pump();
+            expect(cancelled, isTrue);
+            expect(failure, isNull);
+            expect(result, contains('Companion caption'));
+            expect(calls, 2);
+          } finally {
+            unawaited(body.close());
+            await tester.pump();
+          }
+        },
+      );
     }
 
     for (final failure in [
       const NerdVpnAccessRequired('waiting'),
       const GatewayAuthenticationRequired(),
     ]) {
-      test('native caption access failure is preserved: ${failure.runtimeType}',
-          () async {
-        var calls = 0;
-        final client = MockClient((_) async {
-          calls++;
-          throw failure;
-        });
-        addTearDown(client.close);
-        await expectLater(
-          Service(httpClient: client).getPlaybackCaptions('video-id', caption,
-              server: await db.getCurrentlySelectedServer()),
-          throwsA(same(failure)),
-        );
-        expect(calls, 1);
-      });
+      test(
+        'native caption access failure is preserved: ${failure.runtimeType}',
+        () async {
+          var calls = 0;
+          final client = MockClient((_) async {
+            calls++;
+            throw failure;
+          });
+          addTearDown(client.close);
+          await expectLater(
+            Service(httpClient: client).getPlaybackCaptions(
+              'video-id',
+              caption,
+              server: await db.getCurrentlySelectedServer(),
+            ),
+            throwsA(same(failure)),
+          );
+          expect(calls, 1);
+        },
+      );
     }
   });
 
@@ -1851,20 +2203,24 @@ void main() {
       await db.close();
     });
 
-    test('does not silently convert a 403 subscribe response to false',
-        () async {
-      final client = MockClient((request) async => http.Response(
+    test(
+      'does not silently convert a 403 subscribe response to false',
+      () async {
+        final client = MockClient(
+          (request) async => http.Response(
             '{"error":"Invalid token"}',
             403,
             headers: {'content-type': 'application/json'},
-          ));
-      final testService = Service(httpClient: client);
+          ),
+        );
+        final testService = Service(httpClient: client);
 
-      await expectLater(
-        testService.subscribe('UC123'),
-        throwsA(isA<InvidiousServiceError>()),
-      );
-    });
+        await expectLater(
+          testService.subscribe('UC123'),
+          throwsA(isA<InvidiousServiceError>()),
+        );
+      },
+    );
 
     test('accepts a 204 unsubscribe response', () async {
       final client = MockClient((request) async => http.Response('', 204));
@@ -1887,11 +2243,12 @@ void main() {
       final api = Service(httpClient: client, now: () => now);
 
       expect(
-          await Future.wait([
-            api.isSubscribedToChannel('UC123'),
-            api.isSubscribedToChannel('UC456'),
-          ]),
-          [true, false]);
+        await Future.wait([
+          api.isSubscribedToChannel('UC123'),
+          api.isSubscribedToChannel('UC456'),
+        ]),
+        [true, false],
+      );
       expect(await api.isSubscribedToChannel('UC123'), isTrue);
       expect(gets, 1);
 
@@ -1906,29 +2263,39 @@ void main() {
       expect(gets, 3);
     });
 
-    test('membership honors cache restrictions and does not retain failures',
-        () async {
-      final responses = [
-        http.Response('{"error":"Invalid token"}', 403),
-        http.Response('[{"author":"Missing ID"}]', 200),
-        for (final directive in ['no-store', 'private, no-cache', 'max-age=0'])
-          http.Response('[]', 200, headers: {'cache-control': directive}),
-        http.Response('[{"author":"Followed","authorId":"UC123"}]', 200),
-      ];
-      final client = MockClient((_) async => responses.removeAt(0));
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
+    test(
+      'membership honors cache restrictions and does not retain failures',
+      () async {
+        final responses = [
+          http.Response('{"error":"Invalid token"}', 403),
+          http.Response('[{"author":"Missing ID"}]', 200),
+          for (final directive in [
+            'no-store',
+            'private, no-cache',
+            'max-age=0',
+          ])
+            http.Response('[]', 200, headers: {'cache-control': directive}),
+          http.Response('[{"author":"Followed","authorId":"UC123"}]', 200),
+        ];
+        final client = MockClient((_) async => responses.removeAt(0));
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
 
-      await expectLater(api.isSubscribedToChannel('UC123'),
-          throwsA(isA<InvidiousServiceError>()));
-      await expectLater(
-          api.isSubscribedToChannel('UC123'), throwsA(isA<TypeError>()));
-      for (var i = 0; i < 3; i++) {
-        expect(await api.isSubscribedToChannel('UC123'), isFalse);
-      }
-      expect(await api.isSubscribedToChannel('UC123'), isTrue);
-      expect(responses, isEmpty);
-    });
+        await expectLater(
+          api.isSubscribedToChannel('UC123'),
+          throwsA(isA<InvidiousServiceError>()),
+        );
+        await expectLater(
+          api.isSubscribedToChannel('UC123'),
+          throwsA(isA<TypeError>()),
+        );
+        for (var i = 0; i < 3; i++) {
+          expect(await api.isSubscribedToChannel('UC123'), isFalse);
+        }
+        expect(await api.isSubscribedToChannel('UC123'), isTrue);
+        expect(responses, isEmpty);
+      },
+    );
 
     test('a write replaces held status reads for both channels', () async {
       final staleRequest = Completer<void>();
@@ -1946,9 +2313,10 @@ void main() {
           return staleReply.future;
         }
         return http.Response(
-            '[{"author":"Changed","authorId":"UC123"},'
-            '{"author":"Unchanged","authorId":"UC456"}]',
-            200);
+          '[{"author":"Changed","authorId":"UC123"},'
+          '{"author":"Unchanged","authorId":"UC456"}]',
+          200,
+        );
       });
       addTearDown(client.close);
       addTearDown(() {
@@ -1964,7 +2332,9 @@ void main() {
       expect(change.channelId, 'UC123');
       expect(change.profile, db.profileId);
       expect(
-          change.accountId, (await db.getCurrentlySelectedServer()).accountId);
+        change.accountId,
+        (await db.getCurrentlySelectedServer()).accountId,
+      );
       expect(await api.isSubscribedToChannel('UC123'), isTrue);
       expect(await status, isTrue);
       expect(writes, 1);
@@ -1977,46 +2347,51 @@ void main() {
       expect(gets, 2);
     });
 
-    test('membership is scoped to the profile and the saved credentials',
-        () async {
-      final original = await db.getCurrentlySelectedServer();
-      final firstProfile = db.profileId;
-      final nextProfile = await db.createProfile('Another person');
-      final owner = db.forProfile(nextProfile.id);
-      final alternate = original.copyWith(
-          profileId: nextProfile.id, authToken: 'other-token');
-      await owner.upsertServer(alternate);
-      final requests = <String?>[];
-      final client = MockClient((request) async {
-        final auth = request.headers['Authorization'];
-        requests.add(auth);
-        return http.Response(
+    test(
+      'membership is scoped to the profile and the saved credentials',
+      () async {
+        final original = await db.getCurrentlySelectedServer();
+        final firstProfile = db.profileId;
+        final nextProfile = await db.createProfile('Another person');
+        final owner = db.forProfile(nextProfile.id);
+        final alternate = original.copyWith(
+          profileId: nextProfile.id,
+          authToken: 'other-token',
+        );
+        await owner.upsertServer(alternate);
+        final requests = <String?>[];
+        final client = MockClient((request) async {
+          final auth = request.headers['Authorization'];
+          requests.add(auth);
+          return http.Response(
             auth == 'Bearer invidious-token'
                 ? '[{"author":"Followed","authorId":"UC123"}]'
                 : '[]',
-            200);
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
+            200,
+          );
+        });
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
 
-      expect(await api.isSubscribedToChannel('UC123'), isTrue);
-      await db.useProfile(nextProfile.id);
-      expect(await api.isSubscribedToChannel('UC123'), isFalse);
-      await db.useProfile(firstProfile);
-      expect(await api.isSubscribedToChannel('UC123'), isTrue);
-      await db.upsertServer(original.copyWith(authToken: null));
-      expect(await api.hasSubscriptionAccount(), isFalse);
-      expect(await api.getSubscriptions(), isEmpty);
-      await expectLater(api.isSubscribedToChannel('UC123'), throwsStateError);
-      await db.upsertServer(original.copyWith(authToken: 'new-token'));
-      expect(await api.isSubscribedToChannel('UC123'), isFalse);
-      expect(requests, [
-        'Bearer invidious-token',
-        'Bearer other-token',
-        'Bearer invidious-token',
-        'Bearer new-token',
-      ]);
-    });
+        expect(await api.isSubscribedToChannel('UC123'), isTrue);
+        await db.useProfile(nextProfile.id);
+        expect(await api.isSubscribedToChannel('UC123'), isFalse);
+        await db.useProfile(firstProfile);
+        expect(await api.isSubscribedToChannel('UC123'), isTrue);
+        await db.upsertServer(original.copyWith(authToken: null));
+        expect(await api.hasSubscriptionAccount(), isFalse);
+        expect(await api.getSubscriptions(), isEmpty);
+        await expectLater(api.isSubscribedToChannel('UC123'), throwsStateError);
+        await db.upsertServer(original.copyWith(authToken: 'new-token'));
+        expect(await api.isSubscribedToChannel('UC123'), isFalse);
+        expect(requests, [
+          'Bearer invidious-token',
+          'Bearer other-token',
+          'Bearer invidious-token',
+          'Bearer new-token',
+        ]);
+      },
+    );
 
     test('logout retires a pending private membership read', () async {
       final request = Completer<void>();
@@ -2030,8 +2405,10 @@ void main() {
         if (!reply.isCompleted) reply.complete(http.Response('[]', 200));
       });
       final api = Service(httpClient: client);
-      final pending =
-          expectLater(api.isSubscribedToChannel('UC123'), throwsStateError);
+      final pending = expectLater(
+        api.isSubscribedToChannel('UC123'),
+        throwsStateError,
+      );
       await request.future;
       final account = await db.getCurrentlySelectedServer();
       await db.upsertServer(account.copyWith(authToken: null));
@@ -2039,123 +2416,159 @@ void main() {
       await pending;
 
       reply.complete(
-          http.Response('[{"author":"Private","authorId":"UC123"}]', 200));
+        http.Response('[{"author":"Private","authorId":"UC123"}]', 200),
+      );
       await Future<void>.delayed(Duration.zero);
       await expectLater(api.isSubscribedToChannel('UC123'), throwsStateError);
     });
 
-    test('persisted source changes retire reads before the revision event',
-        () async {
-      final account = await db.getCurrentlySelectedServer();
-      final original = SubscriptionAccount.currentSelection;
-      final request = Completer<void>();
-      final reply = Completer<http.Response>();
-      final client = MockClient((_) {
-        request.complete();
-        return reply.future;
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
-      final pending =
-          expectLater(api.isSubscribedToChannel('UC123'), throwsStateError);
-      await request.future;
+    test(
+      'persisted source changes retire reads before the revision event',
+      () async {
+        final account = await db.getCurrentlySelectedServer();
+        final original = SubscriptionAccount.currentSelection;
+        final request = Completer<void>();
+        final reply = Completer<http.Response>();
+        final client = MockClient((_) {
+          request.complete();
+          return reply.future;
+        });
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
+        final pending = expectLater(
+          api.isSubscribedToChannel('UC123'),
+          throwsStateError,
+        );
+        await request.future;
 
-      await db.saveSetting(
-          SettingsValue(subscriptionAccountSetting, account.accountId));
-      final pinned = SubscriptionAccount.currentSelection;
-      expect(pinned.revision, original.revision);
-      expect(pinned.preference, account.accountId);
-      expect(pinned, isNot(original));
-      reply.complete(http.Response('[]', 200));
-      await pending;
-    });
+        await db.saveSetting(
+          SettingsValue(subscriptionAccountSetting, account.accountId),
+        );
+        final pinned = SubscriptionAccount.currentSelection;
+        expect(pinned.revision, original.revision);
+        expect(pinned.preference, account.accountId);
+        expect(pinned, isNot(original));
+        reply.complete(http.Response('[]', 200));
+        await pending;
+      },
+    );
 
-    test('redirects subscription operations only to the explicit account',
-        () async {
-      const saved = Server(
+    test(
+      'redirects subscription operations only to the explicit account',
+      () async {
+        const saved = Server(
           id: 'subscription-source',
           url: 'https://subscriptions.example',
-          authToken: 'subscription-token');
-      await db.upsertServer(saved);
-      await SubscriptionAccount.save(db, saved.accountId);
-      final requests = <http.Request>[];
-      final client = MockClient((request) async {
-        requests.add(request);
-        if (request.method != 'GET') return http.Response('', 204);
-        return http.Response('[{"author":"Followed","authorId":"UC123"}]', 200);
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
-
-      expect(await api.subscribe('UC123'), isTrue);
-      expect(await api.isSubscribedToChannel('UC123'), isTrue);
-      expect(await api.unSubscribe('UC123'), isTrue);
-      expect(
-          requests.map((request) => request.method), ['POST', 'GET', 'DELETE']);
-      expect(requests.map((request) => request.url.host).toSet(),
-          {'subscriptions.example'});
-      expect(
-          requests.map((request) => request.headers['Authorization']).toSet(),
-          {'Bearer subscription-token'});
-      expect(
-          (await db.getCurrentlySelectedServer()).url, 'https://inv.example');
-
-      await db.upsertServer(saved.copyWith(authToken: null));
-      expect(await SubscriptionAccount.preference(db), saved.accountId);
-      expect(await api.hasSubscriptionAccount(), isFalse);
-      expect(await api.getSubscriptions(), isEmpty);
-      expect(await api.subscribe('UC123'), isFalse);
-      expect(requests, hasLength(3));
-
-      await SubscriptionAccount.save(db, null);
-      expect(await api.getSubscriptions(), hasLength(1));
-      expect(requests.last.url.host, 'inv.example');
-      expect(requests.last.headers['Authorization'], 'Bearer invidious-token');
-    });
-
-    test('validates stored credentials with the subscriptions endpoint',
-        () async {
-      late http.Request captured;
-      final client = MockClient((request) async {
-        captured = request;
-        return http.Response(
-          '[]',
-          200,
-          headers: {'content-type': 'application/json'},
+          authToken: 'subscription-token',
         );
-      });
-      final testService = Service(httpClient: client);
+        await db.upsertServer(saved);
+        await SubscriptionAccount.save(db, saved.accountId);
+        final requests = <http.Request>[];
+        final client = MockClient((request) async {
+          requests.add(request);
+          if (request.method != 'GET') return http.Response('', 204);
+          return http.Response(
+            '[{"author":"Followed","authorId":"UC123"}]',
+            200,
+          );
+        });
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
 
-      expect(await testService.validateCurrentSession(), isTrue);
-      expect(captured.url.path, '/api/v1/auth/subscriptions');
-      expect(captured.headers['Authorization'], 'Bearer invidious-token');
-    });
+        expect(await api.subscribe('UC123'), isTrue);
+        expect(await api.isSubscribedToChannel('UC123'), isTrue);
+        expect(await api.unSubscribe('UC123'), isTrue);
+        expect(requests.map((request) => request.method), [
+          'POST',
+          'GET',
+          'DELETE',
+        ]);
+        expect(requests.map((request) => request.url.host).toSet(), {
+          'subscriptions.example',
+        });
+        expect(
+          requests.map((request) => request.headers['Authorization']).toSet(),
+          {'Bearer subscription-token'},
+        );
+        expect(
+          (await db.getCurrentlySelectedServer()).url,
+          'https://inv.example',
+        );
 
-    test('startup validation stops waiting and ignores a late rejection',
-        () async {
-      final response = Completer<http.Response>();
-      final client = MockClient((_) => response.future);
-      addTearDown(client.close);
-      var finished = false;
-      final pending = Service(httpClient: client)
-          .validateCurrentSessionSafely()
-          .then((_) => finished = true);
-      await Future<void>.delayed(const Duration(seconds: 6));
-      final finishedAtDeadline = finished;
-      response.complete(http.Response('{"error":"Invalid token"}', 403,
-          headers: {'content-type': 'application/json'}));
-      await pending;
+        await db.upsertServer(saved.copyWith(authToken: null));
+        expect(await SubscriptionAccount.preference(db), saved.accountId);
+        expect(await api.hasSubscriptionAccount(), isFalse);
+        expect(await api.getSubscriptions(), isEmpty);
+        expect(await api.subscribe('UC123'), isFalse);
+        expect(requests, hasLength(3));
 
-      expect(finishedAtDeadline, isTrue);
-      expect(db.getServer('https://inv.example')!.authToken, 'invidious-token');
-    });
+        await SubscriptionAccount.save(db, null);
+        expect(await api.getSubscriptions(), hasLength(1));
+        expect(requests.last.url.host, 'inv.example');
+        expect(
+          requests.last.headers['Authorization'],
+          'Bearer invidious-token',
+        );
+      },
+    );
 
-    test('clears stored credentials after an Invidious JSON 403', () async {
-      final client = MockClient((request) async => http.Response(
+    test(
+      'validates stored credentials with the subscriptions endpoint',
+      () async {
+        late http.Request captured;
+        final client = MockClient((request) async {
+          captured = request;
+          return http.Response(
+            '[]',
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        });
+        final testService = Service(httpClient: client);
+
+        expect(await testService.validateCurrentSession(), isTrue);
+        expect(captured.url.path, '/api/v1/auth/subscriptions');
+        expect(captured.headers['Authorization'], 'Bearer invidious-token');
+      },
+    );
+
+    test(
+      'startup validation stops waiting and ignores a late rejection',
+      () async {
+        final response = Completer<http.Response>();
+        final client = MockClient((_) => response.future);
+        addTearDown(client.close);
+        var finished = false;
+        final pending = Service(
+          httpClient: client,
+        ).validateCurrentSessionSafely().then((_) => finished = true);
+        await Future<void>.delayed(const Duration(seconds: 6));
+        final finishedAtDeadline = finished;
+        response.complete(
+          http.Response(
             '{"error":"Invalid token"}',
             403,
             headers: {'content-type': 'application/json'},
-          ));
+          ),
+        );
+        await pending;
+
+        expect(finishedAtDeadline, isTrue);
+        expect(
+          db.getServer('https://inv.example')!.authToken,
+          'invidious-token',
+        );
+      },
+    );
+
+    test('clears stored credentials after an Invidious JSON 403', () async {
+      final client = MockClient(
+        (request) async => http.Response(
+          '{"error":"Invalid token"}',
+          403,
+          headers: {'content-type': 'application/json'},
+        ),
+      );
       final testService = Service(httpClient: client);
 
       expect(await testService.validateCurrentSession(), isFalse);
@@ -2163,11 +2576,13 @@ void main() {
     });
 
     test('keeps credentials when an outer proxy returns HTML', () async {
-      final client = MockClient((request) async => http.Response(
-            '<a href="https://auth.example/login">Sign in</a>',
-            403,
-            headers: {'content-type': 'text/html'},
-          ));
+      final client = MockClient(
+        (request) async => http.Response(
+          '<a href="https://auth.example/login">Sign in</a>',
+          403,
+          headers: {'content-type': 'text/html'},
+        ),
+      );
       final testService = Service(httpClient: client);
 
       await expectLater(
@@ -2180,10 +2595,7 @@ void main() {
           ),
         ),
       );
-      expect(
-        db.getServer('https://inv.example')!.authToken,
-        'invidious-token',
-      );
+      expect(db.getServer('https://inv.example')!.authToken, 'invidious-token');
     });
   });
 
@@ -2203,32 +2615,51 @@ void main() {
       await Service(httpClient: client).getVideo('video-id');
     });
 
-    test('Music and Watch retain the actual status of a private placeholder',
-        () async {
-      var id = 'firstsong01';
-      final client = MockClient((request) async => http.Response(
-          jsonEncode({'videoId': id, 'title': '[Private video]'}), 200,
-          request: request));
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
-      final selected = await db.getCurrentlySelectedServer();
-      final raw =
-          await api.getCatalogSongVideo(id, selected, null, () async {});
-      expect(raw.title, '[Private video]');
-      final privatePlaceholder = throwsA(isA<PrivateRecordingPlaceholder>()
-          .having((e) => e.statusCode, 'actual HTTP status', 200)
-          .having(canOfferRecordingBackupFor, 'offers backup', false)
-          .having(isUnavailableMusicVideo, 'unavailable upload', false));
-      await expectLater(api.getMusicVideo(id), privatePlaceholder);
-      await expectLater(
-          api.getVideo(id,
-              loadObserver:
-                  VideoLoadObserver(isCurrent: () => true, onRetry: () {})),
-          privatePlaceholder);
-      id = 'secondsong2';
-      await expectLater(
-          api.getMusicVideo('firstsong01'), throwsA(isA<FormatException>()));
-    });
+    test(
+      'Music and Watch retain the actual status of a private placeholder',
+      () async {
+        var id = 'firstsong01';
+        final client = MockClient(
+          (request) async => http.Response(
+            jsonEncode({'videoId': id, 'title': '[Private video]'}),
+            200,
+            request: request,
+          ),
+        );
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
+        final selected = await db.getCurrentlySelectedServer();
+        final raw = await api.getCatalogSongVideo(
+          id,
+          selected,
+          null,
+          () async {},
+        );
+        expect(raw.title, '[Private video]');
+        final privatePlaceholder = throwsA(
+          isA<PrivateRecordingPlaceholder>()
+              .having((e) => e.statusCode, 'actual HTTP status', 200)
+              .having(canOfferRecordingBackupFor, 'offers backup', false)
+              .having(isUnavailableMusicVideo, 'unavailable upload', false),
+        );
+        await expectLater(api.getMusicVideo(id), privatePlaceholder);
+        await expectLater(
+          api.getVideo(
+            id,
+            loadObserver: VideoLoadObserver(
+              isCurrent: () => true,
+              onRetry: () {},
+            ),
+          ),
+          privatePlaceholder,
+        );
+        id = 'secondsong2';
+        await expectLater(
+          api.getMusicVideo('firstsong01'),
+          throwsA(isA<FormatException>()),
+        );
+      },
+    );
 
     for (final (body, type, status, availableBackup, unavailable) in [
       ('', 'text/plain', 404, true, false),
@@ -2239,84 +2670,132 @@ void main() {
         'application/json',
         404,
         false,
-        false
+        false,
       ),
       ('', 'text/plain', 429, false, false),
     ]) {
-      test('Music and Watch preserve HTTP $status from $type ($body)',
-          () async {
-        const id = 'topicSong01';
-        var calls = 0;
-        final client = MockClient((request) async {
-          calls++;
-          expect(request.url.path, '/api/v1/videos/$id');
-          return http.Response(body, status, request: request, headers: {
-            'content-type': type,
-            if (status == 429) 'retry-after': '37',
+      test(
+        'Music and Watch preserve HTTP $status from $type ($body)',
+        () async {
+          const id = 'topicSong01';
+          var calls = 0;
+          final client = MockClient((request) async {
+            calls++;
+            expect(request.url.path, '/api/v1/videos/$id');
+            return http.Response(
+              body,
+              status,
+              request: request,
+              headers: {
+                'content-type': type,
+                if (status == 429) 'retry-after': '37',
+              },
+            );
           });
-        });
-        addTearDown(client.close);
-        final observer = VideoLoadObserver(
-            isCurrent: () => true, onRetry: () => fail('retry'));
-        final failure = throwsA(isA<InvidiousServiceError>()
-            .having((e) => e.statusCode, 'actual HTTP status', status)
-            .having((e) => e.responseWasHtml, 'HTML', type == 'text/html')
-            .having(
-                canOfferRecordingBackupFor, 'offers backup', availableBackup)
-            .having(isUnavailableMusicVideo, 'unavailable upload', unavailable)
-            .having((e) => e.retryAfter, 'server cooldown',
-                status == 429 ? const Duration(seconds: 37) : null));
-        await expectLater(
-            Service(httpClient: client)
-                .getMusicVideo(id, loadObserver: observer),
-            failure);
-        await expectLater(
+          addTearDown(client.close);
+          final observer = VideoLoadObserver(
+            isCurrent: () => true,
+            onRetry: () => fail('retry'),
+          );
+          final failure = throwsA(
+            isA<InvidiousServiceError>()
+                .having((e) => e.statusCode, 'actual HTTP status', status)
+                .having((e) => e.responseWasHtml, 'HTML', type == 'text/html')
+                .having(
+                  canOfferRecordingBackupFor,
+                  'offers backup',
+                  availableBackup,
+                )
+                .having(
+                  isUnavailableMusicVideo,
+                  'unavailable upload',
+                  unavailable,
+                )
+                .having(
+                  (e) => e.retryAfter,
+                  'server cooldown',
+                  status == 429 ? const Duration(seconds: 37) : null,
+                ),
+          );
+          await expectLater(
+            Service(
+              httpClient: client,
+            ).getMusicVideo(id, loadObserver: observer),
+            failure,
+          );
+          await expectLater(
             Service(httpClient: client).getVideo(id, loadObserver: observer),
-            failure);
-        expect(calls, 2);
-      });
+            failure,
+          );
+          expect(calls, 2);
+        },
+      );
     }
 
-    test('playback honors a confirmed cooldown across Music and Watch',
-        () async {
-      const id = 'topicSong01';
-      var now = DateTime.utc(2026);
-      var calls = 0;
-      final client = MockClient((request) async {
-        if (++calls == 1) {
-          return http.Response('', 429,
-              request: request, headers: {'retry-after': '30'});
-        }
-        return http.Response('{"videoId":"$id","isListed":true}', 200,
-            request: request);
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client, now: () => now);
-      final observer = VideoLoadObserver(isCurrent: () => true, onRetry: () {});
-      await expectLater(
+    test(
+      'playback honors a confirmed cooldown across Music and Watch',
+      () async {
+        const id = 'topicSong01';
+        var now = DateTime.utc(2026);
+        var calls = 0;
+        final client = MockClient((request) async {
+          if (++calls == 1) {
+            return http.Response(
+              '',
+              429,
+              request: request,
+              headers: {'retry-after': '30'},
+            );
+          }
+          return http.Response(
+            '{"videoId":"$id","isListed":true}',
+            200,
+            request: request,
+          );
+        });
+        addTearDown(client.close);
+        final api = Service(httpClient: client, now: () => now);
+        final observer = VideoLoadObserver(
+          isCurrent: () => true,
+          onRetry: () {},
+        );
+        await expectLater(
           api.getMusicVideo(id, loadObserver: observer),
-          throwsA(isA<InvidiousServiceError>()
-              .having((e) => e.statusCode, 'actual status', 429)));
-      now = now.add(const Duration(seconds: 5));
-      await expectLater(
+          throwsA(
+            isA<InvidiousServiceError>().having(
+              (e) => e.statusCode,
+              'actual status',
+              429,
+            ),
+          ),
+        );
+        now = now.add(const Duration(seconds: 5));
+        await expectLater(
           api.getVideo(id, loadObserver: observer),
-          throwsA(isA<RecordingRetryCooldown>()
-              .having((e) => e.statusCode, 'actual status', isNull)
-              .having((e) => e.retryAfter, 'remaining wait',
-                  const Duration(seconds: 25))));
-      expect(calls, 1);
-      now = now.add(const Duration(seconds: 25));
-      expect((await api.getVideo(id, loadObserver: observer)).videoId, id);
-      expect(calls, 2);
-    });
+          throwsA(
+            isA<RecordingRetryCooldown>()
+                .having((e) => e.statusCode, 'actual status', isNull)
+                .having(
+                  (e) => e.retryAfter,
+                  'remaining wait',
+                  const Duration(seconds: 25),
+                ),
+          ),
+        );
+        expect(calls, 1);
+        now = now.add(const Duration(seconds: 25));
+        expect((await api.getVideo(id, loadObserver: observer)).videoId, id);
+        expect(calls, 2);
+      },
+    );
 
     test(
-        'the same public Topic recording decodes with Music and Watch metadata',
-        () async {
-      const id = 'topicSong01';
-      final client = MockClient((request) async {
-        expect(request.url.path, '/api/v1/videos/$id');
-        return http.Response(
+      'the same public Topic recording decodes with Music and Watch metadata',
+      () async {
+        const id = 'topicSong01';
+        final client = MockClient((request) async {
+          expect(request.url.path, '/api/v1/videos/$id');
+          return http.Response(
             jsonEncode({
               'videoId': id,
               'isListed': true,
@@ -2325,150 +2804,187 @@ void main() {
               'hlsUrl': 'https://inv.example/topic.m3u8',
             }),
             200,
-            request: request);
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
-      for (final video in [
-        await api.getMusicVideo(id),
-        await api.getVideo(id)
-      ]) {
-        expect(video.videoId, id);
-        expect(isKnownPublicRecording(video), isTrue);
-        expect(video.hlsUrl, 'https://inv.example/topic.m3u8');
-      }
-    });
-
-    test('explicit backup requires a public recording and the offered account',
-        () async {
-      const id = 'topicSong01';
-      final primary = await db.getCurrentlySelectedServer();
-      const backup = Server(
-          id: 'backup',
-          name: 'Backup',
-          url: 'https://backup.example',
-          customHeaders: {'X-Backup': 'backup-test-value'});
-      const other = Server(id: 'other', url: 'https://other.example');
-      await db.upsertServer(backup);
-      await db.upsertServer(other);
-      await PlaybackInstanceFallback.save(db, backup.accountId);
-      final requests = <Uri>[];
-      final client = MockClient((request) async {
-        requests.add(request.url);
-        expect(request.headers['X-Backup'], 'backup-test-value');
-        return http.Response('{"videoId":"$id","isListed":true}', 200,
-            request: request);
-      });
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
-      final offer = await api.savedRecordingBackup(primary, videoId: id);
-      expect(offer?.accountId, backup.accountId);
-      const public = Video(videoId: id, isListed: true);
-      Future<Video?> tryOffer(Video video) =>
-          api.fetchRecordingOnSavedBackup(video,
-              primary: primary, target: offer!, isCurrent: () => true);
-      expect(await tryOffer(const Video(videoId: id)), isNull);
-      expect(await tryOffer(public.copyWith(isListed: false)), isNull);
-      expect(await tryOffer(public.copyWith(paid: true)), isNull);
-      expect(requests, isEmpty);
-
-      await PlaybackInstanceFallback.save(db, other.accountId);
-      expect(await tryOffer(public), isNull);
-      expect(requests, isEmpty);
-
-      await PlaybackInstanceFallback.save(db, backup.accountId);
-      final result = await tryOffer(public);
-      expect(result?.playbackConnection?.isInstanceFallback, isTrue);
-      expect(result?.videoId, id);
-      expect(result?.playbackConnection?.server.accountId, backup.accountId);
-      expect(requests.map((uri) => uri.host), ['backup.example']);
-      expect(
-          (await db.getCurrentlySelectedServer()).accountId, primary.accountId);
-    });
-
-    for (final scoped in [false, true]) {
-      test('named backup rejects metadata for another recording ($scoped)',
-          () async {
-        const id = 'topicSong01';
-        const differentId = 'topicSong02';
-        const backup = Server(id: 'backup', url: 'https://backup.example');
-        final primary = await db.getCurrentlySelectedServer();
-        await db.upsertServer(backup);
-        final ActivityInstanceRoute? plan;
-        if (scoped) {
-          await InstanceActivityPreferences.save(
-              db,
-              InstanceActivity.music,
-              InstanceActivityPreference(
-                  backups: [InstanceActivityPreferences.choiceId(backup)]));
-          plan = await ActivityInstanceRoute.resolve(db, InstanceActivity.music,
-              publicContent: true);
-        } else {
-          await PlaybackInstanceFallback.save(db, backup.accountId);
-          plan = null;
-        }
-        final request = BackendPlayback(primary, activityRoute: plan);
-        final requests = <Uri>[];
-        final client = MockClient((request) async {
-          requests.add(request.url);
-          return http.Response(
-              '{"videoId":"$differentId","isListed":true,'
-              '"hlsUrl":"https://backup.example/other.m3u8"}',
-              200,
-              request: request);
+            request: request,
+          );
         });
         addTearDown(client.close);
         final api = Service(httpClient: client);
-        final target = await api.savedRecordingBackupFor(request,
-            activity: InstanceActivity.music, videoId: id);
-        expect(target?.accountId, backup.accountId);
+        for (final video in [
+          await api.getMusicVideo(id),
+          await api.getVideo(id),
+        ]) {
+          expect(video.videoId, id);
+          expect(isKnownPublicRecording(video), isTrue);
+          expect(video.hlsUrl, 'https://inv.example/topic.m3u8');
+        }
+      },
+    );
 
-        await expectLater(
+    test(
+      'explicit backup requires a public recording and the offered account',
+      () async {
+        const id = 'topicSong01';
+        final primary = await db.getCurrentlySelectedServer();
+        const backup = Server(
+          id: 'backup',
+          name: 'Backup',
+          url: 'https://backup.example',
+          customHeaders: {'X-Backup': 'backup-test-value'},
+        );
+        const other = Server(id: 'other', url: 'https://other.example');
+        await db.upsertServer(backup);
+        await db.upsertServer(other);
+        await PlaybackInstanceFallback.save(db, backup.accountId);
+        final requests = <Uri>[];
+        final client = MockClient((request) async {
+          requests.add(request.url);
+          expect(request.headers['X-Backup'], 'backup-test-value');
+          return http.Response(
+            '{"videoId":"$id","isListed":true}',
+            200,
+            request: request,
+          );
+        });
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
+        final offer = await api.savedRecordingBackup(primary, videoId: id);
+        expect(offer?.accountId, backup.accountId);
+        const public = Video(videoId: id, isListed: true);
+        Future<Video?> tryOffer(Video video) => api.fetchRecordingOnSavedBackup(
+              video,
+              primary: primary,
+              target: offer!,
+              isCurrent: () => true,
+            );
+        expect(await tryOffer(const Video(videoId: id)), isNull);
+        expect(await tryOffer(public.copyWith(isListed: false)), isNull);
+        expect(await tryOffer(public.copyWith(paid: true)), isNull);
+        expect(requests, isEmpty);
+
+        await PlaybackInstanceFallback.save(db, other.accountId);
+        expect(await tryOffer(public), isNull);
+        expect(requests, isEmpty);
+
+        await PlaybackInstanceFallback.save(db, backup.accountId);
+        final result = await tryOffer(public);
+        expect(result?.playbackConnection?.isInstanceFallback, isTrue);
+        expect(result?.videoId, id);
+        expect(result?.playbackConnection?.server.accountId, backup.accountId);
+        expect(requests.map((uri) => uri.host), ['backup.example']);
+        expect(
+          (await db.getCurrentlySelectedServer()).accountId,
+          primary.accountId,
+        );
+      },
+    );
+
+    for (final scoped in [false, true]) {
+      test(
+        'named backup rejects metadata for another recording ($scoped)',
+        () async {
+          const id = 'topicSong01';
+          const differentId = 'topicSong02';
+          const backup = Server(id: 'backup', url: 'https://backup.example');
+          final primary = await db.getCurrentlySelectedServer();
+          await db.upsertServer(backup);
+          final ActivityInstanceRoute? plan;
+          if (scoped) {
+            await InstanceActivityPreferences.save(
+              db,
+              InstanceActivity.music,
+              InstanceActivityPreference(
+                backups: [InstanceActivityPreferences.choiceId(backup)],
+              ),
+            );
+            plan = await ActivityInstanceRoute.resolve(
+              db,
+              InstanceActivity.music,
+              publicContent: true,
+            );
+          } else {
+            await PlaybackInstanceFallback.save(db, backup.accountId);
+            plan = null;
+          }
+          final request = BackendPlayback(primary, activityRoute: plan);
+          final requests = <Uri>[];
+          final client = MockClient((request) async {
+            requests.add(request.url);
+            return http.Response(
+              '{"videoId":"$differentId","isListed":true,'
+              '"hlsUrl":"https://backup.example/other.m3u8"}',
+              200,
+              request: request,
+            );
+          });
+          addTearDown(client.close);
+          final api = Service(httpClient: client);
+          final target = await api.savedRecordingBackupFor(
+            request,
+            activity: InstanceActivity.music,
+            videoId: id,
+          );
+          expect(target?.accountId, backup.accountId);
+
+          await expectLater(
             api.fetchRecordingOnSavedBackup(
-                Video(
-                    videoId: id,
-                    isListed: true,
-                    musicMetadata: const MusicMetadata(
-                        title: 'Original recording', artist: 'Artist'),
-                    playbackConnection: request),
-                primary: primary,
-                target: target!,
-                isCurrent: () => true),
-            throwsA(isA<FormatException>()));
-        expect(requests.map((uri) => (uri.host, uri.path)),
-            [('backup.example', '/api/v1/videos/$id')]);
-        expect((await db.getCurrentlySelectedServer()).accountId,
-            primary.accountId);
-      });
+              Video(
+                videoId: id,
+                isListed: true,
+                musicMetadata: const MusicMetadata(
+                  title: 'Original recording',
+                  artist: 'Artist',
+                ),
+                playbackConnection: request,
+              ),
+              primary: primary,
+              target: target!,
+              isCurrent: () => true,
+            ),
+            throwsA(isA<FormatException>()),
+          );
+          expect(requests.map((uri) => (uri.host, uri.path)), [
+            ('backup.example', '/api/v1/videos/$id'),
+          ]);
+          expect(
+            (await db.getCurrentlySelectedServer()).accountId,
+            primary.accountId,
+          );
+        },
+      );
     }
 
-    test('simultaneous video requests share HTTP work but not decoded models',
-        () async {
-      var calls = 0;
-      final response = Completer<http.Response>();
-      final client = MockClient((_) {
-        calls++;
-        return response.future;
-      });
-      final service = Service(httpClient: client);
-      final admitted = Completer<void>();
-      var admittedRequests = 0;
-      void onRequest(BackendPlayback _) {
-        if (++admittedRequests == 2) admitted.complete();
-      }
+    test(
+      'simultaneous video requests share HTTP work but not decoded models',
+      () async {
+        var calls = 0;
+        final response = Completer<http.Response>();
+        final client = MockClient((_) {
+          calls++;
+          return response.future;
+        });
+        final service = Service(httpClient: client);
+        final admitted = Completer<void>();
+        var admittedRequests = 0;
+        void onRequest(BackendPlayback _) {
+          if (++admittedRequests == 2) admitted.complete();
+        }
 
-      final first = service.getVideo('video-id', onBackendRequest: onRequest);
-      final second = service.getVideo('video-id', onBackendRequest: onRequest);
-      // Both database-backed requests must reach the HTTP boundary before the
-      // response is released; an event-loop delay does not establish overlap.
-      await admitted.future;
-      response.complete(http.Response('{"videoId":"video-id"}', 200));
-      final videos = await Future.wait([first, second]);
-      expect(calls, 1);
-      expect(identical(videos.first, videos.last), isFalse);
-      await service.getVideo('video-id');
-      expect(calls, 2, reason: 'Playback URLs must not stay cached');
-    });
+        final first = service.getVideo('video-id', onBackendRequest: onRequest);
+        final second = service.getVideo(
+          'video-id',
+          onBackendRequest: onRequest,
+        );
+        // Both database-backed requests must reach the HTTP boundary before the
+        // response is released; an event-loop delay does not establish overlap.
+        await admitted.future;
+        response.complete(http.Response('{"videoId":"video-id"}', 200));
+        final videos = await Future.wait([first, second]);
+        expect(calls, 1);
+        expect(identical(videos.first, videos.last), isFalse);
+        await service.getVideo('video-id');
+        expect(calls, 2, reason: 'Playback URLs must not stay cached');
+      },
+    );
 
     test('repeated public browsing reuses a recent response', () async {
       var calls = 0;
@@ -2483,19 +2999,20 @@ void main() {
     });
 
     for (final endpoint in ['popular', 'trending']) {
-      test('$endpoint keeps valid feed entries in order around malformed ones',
-          () async {
-        var requested = false;
-        final client = MockClient((request) async {
-          expect(request.url.path, '/api/v1/$endpoint');
-          if (requested) return http.Response('[{"videoId":"fresh"}]', 200);
-          requested = true;
-          return http.Response(
+      test(
+        '$endpoint keeps valid feed entries in order around malformed ones',
+        () async {
+          var requested = false;
+          final client = MockClient((request) async {
+            expect(request.url.path, '/api/v1/$endpoint');
+            if (requested) return http.Response('[{"videoId":"fresh"}]', 200);
+            requested = true;
+            return http.Response(
               jsonEncode([
                 {'videoId': 'first'},
                 {
                   'videoId': 'bad-thumbnail',
-                  'videoThumbnails': [null]
+                  'videoThumbnails': [null],
                 },
                 null,
                 {'title': 'Deleted'},
@@ -2503,164 +3020,207 @@ void main() {
                 {'videoId': 'first', 'title': 'Repeated upload'},
                 {'videoId': 'last'},
               ]),
-              200);
-        });
-        addTearDown(client.close);
-        final api = Service(httpClient: client);
-        final load = endpoint == 'popular' ? api.getPopular : api.getTrending;
-        expect((await load()).map((v) => v.videoId), ['first', 'last']);
-        expect((await load()).single.videoId, 'fresh',
-            reason:
-                'Refreshing a partial feed must request the corrected list');
-      });
+              200,
+            );
+          });
+          addTearDown(client.close);
+          final api = Service(httpClient: client);
+          final load = endpoint == 'popular' ? api.getPopular : api.getTrending;
+          expect((await load()).map((v) => v.videoId), ['first', 'last']);
+          expect(
+            (await load()).single.videoId,
+            'fresh',
+            reason: 'Refreshing a partial feed must request the corrected list',
+          );
+        },
+      );
 
-      test('$endpoint distinguishes empty, invalid, and recoverable responses',
-          () async {
-        final responses = ['[]', '[null]', '{}', '[{"videoId":"recovered"}]'];
-        final client =
-            MockClient((_) async => http.Response(responses.removeAt(0), 200));
-        addTearDown(client.close);
-        final api = Service(httpClient: client);
-        final load = endpoint == 'popular' ? api.getPopular : api.getTrending;
-        expect(await load(), isEmpty);
-        for (var i = 0; i < 2; i++) {
-          await expectLater(load(), throwsA(isA<InvidiousServiceError>()));
-        }
-        expect((await load()).single.videoId, 'recovered');
-      });
+      test(
+        '$endpoint distinguishes empty, invalid, and recoverable responses',
+        () async {
+          final responses = ['[]', '[null]', '{}', '[{"videoId":"recovered"}]'];
+          final client = MockClient(
+            (_) async => http.Response(responses.removeAt(0), 200),
+          );
+          addTearDown(client.close);
+          final api = Service(httpClient: client);
+          final load = endpoint == 'popular' ? api.getPopular : api.getTrending;
+          expect(await load(), isEmpty);
+          for (var i = 0; i < 2; i++) {
+            await expectLater(load(), throwsA(isA<InvidiousServiceError>()));
+          }
+          expect((await load()).single.videoId, 'recovered');
+        },
+      );
     }
 
     for (final endpoint in ['popular', 'trending', 'search']) {
       testWidgets(
-          'concurrent $endpoint requests share work and decode separately',
-          (tester) async {
-        var calls = 0;
-        final response = Completer<http.Response>();
-        final client = MockClient((_) {
-          calls++;
-          return response.future;
-        });
-        addTearDown(client.close);
-        final api = Service(httpClient: client);
-        Future<List<Video>> load() async => switch (endpoint) {
-              'popular' => await api.getPopular(),
-              'trending' => await api.getTrending(),
-              _ => (await api.search('query')).videos,
-            };
-        final first = load();
-        final second = load();
-        await tester.pump();
-        response.complete(http.Response(
-            '[{"type":"video","videoId":"video-id"}]', 200,
-            headers: {'cache-control': 'no-store'}));
-        await tester.pump();
-        final lists = await Future.wait([first, second]);
+        'concurrent $endpoint requests share work and decode separately',
+        (tester) async {
+          var calls = 0;
+          final response = Completer<http.Response>();
+          final client = MockClient((_) {
+            calls++;
+            return response.future;
+          });
+          addTearDown(client.close);
+          final api = Service(httpClient: client);
+          Future<List<Video>> load() async => switch (endpoint) {
+                'popular' => await api.getPopular(),
+                'trending' => await api.getTrending(),
+                _ => (await api.search('query')).videos,
+              };
+          final first = load();
+          final second = load();
+          await tester.pump();
+          response.complete(
+            http.Response(
+              '[{"type":"video","videoId":"video-id"}]',
+              200,
+              headers: {'cache-control': 'no-store'},
+            ),
+          );
+          await tester.pump();
+          final lists = await Future.wait([first, second]);
 
-        expect(calls, 1);
-        expect(identical(lists.first.single, lists.last.single), isFalse);
-        lists.first.clear();
-        expect(lists.last, hasLength(1));
-        final fresh = load();
-        await tester.pump();
-        await fresh;
-        expect(calls, 2, reason: 'No-store responses must not be retained');
-      });
+          expect(calls, 1);
+          expect(identical(lists.first.single, lists.last.single), isFalse);
+          lists.first.clear();
+          expect(lists.last, hasLength(1));
+          final fresh = load();
+          await tester.pump();
+          await fresh;
+          expect(calls, 2, reason: 'No-store responses must not be retained');
+        },
+      );
     }
 
     testWidgets(
-        'obsolete browsing cannot repopulate cache or remove newer work',
-        (tester) async {
-      var calls = 0;
-      final oldResponse = Completer<http.Response>();
-      final newResponse = Completer<http.Response>();
-      final client = MockClient(
-          (_) => ++calls == 1 ? oldResponse.future : newResponse.future);
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
-      final old = api.getPopular();
-      await tester.pump();
-      api.clearSessionCaches();
-      final current = api.getPopular();
-      await tester.pump();
-      oldResponse.complete(http.Response('[{"videoId":"old"}]', 200));
-      await tester.pump();
-      await old;
-      final overlapping = api.getPopular();
-      await tester.pump();
-      newResponse.complete(http.Response('[{"videoId":"new"}]', 200));
-      await tester.pump();
-      final results = await Future.wait([current, overlapping]);
+      'obsolete browsing cannot repopulate cache or remove newer work',
+      (tester) async {
+        var calls = 0;
+        final oldResponse = Completer<http.Response>();
+        final newResponse = Completer<http.Response>();
+        final client = MockClient(
+          (_) => ++calls == 1 ? oldResponse.future : newResponse.future,
+        );
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
+        final old = api.getPopular();
+        await tester.pump();
+        api.clearSessionCaches();
+        final current = api.getPopular();
+        await tester.pump();
+        oldResponse.complete(http.Response('[{"videoId":"old"}]', 200));
+        await tester.pump();
+        await old;
+        final overlapping = api.getPopular();
+        await tester.pump();
+        newResponse.complete(http.Response('[{"videoId":"new"}]', 200));
+        await tester.pump();
+        final results = await Future.wait([current, overlapping]);
 
-      expect(calls, 2);
-      expect(results.map((items) => items.single.videoId), ['new', 'new']);
-      final cached = api.getPopular();
-      await tester.pump();
-      expect((await cached).single.videoId, 'new');
-      expect(calls, 2);
-    });
+        expect(calls, 2);
+        expect(results.map((items) => items.single.videoId), ['new', 'new']);
+        final cached = api.getPopular();
+        await tester.pump();
+        expect((await cached).single.videoId, 'new');
+        expect(calls, 2);
+      },
+    );
 
     test('a GET retries a short explicit rate limit once', () async {
       var calls = 0;
-      final client = MockClient((_) async => ++calls == 1
-          ? http.Response('Too many requests', 429,
-              headers: {'retry-after': '0'})
-          : http.Response('[{"videoId":"video-id"}]', 200));
+      final client = MockClient(
+        (_) async => ++calls == 1
+            ? http.Response(
+                'Too many requests',
+                429,
+                headers: {'retry-after': '0'},
+              )
+            : http.Response('[{"videoId":"video-id"}]', 200),
+      );
       expect(await Service(httpClient: client).getPopular(), hasLength(1));
       expect(calls, 2);
     });
 
-    test('honors custom Accept casing and keeps JSON mutation Content-Type',
-        () async {
-      await db.upsertServer(const Server(
-          url: 'https://inv.example',
-          authToken: 'token',
-          customHeaders: {'aCcEpT': 'application/vnd.custom+json'}));
-      final client = MockClient((request) async {
-        expect(request.headers['Accept'], 'application/vnd.custom+json');
-        expect(
+    test(
+      'honors custom Accept casing and keeps JSON mutation Content-Type',
+      () async {
+        await db.upsertServer(
+          const Server(
+            url: 'https://inv.example',
+            authToken: 'token',
+            customHeaders: {'aCcEpT': 'application/vnd.custom+json'},
+          ),
+        );
+        final client = MockClient((request) async {
+          expect(request.headers['Accept'], 'application/vnd.custom+json');
+          expect(
             request.headers.keys.where((key) => key.toLowerCase() == 'accept'),
-            hasLength(1));
-        expect(request.headers['Content-Type'], startsWith('application/json'));
-        expect(request.headers['Authorization'], 'Bearer token');
-        expect(request.method, 'POST');
-        return http.Response('{"playlistId":"PL-test"}', 201);
-      });
-      expect(
+            hasLength(1),
+          );
+          expect(
+            request.headers['Content-Type'],
+            startsWith('application/json'),
+          );
+          expect(request.headers['Authorization'], 'Bearer token');
+          expect(request.method, 'POST');
+          return http.Response('{"playlistId":"PL-test"}', 201);
+        });
+        expect(
           await Service(httpClient: client).createPlayList('test', 'private'),
-          'PL-test');
-    });
+          'PL-test',
+        );
+      },
+    );
 
-    test('failed shared video requests are released for the next attempt',
-        () async {
-      var calls = 0;
-      final failed = Completer<http.Response>();
-      final client = MockClient((_) => ++calls == 1
-          ? failed.future
-          : Future.value(http.Response('{"videoId":"video-id"}', 200)));
-      final service = Service(httpClient: client);
-      final attempts = [
-        expectLater(
-            service.getVideo('video-id'), throwsA(isA<http.ClientException>())),
-        expectLater(
-            service.getVideo('video-id'), throwsA(isA<http.ClientException>())),
-      ];
-      await Future<void>.delayed(Duration.zero);
-      failed.completeError(http.ClientException('Connection closed'));
-      await Future.wait(attempts);
-      expect(calls, 1);
-      await service.getVideo('video-id');
-      expect(calls, 2);
-    });
+    test(
+      'failed shared video requests are released for the next attempt',
+      () async {
+        var calls = 0;
+        final failed = Completer<http.Response>();
+        final client = MockClient(
+          (_) => ++calls == 1
+              ? failed.future
+              : Future.value(http.Response('{"videoId":"video-id"}', 200)),
+        );
+        final service = Service(httpClient: client);
+        final attempts = [
+          expectLater(
+            service.getVideo('video-id'),
+            throwsA(isA<http.ClientException>()),
+          ),
+          expectLater(
+            service.getVideo('video-id'),
+            throwsA(isA<http.ClientException>()),
+          ),
+        ];
+        await Future<void>.delayed(Duration.zero);
+        failed.completeError(http.ClientException('Connection closed'));
+        await Future.wait(attempts);
+        expect(calls, 1);
+        await service.getVideo('video-id');
+        expect(calls, 2);
+      },
+    );
 
-    testWidgets('a stalled shared video request expires so retry can recover',
-        (tester) async {
+    testWidgets('a stalled shared video request expires so retry can recover', (
+      tester,
+    ) async {
       var calls = 0;
       final service = Service(
-          httpClient: MockClient((_) => ++calls == 1
+        httpClient: MockClient(
+          (_) => ++calls == 1
               ? Completer<http.Response>().future
-              : Future.value(http.Response('{"videoId":"video-id"}', 200))));
+              : Future.value(http.Response('{"videoId":"video-id"}', 200)),
+        ),
+      );
       final failed = expectLater(
-          service.getVideo('video-id'), throwsA(isA<TimeoutException>()));
+        service.getVideo('video-id'),
+        throwsA(isA<TimeoutException>()),
+      );
       await tester.pump();
       await tester.pump(const Duration(seconds: 16));
       await failed;
@@ -2671,56 +3231,76 @@ void main() {
     });
 
     test(
-        'video request sharing stays separate for different hosts and accounts',
-        () async {
-      var calls = 0;
-      final pending = Completer<http.Response>();
-      final service = Service(httpClient: MockClient((_) {
-        calls++;
-        return pending.future;
-      }));
-      final requests = [
-        service.getVideo('video-id',
-            serverOverride:
-                const Server(url: 'https://one.example', authToken: 'one')),
-        service.getVideo('video-id',
-            serverOverride:
-                const Server(url: 'https://one.example', authToken: 'two')),
-        service.getVideo('video-id',
-            serverOverride:
-                const Server(url: 'https://two.example', authToken: 'one')),
-      ];
-      await Future<void>.delayed(Duration.zero);
-      pending.complete(http.Response('{"videoId":"video-id"}', 200));
-      await Future.wait(requests);
-      expect(calls, 3);
-    });
+      'video request sharing stays separate for different hosts and accounts',
+      () async {
+        var calls = 0;
+        final pending = Completer<http.Response>();
+        final service = Service(
+          httpClient: MockClient((_) {
+            calls++;
+            return pending.future;
+          }),
+        );
+        final requests = [
+          service.getVideo(
+            'video-id',
+            serverOverride: const Server(
+              url: 'https://one.example',
+              authToken: 'one',
+            ),
+          ),
+          service.getVideo(
+            'video-id',
+            serverOverride: const Server(
+              url: 'https://one.example',
+              authToken: 'two',
+            ),
+          ),
+          service.getVideo(
+            'video-id',
+            serverOverride: const Server(
+              url: 'https://two.example',
+              authToken: 'one',
+            ),
+          ),
+        ];
+        await Future<void>.delayed(Duration.zero);
+        pending.complete(http.Response('{"videoId":"video-id"}', 200));
+        await Future.wait(requests);
+        expect(calls, 3);
+      },
+    );
 
-    test('public cache expires and callers receive separate decoded lists',
-        () async {
-      var now = DateTime.utc(2026, 10, 9);
-      var calls = 0;
-      final service = Service(
+    test(
+      'public cache expires and callers receive separate decoded lists',
+      () async {
+        var now = DateTime.utc(2026, 10, 9);
+        var calls = 0;
+        final service = Service(
           now: () => now,
           httpClient: MockClient((_) async {
             calls++;
             return http.Response('[{"videoId":"video-id"}]', 200);
-          }));
-      (await service.getPopular()).clear();
-      now = now.add(const Duration(seconds: 10));
-      expect(await service.getPopular(), hasLength(1));
-      expect(calls, 1);
-      now = now.add(const Duration(seconds: 6));
-      await service.getPopular();
-      expect(calls, 2);
-    });
+          }),
+        );
+        (await service.getPopular()).clear();
+        now = now.add(const Duration(seconds: 10));
+        expect(await service.getPopular(), hasLength(1));
+        expect(calls, 1);
+        now = now.add(const Duration(seconds: 6));
+        await service.getPopular();
+        expect(calls, 2);
+      },
+    );
 
     test('public cache is bounded to twenty requests', () async {
       var calls = 0;
-      final service = Service(httpClient: MockClient((_) async {
-        calls++;
-        return http.Response('[{"type":"video","videoId":"video-id"}]', 200);
-      }));
+      final service = Service(
+        httpClient: MockClient((_) async {
+          calls++;
+          return http.Response('[{"type":"video","videoId":"video-id"}]', 200);
+        }),
+      );
       for (var index = 0; index < 21; index++) {
         await service.search('query-$index');
       }
@@ -2731,224 +3311,305 @@ void main() {
     });
 
     test(
-        'public cache separates accounts and ignores obsolete proxy preference',
-        () async {
-      var calls = 0;
-      final service = Service(httpClient: MockClient((_) async {
-        calls++;
-        return http.Response('[{"videoId":"video-id"}]', 200);
-      }));
-      const configurations = [
-        Server(url: 'https://inv.example'),
-        Server(url: 'https://other.example'),
-        Server(url: 'https://inv.example', authToken: 'first'),
-        Server(url: 'https://inv.example', authToken: 'second'),
-        Server(url: 'https://inv.example', sidCookie: 'SID=first'),
-        Server(url: 'https://inv.example', sidCookie: 'SID=second'),
-        Server(
-            url: 'https://inv.example',
-            customHeaders: {'X-Instance-Key': 'first'}),
-        Server(
-            url: 'https://inv.example',
-            customHeaders: {'X-Instance-Key': 'second'}),
-      ];
-      for (final server in configurations) {
-        await db.upsertServer(server);
-        await db.useServer(server);
-        await service.getPopular();
-        await service.getPopular();
-      }
-      expect(calls, configurations.length);
-      await db.saveSetting(SettingsValue(useProxySettingName, 'false'));
-      await service.getPopular();
-      expect(calls, configurations.length);
-    });
-
-    test('errors, empty data, HTML and invalid models are not cached',
-        () async {
-      for (final response in [
-        http.Response('Unavailable', 503),
-        http.Response('', 200),
-        http.Response('[]', 200),
-        http.Response('{bad-json', 200),
-        http.Response('<html>Challenge</html>', 200),
-        http.Response('[{"videoId":"id"}]', 200,
-            headers: {'content-type': 'text/html'}),
-        http.Response('[{"videoId":"id"}]', 200,
-            headers: {'cache-control': 'no-store'}),
-        http.Response('[{"error":"Unavailable"}]', 200),
-      ]) {
+      'public cache separates accounts and ignores obsolete proxy preference',
+      () async {
         var calls = 0;
-        final service = Service(httpClient: MockClient((_) async {
-          calls++;
-          return response;
-        }));
-        for (var attempt = 0; attempt < 2; attempt++) {
-          try {
-            await service.getPopular();
-          } catch (_) {}
+        final service = Service(
+          httpClient: MockClient((_) async {
+            calls++;
+            return http.Response('[{"videoId":"video-id"}]', 200);
+          }),
+        );
+        const configurations = [
+          Server(url: 'https://inv.example'),
+          Server(url: 'https://other.example'),
+          Server(url: 'https://inv.example', authToken: 'first'),
+          Server(url: 'https://inv.example', authToken: 'second'),
+          Server(url: 'https://inv.example', sidCookie: 'SID=first'),
+          Server(url: 'https://inv.example', sidCookie: 'SID=second'),
+          Server(
+            url: 'https://inv.example',
+            customHeaders: {'X-Instance-Key': 'first'},
+          ),
+          Server(
+            url: 'https://inv.example',
+            customHeaders: {'X-Instance-Key': 'second'},
+          ),
+        ];
+        for (final server in configurations) {
+          await db.upsertServer(server);
+          await db.useServer(server);
+          await service.getPopular();
+          await service.getPopular();
         }
-        expect(calls, 2, reason: 'Must not retain ${response.body}');
-      }
-    });
+        expect(calls, configurations.length);
+        await db.saveSetting(SettingsValue(useProxySettingName, 'false'));
+        await service.getPopular();
+        expect(calls, configurations.length);
+      },
+    );
+
+    test(
+      'errors, empty data, HTML and invalid models are not cached',
+      () async {
+        for (final response in [
+          http.Response('Unavailable', 503),
+          http.Response('', 200),
+          http.Response('[]', 200),
+          http.Response('{bad-json', 200),
+          http.Response('<html>Challenge</html>', 200),
+          http.Response(
+            '[{"videoId":"id"}]',
+            200,
+            headers: {'content-type': 'text/html'},
+          ),
+          http.Response(
+            '[{"videoId":"id"}]',
+            200,
+            headers: {'cache-control': 'no-store'},
+          ),
+          http.Response('[{"error":"Unavailable"}]', 200),
+        ]) {
+          var calls = 0;
+          final service = Service(
+            httpClient: MockClient((_) async {
+              calls++;
+              return response;
+            }),
+          );
+          for (var attempt = 0; attempt < 2; attempt++) {
+            try {
+              await service.getPopular();
+            } catch (_) {}
+          }
+          expect(calls, 2, reason: 'Must not retain ${response.body}');
+        }
+      },
+    );
 
     test('authenticated reads stay fresh across an account mutation', () async {
       await db.upsertServer(
-          const Server(url: 'https://inv.example', authToken: 'token'));
+        const Server(url: 'https://inv.example', authToken: 'token'),
+      );
       final methods = <String>[];
-      final service = Service(httpClient: MockClient((request) async {
-        methods.add(request.method);
-        return http.Response(request.method == 'GET' ? '[]' : '',
-            request.method == 'GET' ? 200 : 204);
-      }));
+      final service = Service(
+        httpClient: MockClient((request) async {
+          methods.add(request.method);
+          return http.Response(
+            request.method == 'GET' ? '[]' : '',
+            request.method == 'GET' ? 200 : 204,
+          );
+        }),
+      );
       await service.getSubscriptions();
       await service.subscribe('UC-test');
       await service.getSubscriptions();
       expect(methods, ['GET', 'POST', 'GET']);
     });
 
-    test('integer and HTTP-date cooldowns delay one retry by the server value',
-        () async {
-      final now = DateTime.utc(2026, 10, 9, 12);
-      for (final value in [
-        '2',
-        HttpDate.format(now.add(const Duration(seconds: 1))),
-        HttpDate.format(now.subtract(const Duration(seconds: 1)))
-      ]) {
-        var calls = 0;
-        final delays = <Duration>[];
-        final service = Service(
+    test(
+      'integer and HTTP-date cooldowns delay one retry by the server value',
+      () async {
+        final now = DateTime.utc(2026, 10, 9, 12);
+        for (final value in [
+          '2',
+          HttpDate.format(now.add(const Duration(seconds: 1))),
+          HttpDate.format(now.subtract(const Duration(seconds: 1))),
+        ]) {
+          var calls = 0;
+          final delays = <Duration>[];
+          final service = Service(
             now: () => now,
             wait: (delay) async => delays.add(delay),
-            httpClient: MockClient((_) async => ++calls == 1
-                ? http.Response('', 429, headers: {'retry-after': value})
-                : http.Response('[{"videoId":"id"}]', 200)));
-        await service.getPopular();
-        expect(calls, 2);
-        expect(
+            httpClient: MockClient(
+              (_) async => ++calls == 1
+                  ? http.Response('', 429, headers: {'retry-after': value})
+                  : http.Response('[{"videoId":"id"}]', 200),
+            ),
+          );
+          await service.getPopular();
+          expect(calls, 2);
+          expect(
             delays,
             value == '2'
                 ? [const Duration(seconds: 2)]
                 : value == HttpDate.format(now.add(const Duration(seconds: 1)))
                     ? [const Duration(seconds: 1)]
-                    : isEmpty);
-      }
-    });
+                    : isEmpty,
+          );
+        }
+      },
+    );
 
-    test('long, absent and malformed cooldowns return 429 without retrying',
-        () async {
-      final now = DateTime.utc(2026, 10, 9, 12);
-      for (final value in <String?>[
-        '30',
-        HttpDate.format(now.add(const Duration(minutes: 1))),
-        null,
-        '',
-        'soon',
-        'Fri, 1',
-        '-1',
-        '+1',
-        '1.5',
-        '99999999999999999999999'
-      ]) {
-        var calls = 0;
-        final service = Service(
+    test(
+      'long, absent and malformed cooldowns return 429 without retrying',
+      () async {
+        final now = DateTime.utc(2026, 10, 9, 12);
+        for (final value in <String?>[
+          '30',
+          HttpDate.format(now.add(const Duration(minutes: 1))),
+          null,
+          '',
+          'soon',
+          'Fri, 1',
+          '-1',
+          '+1',
+          '1.5',
+          '99999999999999999999999',
+        ]) {
+          var calls = 0;
+          final service = Service(
             now: () => now,
             wait: (_) async =>
                 fail('Do not wait for an invalid or long cooldown'),
             httpClient: MockClient((_) async {
               calls++;
-              return http.Response('Blocked', 429,
-                  headers: {if (value != null) 'retry-after': value});
-            }));
-        final expectedDelay = value == '30'
-            ? const Duration(seconds: 30)
-            : value == HttpDate.format(now.add(const Duration(minutes: 1)))
-                ? const Duration(minutes: 1)
-                : null;
-        await expectLater(
+              return http.Response(
+                'Blocked',
+                429,
+                headers: {if (value != null) 'retry-after': value},
+              );
+            }),
+          );
+          final expectedDelay = value == '30'
+              ? const Duration(seconds: 30)
+              : value == HttpDate.format(now.add(const Duration(minutes: 1)))
+                  ? const Duration(minutes: 1)
+                  : null;
+          await expectLater(
             service.getPopular(),
-            throwsA(isA<InvidiousServiceError>()
-                .having((error) => error.statusCode, 'status', 429)
-                .having(
-                    (error) => error.retryAfter, 'retryAfter', expectedDelay)),
-            reason: value);
-        expect(calls, 1);
-      }
-    });
+            throwsA(
+              isA<InvidiousServiceError>()
+                  .having((error) => error.statusCode, 'status', 429)
+                  .having(
+                    (error) => error.retryAfter,
+                    'retryAfter',
+                    expectedDelay,
+                  ),
+            ),
+            reason: value,
+          );
+          expect(calls, 1);
+        }
+      },
+    );
 
     test('repeated 429 stops after one automatic retry', () async {
       var calls = 0;
-      final service = Service(httpClient: MockClient((_) async {
-        calls++;
-        return http.Response('', 429, headers: {'retry-after': '0'});
-      }));
+      final service = Service(
+        httpClient: MockClient((_) async {
+          calls++;
+          return http.Response('', 429, headers: {'retry-after': '0'});
+        }),
+      );
       await expectLater(
-          service.getPopular(),
-          throwsA(isA<InvidiousServiceError>()
-              .having((error) => error.isRateLimited, 'rate limited', isTrue)));
+        service.getPopular(),
+        throwsA(
+          isA<InvidiousServiceError>().having(
+            (error) => error.isRateLimited,
+            'rate limited',
+            isTrue,
+          ),
+        ),
+      );
       expect(calls, 2);
     });
 
     test('401 and 403 are never automatically retried', () async {
       for (final status in [401, 403]) {
         var calls = 0;
-        final service = Service(httpClient: MockClient((_) async {
-          calls++;
-          return http.Response('{"error":"API access denied"}', status,
-              headers: {'retry-after': '0'});
-        }));
+        final service = Service(
+          httpClient: MockClient((_) async {
+            calls++;
+            return http.Response(
+              '{"error":"API access denied"}',
+              status,
+              headers: {'retry-after': '0'},
+            );
+          }),
+        );
         await expectLater(
-            service.getPopular(),
-            throwsA(isA<InvidiousServiceError>()
-                .having((error) => error.statusCode, 'status', status)));
+          service.getPopular(),
+          throwsA(
+            isA<InvidiousServiceError>().having(
+              (error) => error.statusCode,
+              'status',
+              status,
+            ),
+          ),
+        );
         expect(calls, 1);
       }
     });
 
-    test('POST, DELETE and external API rate limits are not replayed',
-        () async {
-      await db.upsertServer(
-          const Server(url: 'https://inv.example', authToken: 'token'));
-      final requests = <http.Request>[];
-      final service = Service(httpClient: MockClient((request) async {
-        requests.add(request);
-        return http.Response('', 429, headers: {'retry-after': '0'});
-      }));
-      for (final operation in [
-        () => service.subscribe('UC-test'),
-        () => service.unSubscribe('UC-test'),
-        () => service.getDislikes('video-id')
-      ]) {
-        await expectLater(
+    test(
+      'POST, DELETE and external API rate limits are not replayed',
+      () async {
+        await db.upsertServer(
+          const Server(url: 'https://inv.example', authToken: 'token'),
+        );
+        final requests = <http.Request>[];
+        final service = Service(
+          httpClient: MockClient((request) async {
+            requests.add(request);
+            return http.Response('', 429, headers: {'retry-after': '0'});
+          }),
+        );
+        for (final operation in [
+          () => service.subscribe('UC-test'),
+          () => service.unSubscribe('UC-test'),
+          () => service.getDislikes('video-id'),
+        ]) {
+          await expectLater(
             operation(),
-            throwsA(isA<InvidiousServiceError>().having(
-                (error) => error.isRateLimited, 'rate limited', isTrue)));
-      }
-      expect(requests.map((request) => request.method),
-          ['POST', 'DELETE', 'GET', 'GET']);
-      expect(requests[2].url.host, 'inv.example');
-      expect(requests.last.url.host, 'returnyoutubedislikeapi.com');
-    });
+            throwsA(
+              isA<InvidiousServiceError>().having(
+                (error) => error.isRateLimited,
+                'rate limited',
+                isTrue,
+              ),
+            ),
+          );
+        }
+        expect(requests.map((request) => request.method), [
+          'POST',
+          'DELETE',
+          'GET',
+          'GET',
+        ]);
+        expect(requests[2].url.host, 'inv.example');
+        expect(requests.last.url.host, 'returnyoutubedislikeapi.com');
+      },
+    );
 
     test(
-        'instance validation preserves HTTP errors and classifies invalid stats',
-        () async {
-      for (final response in [
-        http.Response('', 200),
-        http.Response('[]', 200),
-        http.Response('Denied', 403),
-        http.Response('', 429, headers: {'retry-after': '30'})
-      ]) {
-        final service = Service(httpClient: MockClient((request) async {
-          expect(request.headers['Accept'], 'application/json');
-          return response;
-        }));
-        await expectLater(
+      'instance validation preserves HTTP errors and classifies invalid stats',
+      () async {
+        for (final response in [
+          http.Response('', 200),
+          http.Response('[]', 200),
+          http.Response('Denied', 403),
+          http.Response('', 429, headers: {'retry-after': '30'}),
+        ]) {
+          final service = Service(
+            httpClient: MockClient((request) async {
+              expect(request.headers['Accept'], 'application/json');
+              return response;
+            }),
+          );
+          await expectLater(
             service.validateServer('https://inv.example', {}),
-            throwsA(isA<InvidiousServiceError>().having(
-                (error) => error.statusCode, 'status', response.statusCode)));
-      }
-    });
+            throwsA(
+              isA<InvidiousServiceError>().having(
+                (error) => error.statusCode,
+                'status',
+                response.statusCode,
+              ),
+            ),
+          );
+        }
+      },
+    );
   });
 
   group('subscription feed request deadlines', () {
@@ -2966,36 +3627,47 @@ void main() {
     setUp(() async {
       db = await SembastSqfDb.createInMemory();
       await db.upsertServer(
-          const Server(url: 'https://inv.example', authToken: 'feed-fixture'));
+        const Server(url: 'https://inv.example', authToken: 'feed-fixture'),
+      );
     });
 
     tearDown(() => db.close());
 
     Future<List<Video>> load(Service api, bool accountFeed) async => accountFeed
         ? (await api.getUserFeed(saveLastSeen: false)).videos!
-        : (await api.getChannelVideos('channel-id', null, saveLastSeen: false))
+        : (await api.getChannelVideos(
+            'channel-id',
+            null,
+            saveLastSeen: false,
+          ))
             .videos;
 
     for (final accountFeed in [true, false]) {
       final source = accountFeed ? 'account feed' : 'channel uploads';
-      testWidgets('stalled $source expires without a late retry',
-          (tester) async {
+      testWidgets('stalled $source expires without a late retry', (
+        tester,
+      ) async {
         var calls = 0;
         final response = Completer<http.Response>();
-        final client = MockClient((_) => ++calls == 1
-            ? response.future
-            : Future.value(http.Response(jsonEncode(payload), 200)));
+        final client = MockClient(
+          (_) => ++calls == 1
+              ? response.future
+              : Future.value(http.Response(jsonEncode(payload), 200)),
+        );
         addTearDown(client.close);
         final api = Service(httpClient: client);
 
         final failed = expectLater(
-            load(api, accountFeed), throwsA(isA<TimeoutException>()));
+          load(api, accountFeed),
+          throwsA(isA<TimeoutException>()),
+        );
         await tester.pump();
         expect(calls, 1);
         await tester.pump(const Duration(seconds: 15));
         await failed;
-        response
-            .complete(http.Response('', 429, headers: {'retry-after': '1'}));
+        response.complete(
+          http.Response('', 429, headers: {'retry-after': '1'}),
+        );
         await tester.pump();
         await tester.pump(const Duration(seconds: 2));
         await tester.pump();
@@ -3003,19 +3675,24 @@ void main() {
 
         final retry = load(api, accountFeed);
         await tester.pump();
-        expect(
-            (await retry).map((video) => video.videoId), ['visible', 'hidden']);
+        expect((await retry).map((video) => video.videoId), [
+          'visible',
+          'hidden',
+        ]);
         expect(calls, 2);
       });
 
-      testWidgets('stalled enrichment cannot hide $source or undo filters',
-          (tester) async {
+      testWidgets('stalled enrichment cannot hide $source or undo filters', (
+        tester,
+      ) async {
         await tester.runAsync(() async {
           await db.saveSetting(SettingsValue(dearrowSettingName, 'true'));
-          await db
-              .saveSetting(SettingsValue(dearrowThumbnailsSettingName, 'true'));
+          await db.saveSetting(
+            SettingsValue(dearrowThumbnailsSettingName, 'true'),
+          );
           await db.saveFilter(
-              VideoFilter(value: 'Hidden upload')..hideFromFeed = true);
+            VideoFilter(value: 'Hidden upload')..hideFromFeed = true,
+          );
         });
         final enrichment = Completer<http.Response>();
         var enrichmentCalls = 0;
@@ -3044,9 +3721,12 @@ void main() {
         expect(videos.first.filterHide, isFalse);
         expect(videos.last.filterHide, isTrue);
 
-        enrichment.complete(http.Response(
+        enrichment.complete(
+          http.Response(
             '{"titles":[{"title":"Replacement"}],"thumbnails":[{"timestamp":12}]}',
-            200));
+            200,
+          ),
+        );
         await tester.pump();
         expect(thumbnailCalls, 0);
         expect(db.getDeArrowCache('visible'), isNull);
@@ -3055,8 +3735,9 @@ void main() {
       });
     }
 
-    testWidgets('expired feed assembly cannot dispatch an obsolete request',
-        (tester) async {
+    testWidgets('expired feed assembly cannot dispatch an obsolete request', (
+      tester,
+    ) async {
       var calls = 0;
       final client = MockClient((_) async {
         calls++;
@@ -3064,8 +3745,10 @@ void main() {
       });
       addTearDown(client.close);
       final api = _DeferredLinkRequestService(client);
-      final failed = expectLater(api.getUserFeed(saveLastSeen: false),
-          throwsA(isA<TimeoutException>()));
+      final failed = expectLater(
+        api.getUserFeed(saveLastSeen: false),
+        throwsA(isA<TimeoutException>()),
+      );
       await tester.pump();
       expect(api.requestReady.isCompleted, isTrue);
       await tester.pump(const Duration(seconds: 21));
@@ -3075,8 +3758,9 @@ void main() {
       expect(calls, 0);
     });
 
-    testWidgets('retired channel assembly cannot dispatch on a stale source',
-        (tester) async {
+    testWidgets('retired channel assembly cannot dispatch on a stale source', (
+      tester,
+    ) async {
       var calls = 0;
       final client = MockClient((_) async {
         calls++;
@@ -3085,8 +3769,9 @@ void main() {
       addTearDown(client.close);
       final api = _DeferredLinkRequestService(client);
       final failed = expectLater(
-          api.getChannelVideos('channel-id', null, saveLastSeen: false),
-          throwsStateError);
+        api.getChannelVideos('channel-id', null, saveLastSeen: false),
+        throwsStateError,
+      );
       await tester.pump();
       expect(api.requestReady.isCompleted, isTrue);
       api.clearSessionCaches();
@@ -3096,29 +3781,34 @@ void main() {
       expect(calls, 0);
     });
 
-    testWidgets('notification storage failure cannot discard a valid feed page',
-        (tester) async {
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
-      var storageLookups = 0;
-      messenger.setMockMethodCallHandler(pathProvider, (_) async {
-        storageLookups++;
-        throw PlatformException(code: 'storage-unavailable');
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(pathProvider, null));
-      final client =
-          MockClient((_) async => http.Response(jsonEncode(payload), 200));
-      addTearDown(client.close);
-      final api = Service(httpClient: client);
+    testWidgets(
+      'notification storage failure cannot discard a valid feed page',
+      (tester) async {
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
+        var storageLookups = 0;
+        messenger.setMockMethodCallHandler(pathProvider, (_) async {
+          storageLookups++;
+          throw PlatformException(code: 'storage-unavailable');
+        });
+        addTearDown(
+          () => messenger.setMockMethodCallHandler(pathProvider, null),
+        );
+        final client = MockClient(
+          (_) async => http.Response(jsonEncode(payload), 200),
+        );
+        addTearDown(client.close);
+        final api = Service(httpClient: client);
 
-      final account = api.getUserFeed();
-      final channel = api.getChannelVideos('channel-id', null);
-      await tester.pump();
-      expect((await account).videos, hasLength(2));
-      expect((await channel).videos, hasLength(2));
-      expect(storageLookups, 2);
-    });
+        final account = api.getUserFeed();
+        final channel = api.getChannelVideos('channel-id', null);
+        await tester.pump();
+        expect((await account).videos, hasLength(2));
+        expect((await channel).videos, hasLength(2));
+        expect(storageLookups, 2);
+      },
+    );
   });
 
   group('optional third-party proxies', () {
@@ -3130,7 +3820,8 @@ void main() {
       previous = service;
       owner = db = await SembastSqfDb.createInMemory();
       await db.upsertServer(
-          const Server(url: 'https://instance.example', inUse: true));
+        const Server(url: 'https://instance.example', inUse: true),
+      );
     });
 
     tearDown(() async {
@@ -3144,9 +3835,10 @@ void main() {
       client = MockClient((request) async {
         requests.add(request.url);
         return http.Response(
-            '{"titles":[{"title":"Proxied"}],"thumbnails":[{"timestamp":2}],'
-            '"videoDuration":100,"randomTime":0.5}',
-            200);
+          '{"titles":[{"title":"Proxied"}],"thumbnails":[{"timestamp":2}],'
+          '"videoDuration":100,"randomTime":0.5}',
+          200,
+        );
       });
       service = Service(httpClient: client);
 
@@ -3156,9 +3848,10 @@ void main() {
       expect(branding.videoDuration, 100);
       expect(branding.randomTime, 0.5);
       expect(
-          branding.thumbnailUrlFor(DeArrowMode.dearrowJs),
-          'https://instance.example/api/v1/third-party/dearrow/thumbnail/'
-          'video000001?time=2.0');
+        branding.thumbnailUrlFor(),
+        'https://instance.example/api/v1/third-party/dearrow/thumbnail/'
+        'video000001?time=2.0',
+      );
       expect(requests, hasLength(2));
       expect(requests.every((url) => url.host == 'instance.example'), isTrue);
       expect(requests.first.path, endsWith('/x'));
@@ -3170,7 +3863,9 @@ void main() {
           return http.Response('not found', 404);
         }
         return http.Response(
-            '{"titles":[{"title":"Public"}],"thumbnails":[]}', 200);
+          '{"titles":[{"title":"Public"}],"thumbnails":[]}',
+          200,
+        );
       });
       service = Service(httpClient: client);
 
@@ -3192,10 +3887,14 @@ void main() {
             return http.Response('upstream has no branding', 404);
           }
           return http.Response(
-              '{"titles":[{"title":"Proxied"}],"thumbnails":[]}', 200);
+            '{"titles":[{"title":"Proxied"}],"thumbnails":[]}',
+            200,
+          );
         }
         return http.Response(
-            '{"titles":[{"title":"Public"}],"thumbnails":[]}', 200);
+          '{"titles":[{"title":"Public"}],"thumbnails":[]}',
+          200,
+        );
       });
       service = Service(httpClient: client);
 
@@ -3207,18 +3906,23 @@ void main() {
       expect(second.thumbnailProxyBase, isNotNull);
     });
 
-    test('uses the instance Return YouTube Dislike proxy when available',
-        () async {
-      client = MockClient((request) async => http.Response(
-          '{"id":"video000001","likes":10,"dislikes":4,"rating":4.0,'
-          '"viewCount":100}',
-          200));
-      service = Service(httpClient: client);
+    test(
+      'uses the instance Return YouTube Dislike proxy when available',
+      () async {
+        client = MockClient(
+          (request) async => http.Response(
+            '{"id":"video000001","likes":10,"dislikes":4,"rating":4.0,'
+            '"viewCount":100}',
+            200,
+          ),
+        );
+        service = Service(httpClient: client);
 
-      final dislike = await service.getDislikes('video000001');
+        final dislike = await service.getDislikes('video000001');
 
-      expect(dislike.dislikes, 4);
-      expect(dislike.likes, 10);
-    });
+        expect(dislike.dislikes, 4);
+        expect(dislike.likes, 10);
+      },
+    );
   });
 }

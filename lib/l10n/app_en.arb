@@ -790,6 +790,35 @@
   "@rydCustomInstanceDescription": {
     "description": "description for custom ryd instancr setting"
   },
+  "thirdPartySourceTitle": "Source",
+  "@thirdPartySourceTitle": {
+    "description": "Label for where third-party video data is fetched from"
+  },
+  "thirdPartySourceChecking": "Checking…",
+  "@thirdPartySourceChecking": {
+    "description": "Shown while probing whether the instance proxies a third-party service"
+  },
+  "thirdPartySourceInstance": "This instance''s proxy",
+  "@thirdPartySourceInstance": {
+    "description": "The selected Invidious instance serves the third-party data"
+  },
+  "thirdPartySourcePublic": "Public service ({service})",
+  "@thirdPartySourcePublic": {
+    "description": "The app talks to the public third-party service directly",
+    "placeholders": {
+      "service": {
+        "type": "String"
+      }
+    }
+  },
+  "thirdPartySourceCustom": "Custom instance",
+  "@thirdPartySourceCustom": {
+    "description": "A custom instance URL is configured for the third-party service"
+  },
+  "thirdPartySourceUnavailable": "Could not determine",
+  "@thirdPartySourceUnavailable": {
+    "description": "The proxy probe failed, so the source is unknown"
+  },
   "autoplayVideoOnLoad": "Automatically play video on load",
   "@autoplayVideoOnLoad": {
     "description": "Label for settings to enable autoplay when a video loads"

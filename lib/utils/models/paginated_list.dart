@@ -13,6 +13,7 @@ import '../../settings/models/errors/no_server_selected.dart';
 import '../../subscription_management/services/subscription_account.dart';
 import '../../videos/models/db/progress.dart';
 import '../../videos/models/watch_video_selection.dart';
+import '../../videos/states/hidden_videos.dart';
 
 import '../../globals.dart';
 
@@ -119,9 +120,11 @@ class PublicVideoFeedList extends SingleEndpointList<Video> {
   final PublicVideoFeed feed;
 
   PublicVideoFeedList(this.feed)
-      : super(feed == PublicVideoFeed.popular
+    : super(
+        feed == PublicVideoFeed.popular
             ? service.getPopular
-            : service.getTrending);
+            : service.getTrending,
+      );
 }
 
 /// List of videos with no service calls, just a plain list
@@ -191,8 +194,11 @@ class _SubscriptionPageOperation {
     if (!retired) _retired.complete();
   }
 
-  Future<T> run<T>(Future<T> Function() work,
-      {bool finalCheck = false, VoidCallback? onSourceTimeout}) async {
+  Future<T> run<T>(
+    Future<T> Function() work, {
+    bool finalCheck = false,
+    VoidCallback? onSourceTimeout,
+  }) async {
     final deadline = finalCheck ? _batchExpired : _workExpired;
     if (retired) throw _SubscriptionFeedChanged();
     if (deadline.isCompleted) {
@@ -208,9 +214,11 @@ class _SubscriptionPageOperation {
         Future.sync(work),
         _retired.future.then<T>((_) => throw _SubscriptionFeedChanged()),
         deadline.future.then<T>(
-            (_) => throw TimeoutException('Subscription page expired.')),
+          (_) => throw TimeoutException('Subscription page expired.'),
+        ),
         sourceExpired.future.then<T>(
-            (_) => throw TimeoutException('Subscription source expired.')),
+          (_) => throw TimeoutException('Subscription source expired.'),
+        ),
       ]);
     } finally {
       timer.cancel();
@@ -261,8 +269,11 @@ class SubscriptionVideoList extends PaginatedList<Video> {
   }
 
   @override
-  late final Listenable changes =
-      Listenable.merge([playbackHistoryRevision, channelFilter]);
+  late final Listenable changes = Listenable.merge([
+    playbackHistoryRevision,
+    channelFilter,
+    HiddenVideos.instance,
+  ]);
 
   @override
   Listenable get sourceChanges => SubscriptionAccount.revision;
@@ -326,8 +337,9 @@ class SubscriptionVideoList extends PaginatedList<Video> {
     }
 
     try {
-      final account =
-          await operation.run(() => SubscriptionAccount.resolve(owner));
+      final account = await operation.run(
+        () => SubscriptionAccount.resolve(owner),
+      );
       if (!current()) throw _SubscriptionFeedChanged();
       var admittedAccount = account;
       if (account != null) await operation.run(() => check(account));
@@ -349,25 +361,25 @@ class SubscriptionVideoList extends PaginatedList<Video> {
         var active = true;
         try {
           final feed = await operation.run(
-              () => api.getUserFeed(
-                  page: page,
-                  maxResults: maxResults,
-                  serverOverride: account,
-                  beforeRequest: (requested) async {
-                    void checkActive() {
-                      if (!active ||
-                          operation.retired ||
-                          operation.workExpired) {
-                        throw _SubscriptionFeedChanged();
-                      }
-                    }
+            () => api.getUserFeed(
+              page: page,
+              maxResults: maxResults,
+              serverOverride: account,
+              beforeRequest: (requested) async {
+                void checkActive() {
+                  if (!active || operation.retired || operation.workExpired) {
+                    throw _SubscriptionFeedChanged();
+                  }
+                }
 
-                    checkActive();
-                    await check(requested);
-                    checkActive();
-                    admittedAccount = requested;
-                  }),
-              onSourceTimeout: () => active = false);
+                checkActive();
+                await check(requested);
+                checkActive();
+                admittedAccount = requested;
+              },
+            ),
+            onSourceTimeout: () => active = false,
+          );
           accountVideos.addAll(feed.notifications ?? []);
           accountVideos.addAll(feed.videos ?? []);
           nextHasMoreOnline =
@@ -397,8 +409,9 @@ class SubscriptionVideoList extends PaginatedList<Video> {
           ? const <String>{}
           : filter.channelIds;
       final queued = {
-        ..._deferredChannels
-            .where((id) => offlineIds.contains(id) && preferred.contains(id)),
+        ..._deferredChannels.where(
+          (id) => offlineIds.contains(id) && preferred.contains(id),
+        ),
         ..._deferredChannels.where(offlineIds.contains),
         ...offlineIds.where(preferred.contains),
         ...offlineIds,
@@ -416,9 +429,13 @@ class SubscriptionVideoList extends PaginatedList<Video> {
           }
           final id = queued[nextChannel++];
           try {
-            final response = await operation.run(() => api.getChannelVideos(
-                id, continuations[id],
-                serverOverride: playback));
+            final response = await operation.run(
+              () => api.getChannelVideos(
+                id,
+                continuations[id],
+                serverOverride: playback,
+              ),
+            );
             nextContinuations[id] = response.continuation ?? _done;
             localUploads[id] = [
               for (final video in response.videos)
@@ -442,9 +459,11 @@ class SubscriptionVideoList extends PaginatedList<Video> {
 
       await Future.wait([
         loadAccount(),
-        for (var i = 0;
-            i < queued.length && i < _maximumConcurrentChannels;
-            i++)
+        for (
+          var i = 0;
+          i < queued.length && i < _maximumConcurrentChannels;
+          i++
+        )
           loadLocalChannels(),
       ]);
       final videos = [
@@ -550,8 +569,10 @@ class PageBasedPaginatedList<T> extends PaginatedList<T> {
   bool hasMore = true;
   final Future<List<T>> Function(int page, int maxResults) getItemsFunc;
 
-  PageBasedPaginatedList(
-      {required this.maxResults, required this.getItemsFunc});
+  PageBasedPaginatedList({
+    required this.maxResults,
+    required this.getItemsFunc,
+  });
 
   @override
   bool getHasMore() {

@@ -5,7 +5,6 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/settings/views/tv/screens/settings.dart';
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
-import 'package:clipious/videos/models/dearrow.dart';
 
 @RoutePage()
 class TvDearrowSettingsScreen extends StatelessWidget {
@@ -37,32 +36,46 @@ class TvDearrowSettingsScreen extends StatelessWidget {
                           .setDearrowThumbnails(!state.dearrowThumbnails)
                       : null,
                   trailing: Switch(
-                      onChanged: state.dearrow ? (value) {} : null,
-                      value: state.dearrowThumbnails),
+                    onChanged: state.dearrow ? (value) {} : null,
+                    value: state.dearrowThumbnails,
+                  ),
                 ),
                 SettingsTile(
-                  title: locals.deArrowTitleMode,
-                  description: locals.deArrowTitleModeDescription,
-                  onSelected: state.dearrow
-                      ? (context) => settings.setDearrowTitleMode(
-                          state.dearrowTitleMode == DeArrowMode.current
-                              ? DeArrowMode.dearrowJs
-                              : DeArrowMode.current)
+                  title: 'Replace with snapshots if no thumbnail',
+                  onSelected: state.dearrow && state.dearrowThumbnails
+                      ? (context) => settings.setDearrowThumbnailFallback(
+                          !state.dearrowThumbnailFallback)
                       : null,
-                  trailing: Text(state.dearrowTitleMode == DeArrowMode.current
-                      ? locals.deArrowTitleModeCurrent
-                      : locals.deArrowTitleModeJs),
+                  trailing: Switch(
+                    onChanged: state.dearrow && state.dearrowThumbnails
+                        ? (value) {}
+                        : null,
+                    value: state.dearrowThumbnailFallback,
+                  ),
+                ),
+                SettingsTile(
+                  title: 'Replace Titles',
+                  onSelected: state.dearrow
+                      ? (context) =>
+                          settings.setDearrowTitles(!state.dearrowTitles)
+                      : null,
+                  trailing: Switch(
+                    onChanged: state.dearrow ? (value) {} : null,
+                    value: state.dearrowTitles,
+                  ),
                 ),
                 SettingsTile(
                   title: locals.deArrowNormalizeTitles,
-                  description: locals.deArrowNormalizeTitlesDescription,
-                  onSelected: state.dearrow
+                  onSelected: state.dearrow && state.dearrowTitles
                       ? (context) => settings.setDearrowNormalizeTitles(
                           !state.dearrowNormalizeTitles)
                       : null,
                   trailing: Switch(
-                      onChanged: state.dearrow ? (value) {} : null,
-                      value: state.dearrowNormalizeTitles),
+                    onChanged: state.dearrow && state.dearrowTitles
+                        ? (value) {}
+                        : null,
+                    value: state.dearrowNormalizeTitles,
+                  ),
                 ),
               ],
             ),

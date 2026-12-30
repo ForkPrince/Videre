@@ -510,6 +510,8 @@ class UserBackup {
       subtitleBackground,
       dearrowSettingName,
       dearrowThumbnailsSettingName,
+      dearrowTitlesSettingName,
+      dearrowThumbnailFallbackSettingName,
       dearrowNormalizeTitlesSettingName,
       fullScreenOnLandscapeSettingName,
       screenControlsSettingName,
@@ -574,7 +576,6 @@ class UserBackup {
         MusicPlayerBackground.fromStorage(value) != null,
       musicScrubberStyleSettingName =>
         MusicScrubberStyle.fromStorage(value) != null,
-      dearrowTitleModeSettingName => value == 'current' || value == 'dearrowJs',
       musicCoverCornersSettingName =>
         MusicCoverCorners.fromStorage(value) != null,
       deviceMusicArtworkSourceSettingName =>
