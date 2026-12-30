@@ -4,6 +4,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/states/settings.dart';
+import 'package:clipious/settings/views/components/dislike_server_dialog.dart';
 import 'package:clipious/settings/views/components/proxy_source_tile.dart';
 import 'package:clipious/settings/views/screens/settings.dart';
 import 'package:settings_ui/settings_ui.dart';
@@ -11,51 +12,6 @@ import 'package:settings_ui/settings_ui.dart';
 @RoutePage()
 class ReturnYoutubeDislikeSettingsScreen extends StatelessWidget {
   const ReturnYoutubeDislikeSettingsScreen({super.key});
-
-  customRydInstanceDialog(BuildContext context) {
-    var cubit = context.read<SettingsCubit>();
-    var controller =
-        TextEditingController(text: cubit.state.returnYoutubeDislikeUrl);
-    showDialog(
-      context: context,
-      builder: (BuildContext context) {
-        var locals = AppLocalizations.of(context)!;
-        return AlertDialog(
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: controller,
-                decoration:
-                    InputDecoration(label: Text(locals.rydCustomInstance)),
-              ),
-              Text(
-                locals.rydCustomInstanceDescription,
-                style: Theme.of(context).textTheme.bodySmall,
-              )
-            ],
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () {
-                controller.text = '';
-                cubit.setReturnYoutubeDislikeUrl('');
-                Navigator.of(context).pop();
-              },
-              child: Text(locals.rydReset),
-            ),
-            TextButton(
-              onPressed: () {
-                cubit.setReturnYoutubeDislikeUrl(controller.text);
-                Navigator.of(context).pop();
-              },
-              child: Text(locals.ok),
-            ),
-          ],
-        );
-      },
-    );
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -87,8 +43,16 @@ class ReturnYoutubeDislikeSettingsScreen extends StatelessWidget {
                   title: Text(locals.rydCustomInstance),
                   description: Text(
                       '${state.returnYoutubeDislikeUrl.isNotEmpty ? '${locals.currentServer(state.returnYoutubeDislikeUrl)}\n' : ''}${locals.rydCustomInstanceDescription}'),
-                  onPressed: (context) => customRydInstanceDialog(context),
+                  onPressed: (context) => showDislikeServerDialog(context),
                 ),
+                if (state.returnYoutubeDislikeUrl.isNotEmpty)
+                  SettingsTile(
+                    enabled: state.useReturnYoutubeDislike,
+                    leading: const Icon(Icons.restore),
+                    title: Text(locals.rydReset),
+                    onPressed: (context) =>
+                        cubit.setReturnYoutubeDislikeUrl(''),
+                  ),
                 if (state.useReturnYoutubeDislike)
                   CustomSettingsTile(
                     child: ProxySourceTile(

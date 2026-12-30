@@ -236,7 +236,8 @@ class DeArrow {
     if (video.hasRestrictedWatchVisibility) return video;
     final variant = 'js:t$replaceTitles:n$normalizeTitles:f$thumbnailFallback';
     final cache = cachedMetadata(library, video.videoId);
-    final cacheMatches = cache?.variant == variant;
+    // Legacy cache rows predate the variant field; keep honoring their titles.
+    final cacheMatches = cache?.variant == null || cache?.variant == variant;
     var result = video;
     if (cache != null) {
       if (cacheMatches && cache.title != null) {
@@ -259,11 +260,10 @@ class DeArrow {
     String? title;
     if (replaceTitles || normalizeTitles) {
       title = deArrow?.titleFor(
-            video.title,
-            replaceTitles: replaceTitles,
-            normalize: normalizeTitles,
-          ) ??
-          (normalizeTitles ? formatTitle(video.title) : video.title);
+        video.title,
+        replaceTitles: replaceTitles,
+        normalize: normalizeTitles,
+      );
       if (title != null && title != video.title) {
         result = result.copyWith(title: title, deArrowed: true);
       }

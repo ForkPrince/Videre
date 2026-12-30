@@ -397,10 +397,6 @@ class PlayerControlsCubit extends Cubit<PlayerControlsState>
       } catch (error) {
         log.fine('System volume unavailable (${error.runtimeType})');
       }
-      if (isClosed) return;
-      // A delayed platform reply must not show the slider after the drag ends.
-      emit(state.copyWith(systemVolume: volume, showVolumeSlider: true));
-      await FlutterVolumeController.setVolume(volume);
     }
   }
 

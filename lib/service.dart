@@ -6033,13 +6033,34 @@ class Service {
       if (probe.statusCode == 404) {
         return _thirdPartyProxySupport[key] = false;
       }
-      if (probe.statusCode == 400 || probe.statusCode == 200) {
+      // The fork's proxy rejects an invalid ID with 400. A 200 must look like
+      // the expected third-party payload, not an unrelated API response.
+      if (probe.statusCode == 400 ||
+          (probe.statusCode == 200 &&
+              _hasThirdPartyPayload(thirdParty, probe.body))) {
         return _thirdPartyProxySupport[key] = true;
       }
     } catch (_) {
       // No selected server or an unreachable probe.
     }
     return null;
+  }
+
+  static bool _hasThirdPartyPayload(ThirdPartyService thirdParty, String body) {
+    try {
+      final data = jsonDecode(body);
+      if (data is! Map<String, dynamic>) return false;
+      return switch (thirdParty) {
+        ThirdPartyService.deArrow =>
+          data.containsKey('titles') || data.containsKey('thumbnails'),
+        ThirdPartyService.returnYoutubeDislike =>
+          data.containsKey('dislikes') ||
+              data.containsKey('likes') ||
+              data.containsKey('viewCount'),
+      };
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<({Response response, String origin})?> _thirdPartyProxy(
@@ -6066,6 +6087,11 @@ class Service {
     try {
       final data =
           jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      // A proxy route can return generic API JSON; only branding payloads
+      // count as a usable DeArrow response.
+      if (!data.containsKey('titles') && !data.containsKey('thumbnails')) {
+        return null;
+      }
       final deArrow = DeArrow.fromJson(data);
       deArrow.videoId = videoId;
       deArrow.videoDuration = (data['videoDuration'] as num?)?.toDouble();

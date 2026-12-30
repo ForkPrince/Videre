@@ -209,7 +209,10 @@ void main() {
           locked: false)
     ], thumbnails: []));
     await tester.pumpAndSettle();
-    expect(find.textContaining('Improved $completed by '),
+    // This fork applies DeArrow.js-style title casing to branding titles.
+    final improved =
+        'Improved ${completed[0].toUpperCase()}${completed.substring(1)} by ';
+    expect(find.textContaining(improved),
         findsNWidgets(completed == 'one' ? 2 : 1));
     expect(api.calls.toSet(), {'one', 'two', 'three', 'four'});
     for (final request
@@ -345,7 +348,8 @@ void main() {
     visibility.complete(true);
     await tester.pumpAndSettle();
     expect(branding, [target]);
-    final replacement = find.text('Community title');
+    // This fork normalizes DeArrow title casing.
+    final replacement = find.text('Community Title');
     expect(replacement, findsOneWidget);
     final card = tester.widget<CompactVideo>(
         find.ancestor(of: replacement, matching: find.byType(CompactVideo)));

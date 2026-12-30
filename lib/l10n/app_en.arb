@@ -1522,6 +1522,10 @@
   "@history": {
     "description": "User view history label"
   },
+  "deArrowSettingsTitle": "DeArrow settings",
+  "@deArrowSettingsTitle": {
+    "description": "App bar title for the DeArrow settings screen"
+  },
   "deArrowSettingDescription": "Replace click bait titles and thumbnails",
   "@deArrowSettingDescription": {
     "description": "Description for dearrow"

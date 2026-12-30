@@ -106,7 +106,7 @@ void main() {
     ]);
 
     expect(videos.single.videoId, 'available');
-    expect(videos.single.title, 'Improved title');
+    expect(videos.single.title, 'Improved Title');
     expect(videos.single.deArrowThumbnailUrl, isNull);
     expect(db.getDeArrowCache('available')?.url, isNull);
   });
@@ -185,7 +185,7 @@ void main() {
     await requested.future.timeout(const Duration(seconds: 1));
     final result = await pending;
     expect(result.map((video) => video.title),
-        ['Title with slow image', 'Ready title']);
+        ['Title With Slow Image', 'Ready Title']);
     expect(result.first.deArrowThumbnailUrl, isNull);
   });
 
@@ -226,7 +226,7 @@ void main() {
         200));
 
     final video = (await pending).single;
-    expect(video.title, 'Community title');
+    expect(video.title, 'Community Title');
     expect(video.deArrowThumbnailUrl, isNull);
     expect(methods, ['GET']);
   });
@@ -4252,8 +4252,9 @@ void main() {
       expect(display.recommendedVideos.single.title, 'Same instance');
       expect(display.recommendedVideos.single.watchSource, isNotNull);
       expect(display.dashUrl, isNull);
+      // This fork probes its instance DeArrow proxy before the public API.
       expect(calls.map((uri) => uri.host),
-          ['inv.example', 'inv.example', 'sponsor.ajay.app']);
+          ['inv.example', 'inv.example', 'inv.example', 'sponsor.ajay.app']);
     });
 
     for (final rejectsFields in [true, false]) {
@@ -5411,8 +5412,9 @@ void main() {
             throwsA(isA<InvidiousServiceError>().having(
                 (error) => error.isRateLimited, 'rate limited', isTrue)));
       }
-      expect(
-          requests.map((request) => request.method), ['POST', 'DELETE', 'GET']);
+      // This fork also probes its instance RYD proxy before the public API.
+      expect(requests.map((request) => request.method),
+          ['POST', 'DELETE', 'GET', 'GET']);
       expect(requests.last.url.host, 'returnyoutubedislikeapi.com');
     });
 

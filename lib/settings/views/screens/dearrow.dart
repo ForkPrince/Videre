@@ -15,7 +15,7 @@ class DeArrowSettingsScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     var locals = AppLocalizations.of(context)!;
     return buildSettingsPage(context,
-        title: 'DeArrow',
+        title: locals.deArrowSettingsTitle,
         body: (context, cubit, state, theme) => SettingsList(
               lightTheme: theme,
               darkTheme: theme,

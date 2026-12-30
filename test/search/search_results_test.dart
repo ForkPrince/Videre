@@ -240,7 +240,8 @@ void main() {
           locked: false),
     ], thumbnails: []));
     await tester.pumpAndSettle();
-    expect(find.text('Second title updated'), findsOneWidget);
+    // This fork normalizes DeArrow titles with its DeArrow.js-style casing.
+    expect(find.text('Second Title Updated'), findsOneWidget);
     expect(find.text('First result'), findsOneWidget);
     fakeService.branding['aaaaaaaaaaa']!.complete(null);
     await tester.pumpWidget(const SizedBox.shrink());

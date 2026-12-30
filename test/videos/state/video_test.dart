@@ -635,7 +635,7 @@ void main() {
           expect(requests.map((u) => u.origin),
               [firstBackup.url, firstBackup.url]);
           expect(branding, hasLength(listed ? 1 : 0));
-          expect(current.title, listed ? 'Community title' : 'Original title');
+          expect(current.title, listed ? 'Community Title' : 'Original title');
           expect(current.recommendedVideos.single.watchSource?.accountId,
               firstBackup.accountId);
           expect(player.state.playQueue, [if (listed) manual.videoId]);
@@ -748,7 +748,7 @@ void main() {
           release.complete();
           await pumpEventQueue();
           final current = player.state.currentlyPlaying!;
-          expect(current.title, retire ? 'Original title' : 'Community title');
+          expect(current.title, retire ? 'Original title' : 'Community Title');
           expect(thumbnailChecks, hasLength(retire ? 0 : 1));
           expect(current.deArrowThumbnailUrl,
               retire ? isNull : thumbnailChecks.single.toString());
@@ -801,7 +801,7 @@ void main() {
                 request: request);
           }));
           final loaded = await open(prepareAutoplay: route != 'manual');
-          final expected = cached ? 'Cached' : 'Community title';
+          final expected = cached ? 'Cached' : 'Community Title';
           expect(loaded.video?.title, listed == true ? expected : 'Original');
           expect(
               loaded.video?.watchSource, listed == true ? isNull : isNotNull);
@@ -818,6 +818,8 @@ void main() {
           expect(requests.map((url) => url.host), [
             route == 'primary' ? 'watch-a.example' : 'inv.example',
             if (refresh) 'inv.example',
+            // This fork probes the instance DeArrow proxy before the public API.
+            if (listed == true && !cached) 'inv.example',
             if (listed == true && !cached) 'sponsor.ajay.app'
           ]);
         });

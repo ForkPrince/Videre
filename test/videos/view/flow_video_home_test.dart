@@ -697,7 +697,8 @@ void main() {
       branding.complete(DeArrow(
           titles: [DeArrowTitle(title: 'Community title')], thumbnails: []));
       await tester.pumpAndSettle();
-      expect(find.text('Community title'), findsOneWidget);
+      // This fork normalizes DeArrow title casing.
+      expect(find.text('Community Title'), findsOneWidget);
       expect(find.text('Original title'), findsNothing);
 
       await tester.runAsync(() => settings.setDearrow(false));

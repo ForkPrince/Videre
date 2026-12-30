@@ -600,7 +600,8 @@ void main() {
       DeArrowTitle(title: 'New title', original: false, votes: 1, locked: false)
     ], thumbnails: []));
     await tester.pumpAndSettle();
-    expect(find.text('New title'), findsOneWidget);
+    // This fork normalizes DeArrow title casing.
+    expect(find.text('New Title'), findsOneWidget);
     expect(find.text('Second occurrence'), findsOneWidget);
     expect(api.branding.keys, ['public']);
   });
