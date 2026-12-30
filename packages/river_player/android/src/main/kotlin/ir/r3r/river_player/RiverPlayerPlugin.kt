@@ -17,6 +17,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import android.util.LongSparseArray
+import android.view.ViewTreeObserver
 import androidx.core.content.ContextCompat
 import ir.r3r.river_player.RiverPlayerCache.releaseCache
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -33,37 +34,80 @@ import io.flutter.view.TextureRegistry
 import java.lang.Exception
 import java.util.HashMap
 
-/**
- * Android platform implementation of the VideoPlayerPlugin.
- */
+// The prepared source can gain selected-route presentation metadata. Everything
+// affecting the decoder, starting position, transport or admitted account must match.
+internal fun matchesPausedSource(prepared: Map<String, Any?>, selected: Map<String, Any?>): Boolean {
+    if ((prepared["pausedPlaybackToken"] as? String).isNullOrEmpty()) return false
+    val presentation = setOf(
+        "showNotification", "title", "author", "imageUrl", "notificationChannelName", "activityName",
+    )
+    fun technical(source: Map<String, Any?>): Map<String, Any?> =
+        source.filterKeys { it !in presentation }.mapValues { (key, value) ->
+            if (key == "playbackCache" && value is Map<*, *>) {
+                value.filterKeys { it != "pausedPlaybackToken" }
+            } else value
+        }
+    return technical(prepared) == technical(selected)
+}
+
+internal class VideoOutputVisibility(
+    private val canRender: () -> Boolean,
+    private val onChange: (Boolean) -> Unit,
+) {
+    var enabled = false
+        private set
+
+    fun refresh() {
+        val allowed = canRender()
+        if (enabled == allowed) return
+        enabled = allowed
+        onChange(allowed)
+    }
+
+    // Unlock broadcasts can arrive before the keyguard is gone.
+    fun restore() {
+        if (!enabled) refresh()
+    }
+}
+
 class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
     private val videoPlayers = LongSparseArray<RiverPlayer>()
     private val dataSources = LongSparseArray<Map<String, Any?>>()
     private var flutterState: FlutterState? = null
     private var currentNotificationTextureId: Long = -1
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var notificationRevision = 0L
     private var currentNotificationDataSource: Map<String, Any?>? = null
     private var activity: Activity? = null
-    private var pipHandler: Handler? = null
-    private var pipRunnable: Runnable? = null
-    private val screenStateReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            val videoOutputEnabled = canRenderVideo(context)
-            for (i in 0 until videoPlayers.size()) {
-                videoPlayers.valueAt(i).setVideoOutputEnabled(videoOutputEnabled)
+    private var pipPlayer: RiverPlayer? = null
+    private val checkPip = object : Runnable {
+        override fun run() {
+            if (pipPlayer == null) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true) {
+                mainHandler.postDelayed(this, 100)
+            } else {
+                finishPip()
             }
         }
     }
-
-    @Suppress("DEPRECATION")
-    private fun canRenderVideo(context: Context): Boolean {
-        val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val interactive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
-            powerManager.isInteractive
-        } else {
-            powerManager.isScreenOn
+    private val output = VideoOutputVisibility(::canRenderVideo) { enabled ->
+        for (i in 0 until videoPlayers.size()) {
+            videoPlayers.valueAt(i).onVideoOutputChanged(enabled)
         }
-        val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-        return interactive && !keyguardManager.isKeyguardLocked
+    }
+    private val windowFocus = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+        if (focused && videoPlayers.size() != 0) output.restore()
+    }
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (videoPlayers.size() != 0) output.refresh()
+        }
+    }
+
+    private fun canRenderVideo(): Boolean {
+        val context = flutterState?.applicationContext ?: return false
+        return (context.getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive &&
+            !(context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
     }
 
     override fun onAttachedToEngine(binding: FlutterPluginBinding) {
@@ -102,6 +146,7 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
 
 
     override fun onDetachedFromEngine(binding: FlutterPluginBinding) {
+        onDetachedFromActivity()
         if (flutterState == null) {
             Log.wtf(TAG, "Detached from the engine before registering to it.")
         } else {
@@ -115,20 +160,31 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
         activity = binding.activity
+        val view = binding.activity.window.decorView
+        view.viewTreeObserver.addOnWindowFocusChangeListener(windowFocus)
+        if (view.hasWindowFocus()) windowFocus.onWindowFocusChanged(true)
     }
 
-    override fun onDetachedFromActivityForConfigChanges() {}
+    override fun onDetachedFromActivityForConfigChanges() = onDetachedFromActivity()
 
-    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {}
+    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) =
+        onAttachedToActivity(binding)
 
-    override fun onDetachedFromActivity() {}
+    override fun onDetachedFromActivity() {
+        activity?.window?.decorView?.viewTreeObserver?.removeOnWindowFocusChangeListener(windowFocus)
+        activity = null
+    }
 
     private fun disposeAllPlayers() {
+        stopPipCheck()
         for (i in 0 until videoPlayers.size()) {
             videoPlayers.valueAt(i).dispose()
         }
         videoPlayers.clear()
         dataSources.clear()
+        notificationRevision++
+        currentNotificationTextureId = -1
+        currentNotificationDataSource = null
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -156,9 +212,10 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
                         call.argument(BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS)
                     )
                 }
+                output.refresh()
                 val player = RiverPlayer(
                     state.applicationContext, eventChannel, handle, customDefaultLoadControl,
-                    canRenderVideo(state.applicationContext), result
+                    output, result
                 )
                 videoPlayers.put(handle.id(), player)
             }
@@ -187,9 +244,30 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
         textureId: Long,
         player: RiverPlayer
     ) {
+        if (player.isPausedPreview && call.method != ADOPT_PAUSED_SOURCE_METHOD &&
+            call.method != DISPOSE_METHOD) {
+            result.error("PausedSourceUnavailable", "The paused video has not been selected.", null)
+            return
+        }
         when (call.method) {
             SET_DATA_SOURCE_METHOD -> {
-                setDataSource(call, result, player)
+                output.restore()
+                setDataSource(call, result, textureId, player)
+            }
+            ADOPT_PAUSED_SOURCE_METHOD -> {
+                val prepared = dataSources[textureId]
+                val selected = call.argument<Map<String, Any?>>(DATA_SOURCE_PARAMETER)
+                if (prepared == null || selected == null || !matchesPausedSource(prepared, selected)) {
+                    player.logPausedPreview("adoptRejected", details = "reason=sourceMismatch")
+                    result.error("PausedSourceUnavailable", "The selected paused video is unavailable.", null)
+                    return
+                }
+                if (!player.adoptPausedSource()) {
+                    result.error("PausedSourceUnavailable", "The selected paused video is unavailable.", null)
+                    return
+                }
+                dataSources.put(textureId, selected)
+                result.success(null)
             }
             SET_LOOPING_METHOD -> {
                 player.setLooping(call.argument(LOOPING_PARAMETER)!!)
@@ -200,8 +278,8 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
                 result.success(null)
             }
             PLAY_METHOD -> {
-                if (!player.videoOnly) setupNotification(player)
                 player.play()
+                requestNotification(textureId, player)
                 result.success(null)
             }
             PAUSE_METHOD -> {
@@ -262,13 +340,16 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
             IS_PICTURE_IN_PICTURE_SUPPORTED_METHOD -> result.success(
                 isPictureInPictureSupported()
             )
+            "getSelectedAudioTrack" -> result.success(player.selectedAudioTrack())
             SET_AUDIO_TRACK_METHOD -> {
                 val name = call.argument<String?>(NAME_PARAMETER)
                 val index = call.argument<Int?>(INDEX_PARAMETER)
-                if (name != null && index != null) {
-                    player.setAudioTrack(name, index)
-                }
-                result.success(null)
+                player.setAudioTrack(
+                    name, index,
+                    call.argument<String>("adaptationSetId"),
+                    call.argument<String>("language"),
+                    call.argument<Boolean>("isDash") ?: false
+                ) { success -> result.success(success) }
             }
             SET_MIX_WITH_OTHERS_METHOD -> {
                 val mixWitOthers = call.argument<Boolean?>(
@@ -290,10 +371,19 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
     private fun setDataSource(
         call: MethodCall,
         result: MethodChannel.Result,
+        textureId: Long,
         player: RiverPlayer
     ) {
         val dataSource = call.argument<Map<String, Any?>>(DATA_SOURCE_PARAMETER)!!
-        dataSources.put(getTextureId(player)!!, dataSource)
+        val pausedPlaybackToken = dataSource["pausedPlaybackToken"] as? String
+        if (pausedPlaybackToken != null &&
+            (pausedPlaybackToken.isEmpty() || dataSources[textureId] != null ||
+                dataSource[ASSET_PARAMETER] != null)) {
+            player.logPausedPreview("failed", details = "reason=pluginSourceRejected")
+            result.error("PausedSourceUnavailable", "The paused video source is unavailable.", null)
+            return
+        }
+        dataSources.put(textureId, dataSource)
         player.videoOnly = dataSource["videoOnly"] == true
         val key = getParameter(dataSource, KEY_PARAMETER, "")
         val headers: Map<String, String> = getParameter(dataSource, HEADERS_PARAMETER, HashMap())
@@ -361,7 +451,10 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
                 dataSource["playbackCache"] as? Map<*, *>,
                 dataSource["mediaCompanions"] as? Map<*, *>,
                 liveStream = dataSource["liveStream"] == true,
-                podcast = dataSource["podcast"] == true
+                podcast = dataSource["podcast"] == true,
+                startPlaying = dataSource["startPlaying"] == true,
+                pausedPlaybackToken = pausedPlaybackToken,
+                onEarlyPlay = { requestNotification(textureId, player) }
             )
         }
     }
@@ -416,50 +509,40 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
         RiverPlayer.clearCache(flutterState?.applicationContext, result)
     }
 
-    private fun getTextureId(betterPlayer: RiverPlayer): Long? {
-        for (index in 0 until videoPlayers.size()) {
-            if (betterPlayer === videoPlayers.valueAt(index)) {
-                return videoPlayers.keyAt(index)
-            }
-        }
-        return null
-    }
-
-    private fun setupNotification(betterPlayer: RiverPlayer) {
-        try {
-            val textureId = getTextureId(betterPlayer)
-            if (textureId != null) {
-                val dataSource = dataSources[textureId]
-                //Don't setup notification for the same source.
-                if (textureId == currentNotificationTextureId && currentNotificationDataSource != null && dataSource != null && currentNotificationDataSource === dataSource) {
-                    return
-                }
-                currentNotificationDataSource = dataSource
-                currentNotificationTextureId = textureId
-                removeOtherNotificationListeners()
-                val showNotification = getParameter(dataSource, SHOW_NOTIFICATION_PARAMETER, false)
-                if (showNotification) {
-                    val title = getParameter(dataSource, TITLE_PARAMETER, "")
-                    val author = getParameter(dataSource, AUTHOR_PARAMETER, "")
-                    val imageUrl = getParameter(dataSource, IMAGE_URL_PARAMETER, "")
-                    val notificationChannelName =
-                        getParameter<String?>(dataSource, NOTIFICATION_CHANNEL_NAME_PARAMETER, null)
-                    val activityName =
-                        getParameter(dataSource, ACTIVITY_NAME_PARAMETER, "MainActivity")
-                    betterPlayer.setupPlayerNotification(
-                        flutterState?.applicationContext!!,
-                        title, author, imageUrl, notificationChannelName, activityName
-                    )
+    private fun requestNotification(textureId: Long, player: RiverPlayer) {
+        if (player.videoOnly || player.isPausedPreview) return
+        val dataSource = dataSources[textureId] ?: return
+        val revision = ++notificationRevision
+        if (textureId == currentNotificationTextureId &&
+            currentNotificationDataSource === dataSource) return
+        val showNotification = getParameter(dataSource, SHOW_NOTIFICATION_PARAMETER, false)
+        if (!showNotification && currentNotificationDataSource == null) return
+        player.requestNotificationAfterPlayback {
+            mainHandler.post {
+                val state = flutterState ?: return@post
+                if (revision != notificationRevision ||
+                    videoPlayers[textureId] !== player ||
+                    dataSources[textureId] !== dataSource) return@post
+                try {
+                    videoPlayers[currentNotificationTextureId]?.disposeRemoteNotifications()
+                    currentNotificationDataSource = if (showNotification) dataSource else null
+                    currentNotificationTextureId = if (showNotification) textureId else -1
+                    if (showNotification) {
+                        player.setupPlayerNotification(
+                            state.applicationContext,
+                            getParameter(dataSource, TITLE_PARAMETER, ""),
+                            getParameter(dataSource, AUTHOR_PARAMETER, ""),
+                            getParameter(dataSource, IMAGE_URL_PARAMETER, ""),
+                            getParameter<String?>(dataSource, NOTIFICATION_CHANNEL_NAME_PARAMETER, null),
+                            getParameter(dataSource, ACTIVITY_NAME_PARAMETER, "MainActivity")
+                        )
+                    }
+                } catch (exception: Exception) {
+                    currentNotificationDataSource = null
+                    currentNotificationTextureId = -1
+                    Log.e(TAG, "SetupNotification failed", exception)
                 }
             }
-        } catch (exception: Exception) {
-            Log.e(TAG, "SetupNotification failed", exception)
-        }
-    }
-
-    private fun removeOtherNotificationListeners() {
-        for (index in 0 until videoPlayers.size()) {
-            videoPlayers.valueAt(index).disposeRemoteNotifications()
         }
     }
     @Suppress("UNCHECKED_CAST")
@@ -475,55 +558,49 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
 
 
     private fun isPictureInPictureSupported(): Boolean {
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null && activity!!.packageManager
-            .hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            activity?.packageManager?.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE) == true
     }
 
     private fun enablePictureInPicture(player: RiverPlayer) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            player.setupMediaSession(flutterState!!.applicationContext)
-            activity!!.enterPictureInPictureMode(PictureInPictureParams.Builder().build())
-            startPictureInPictureListenerTimer(player)
-            player.onPictureInPictureStatusChanged(true)
-        }
+        val host = activity ?: return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (pipPlayer === player && host.isInPictureInPictureMode) return
+        finishPip()
+        player.setupMediaSession(host.applicationContext)
+        host.enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+        pipPlayer = player
+        mainHandler.post(checkPip)
+        player.onPictureInPictureStatusChanged(true)
     }
 
     private fun disablePictureInPicture(player: RiverPlayer) {
-        stopPipHandler()
-        activity!!.moveTaskToBack(false)
+        if (pipPlayer !== player) return
+        activity?.moveTaskToBack(false)
+        finishPip()
+    }
+
+    private fun finishPip() {
+        val player = pipPlayer ?: return
+        stopPipCheck()
         player.onPictureInPictureStatusChanged(false)
         player.disposeMediaSession()
     }
 
-    private fun startPictureInPictureListenerTimer(player: RiverPlayer) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            pipHandler = Handler(Looper.getMainLooper())
-            pipRunnable = Runnable {
-                if (activity!!.isInPictureInPictureMode) {
-                    pipHandler!!.postDelayed(pipRunnable!!, 100)
-                } else {
-                    player.onPictureInPictureStatusChanged(false)
-                    player.disposeMediaSession()
-                    stopPipHandler()
-                }
-            }
-            pipHandler!!.post(pipRunnable!!)
-        }
+    private fun stopPipCheck() {
+        mainHandler.removeCallbacks(checkPip)
+        pipPlayer = null
     }
 
     private fun dispose(player: RiverPlayer, textureId: Long) {
+        if (pipPlayer === player) stopPipCheck()
         player.dispose()
         videoPlayers.remove(textureId)
         dataSources.remove(textureId)
-        if (!player.videoOnly) stopPipHandler()
-    }
-
-    private fun stopPipHandler() {
-        if (pipHandler != null) {
-            pipHandler!!.removeCallbacksAndMessages(null)
-            pipHandler = null
+        if (currentNotificationTextureId == textureId) {
+            currentNotificationTextureId = -1
+            currentNotificationDataSource = null
         }
-        pipRunnable = null
     }
 
     private interface KeyForAssetFn {
@@ -601,6 +678,7 @@ class RiverPlayerPlugin : FlutterPlugin, ActivityAware, MethodCallHandler {
         private const val INIT_METHOD = "init"
         private const val CREATE_METHOD = "create"
         private const val SET_DATA_SOURCE_METHOD = "setDataSource"
+        private const val ADOPT_PAUSED_SOURCE_METHOD = "adoptPausedSource"
         private const val SET_LOOPING_METHOD = "setLooping"
         private const val SET_VOLUME_METHOD = "setVolume"
         private const val PLAY_METHOD = "play"

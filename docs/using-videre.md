@@ -10,7 +10,7 @@
 |---|---|---|
 | [![Spring on Android](../screenshots/videre-video.png)](../screenshots/videre-video.png) | [![Music Home on Android](../screenshots/videre-music.png)](../screenshots/videre-music.png) | [![Adding a podcast feed](../screenshots/videre-podcasts.png)](../screenshots/videre-podcasts.png) |
 
-Captured from Videre 1.22.46 on Android. *Spring* © Blender Foundation, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Film credits](https://studio.blender.org/projects/spring/pages/about/) · [Screenshot details](store-artwork.md#readme-figures)
+Captured from Videre 1.22.46 on Android. *Spring* © Blender Foundation, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). [Film credits](https://studio.blender.org/projects/spring/pages/about/) · [Screenshot details](store-artwork.md#android-gallery)
 
 ## Features
 
@@ -27,9 +27,15 @@ Captured from Videre 1.22.46 on Android. *Spring* © Blender Foundation, [CC BY 
 
 ## Start watching
 
-1. Download `app-release.apk` from GitHub Releases and allow installation if Android asks. One APK supports phones, tablets, and TVs.
+1. Download an APK from [GitHub Releases](https://github.com/DVBeckwitt/Videre/releases/latest) and allow installation if Android asks. Choose the smaller APK for your device's CPU architecture (`arm64-v8a`, `armeabi-v7a`, or `x86_64`), or choose the universal `app-release.apk` if you are unsure.
 2. Choose **Public instances** or enter your server address, then select **Test and add server**.
 3. Find videos, follow channels, and save to Watch Later.
+
+Switching tabs keeps eligible **For You** videos in place. Videre can also restore the order and public previews after an app restart for the same profile and connection. After six hours, returning to the feed can refresh one topic and replace about a quarter of the cards. Refresh a topic to get another selection just for that topic. Watching a video, changing filters or giving feedback can change what appears sooner.
+
+To shape your feed, open **For You → Recommendation interests**. Enter one keyword or phrase per line, such as “backyard astronomy.” Choose **Use my subscriptions** to preview topics from the channels you already follow. Edit or remove any suggestions, then choose **Save**. Saved suggestions stay in your list until you edit, clear, or reset them.
+
+On a phone, open **Music → Edit Home → Recommendation interests**. On larger screens, look under **Music → Discover → For you**. Try an artist or genre there. Each profile keeps its Video and Music interests separately. With learning enabled, saved interests influence local ranking and can be used as searches through your selected instance.
 
 Add or switch instances in **Settings → Instances → Manage saved accounts**. Saved logins stay with their original instance. Open **Profiles** from Home or Settings to manage people. Profiles organize a shared device without a PIN.
 
@@ -45,9 +51,22 @@ Videre suggests NerdVPN and ChocolateMoo from the official Invidious directory, 
 
 To run your own instance, follow the [Invidious installation guide](https://docs.invidious.io/installation/).
 
+### When a self-hosted instance plays only in a browser
+
+Open **Connection help → Test connection** on a failed video. Videre checks the failed instance using the public recording offered under **Web player** when available, or a sample video otherwise. The check reads metadata without opening the stream. A server can return a title and a DASH link without listing any formats. Videre still tries the DASH link during playback.
+
+If a public video or song has zero duration and no formats and playback fails, Videre may offer **Web player**. Review the address and warning, then choose **Open once** to try the same instance’s [SABR player](https://github.com/iv-org/invidious/pull/5814) in an Android browser tab. This requires HTTPS and Videre’s proxy must be off. Your browser uses its own cookies and connection. It may contact sites you have not approved in Videre. Close the tab to return to Videre. The choice applies only to this attempt.
+
+To stay in the app, use **Switch instance** for one recording or add a backup under **Settings → Instances → Video playback** or **Music**. You can keep the same account for browsing. If Videre asks permission to use a separate host, review [Media companion hosts](#media-companion-hosts).
+
+If you run the instance, try the same video while watching Companion’s logs (`docker compose logs -f companion` in the standard installation).
+
+- A 503 mentioning [PO token initialization](https://docs.invidious.io/youtube-errors-explained/#po-token-initialization-taking-too-much-time-to-complete) means Companion could not prepare playback in time. Check for Invidious and Companion updates and verify that Companion can reach YouTube.
+- To isolate a 502 on a separate Companion host, temporarily omit only `public_url`, keep `private_url`, apply the configuration and retry. If playback recovers, check that the [public proxy](https://docs.invidious.io/installation/#advanced-improve-performance) forwards the full `/companion/` path to Companion before restoring `public_url`.
+
 ## Your connection and privacy
 
-Sharing offers your selected instance link or a YouTube link, with an optional playback timestamp. Choosing a YouTube share link only constructs the address; Videre does not connect to YouTube.
+Sharing offers an Invidious link or a YouTube link, with an optional playback timestamp. In **Settings → Instances → Sharing instance**, enter a public Invidious address to use in this profile’s shared links while watching on a private instance. Leave the address blank to share with the current instance. Choosing a YouTube share link only constructs the address; Videre does not connect to YouTube.
 
 SponsorBlock, Return YouTube Dislike, and DeArrow contact their own services when enabled. They start off for new profiles. Videre checks subscribed RSS feeds about once an hour by default and loads episodes from their publishers through your configured proxy. You can change the update interval for each feed. Local and server libraries remain separate. [Privacy policy](privacy.html)
 
@@ -65,15 +84,20 @@ Some Invidious instances use a separate HTTPS server, called a *media companion*
 
 4. When a download needs a separate HTTPS media host, Videre shows its exact address. Choose **Allow once** for that download, **Always allow** to remember the address for this instance and profile, or **Cancel** to pause the download. Forget remembered hosts in the saved account's settings. The separate **Allow downloads from approved media hosts** switch lets this instance use all its approved playback hosts for downloads.
 
-For ChocolateMoo, setup and **Find media hosts** offer the six known hosts unchecked. When you select a ChocolateMoo backend, Videre requests fresh video details from that backend. ChocolateMoo chooses the host that delivers the media.
+For ChocolateMoo, setup and **Find media hosts** offer the six known hosts for the selected US or EU region for review. Previously unapproved hosts remain unchecked. If you added an EU account previously, run **Find media hosts** again to review its regional media addresses. When you select a ChocolateMoo backend, Videre requests fresh video details from that backend. ChocolateMoo chooses the host that delivers the media. If it advertises a channel avatar on an approved companion, Videre can load the image from that companion without sending account headers.
 
 An approved host can see the media it serves and the IP address used to reach it. Account credentials stay with their saved account. Videre requests artwork and browsing through the account that owns the request. Accounts on the same instance share host approvals and the download switch within a Videre profile. Another profile, port, or instance path has its own settings.
 
 ## Useful tips
 
+- **Search by voice.** Tap the microphone in a search field, then choose **Use microphone**. Android’s speech provider handles the audio and may send it over the internet. Local filters such as Settings and chapters update immediately. For online searches, review the text and choose **Search**. Cancelling leaves your draft intact. If your device has no speech provider, you can still type.
 - **YouTube link defaults.** In Android's **Settings → Apps → Videre → Open by default**, enable opening supported links and select the YouTube domains, including `youtu.be` and `music.youtube.com`. This is an Android app default; there is no separate Videre toggle. Android 12 and later require this choice for automatic opening from other apps. If an address is unavailable, turn off supported-link handling for the app that currently owns it first. Another app's **Share → Videre** action also accepts links. Videre interprets incoming links and timestamps locally and uses the Invidious selection for the activity or saved account. Shared or pasted content links from that instance also open inside Videre.
 - **Paste a link into Search.** A watch, channel, or playlist link from a saved Invidious instance opens through your current server. Use Music Search to open a song or artist in Music. For an unfamiliar site with a recognizable content ID, you can choose **Open on current instance**.
 - **Player.** Pull down from the description or comments to minimize. Press Home for picture-in-picture where supported. Closing that window keeps audio playing, which you can stop from the notification.
+- **Comments without suggestions.** In **Settings → Browsing**, turn off **Distraction free mode** and turn on **Hide suggested videos**. This removes related videos from Watch and stops adding them to your queue. You can still open comments on phones and tablets. Your existing queue and autoplay choices stay intact.
+- **Find a moment.** Drag along the timeline to preview the time, chapter and thumbnail when available. Slide up while dragging for finer control. When a video has chapters, select one above the comments or open the list to search by title or timestamp. On TV, press **Up** from the timeline.
+- **Start a video automatically.** Tapping or selecting a video card starts playback by default on phones, tablets and TVs. To open the preview first, turn off **Automatically play video on load** in **Settings → Video player** or in TV's settings. Videre remembers your choice. The TV playlist **Details** action opens the details screen. The Watch player can briefly defer the comments preview and recommendations while playback starts.
+- **Preload video playback while browsing.** This separate option for Android phones and tablets starts off for each profile. Find it in **Settings → Video player**. On unmetered Wi-Fi, it can prepare a paused player for one visible public video before you select it. It requires a signed-out first-choice Video instance and **Automatically play video on load**. Videre uses one extra decoder briefly. The instance and any approved media host serving the video can see the requested video and the connection's IP address. Enable the option again if you restore the profile from a backup.
 - **Quality and queue.** Set remembered quality and **Autoplay next in queue** in **Settings → Video player**. Adaptive quality sets a maximum and may drop with bandwidth.
 - **Video display.** Tap the aspect-ratio button on Watch, or focus it and press Select on TV, to cycle through Fit, Crop, Stretch, 4:3, 3:2, 16:9, and 21:9 while the video plays. Open **Video display** in the player menu to jump straight to a mode.
 - **Downloads.** Under **Settings → Download folders**, set locations for new video and audio downloads independently. Video defaults to app storage. On Android 10 and later, Music downloads default to **Music/Videre**. Choose MP3, Opus, or M4A (AAC) under **Settings → YT Music**. Reopen Videre to recover interrupted transfers. Deleting a download removes its saved file. A copy made with **Export a copy of this song** stays in the destination folder. Reconnect removable storage before retrying.
@@ -81,11 +105,14 @@ An approved host can see the media it serves and the IP address used to reach it
 - **Watch Later and playlists.** Choose **Add to playlist → Watch Later** from a video’s menu. Signed-in users can use **Save a copy on server** after a playlist fully loads.
 - **History.** **Video history** and **Music history** track playback separately on this device. **All history on this device** includes older entries. **All history on your server** shows the selected account’s combined history.
 - **TV remote.** Select **Receive from phone** on TV, then enter its IP, port, and six-digit code under **Send to TV / remote control** on your phone. Pairing uses unencrypted local HTTP.
+- **Cast a video.** In Watch, open **Playback output** and select an FCast or Chromecast receiver on the local network. Keep the phone connected while the receiver plays. Choose **This device** to bring playback back to the phone. The picker also includes the existing Videre TV remote.
 - **Backups.** Use **Export backup** in Settings and choose **Encrypted full backup** to save profiles, libraries, instance settings, and available saved sign-ins. Keep the backup password to unlock it through **Restore or import subscriptions**. Library-only backups carry portable data for the current profile. Videre opens Home when the restore finishes. Downloaded files and device-specific storage permissions stay on the original device.
 
 ## Updates and contributing
 
-Open **Settings → About → Release notes** to read what changed in your installed version or browse older releases offline. Update through GitHub Releases or add this repository to Obtainium. APK updates require the same signing key. [GitHub releases](https://github.com/DVBeckwitt/Videre/releases)
+Open **Settings → App updates** and choose **Check now** to check GitHub. Turn on **Check automatically** to check once a day while Videre is open and idle. This option starts off for each profile. A small dot on the Settings gear marks a newer version. Open **App updates** to see the version and copy its release link. Stable builds check stable releases. Beta builds also check newer betas.
+
+Open **Settings → About → Release notes** to read what changed in your installed version or browse older releases offline. Update through [GitHub releases](https://github.com/DVBeckwitt/Videre/releases) or add this repository to Obtainium. APK updates require the same signing key.
 
 Videre and Clipious install separately. Set up Videre before removing Clipious, since Android does not transfer their data and Videre cannot directly import Clipious app storage.
 
@@ -141,6 +168,8 @@ To decode a trace from App Logs, extract the symbols ZIP from the matching relea
 ### Persistent NerdVPN test emulator
 
 The Windows acceptance setup uses the saved `Videre_NerdVPN_Test` Android virtual device in `%LOCALAPPDATA%\Videre\testing\avd-home`. Run `pwsh -NoProfile -File ./tools/start_test_emulator.ps1` to start it or reconnect to it on port 5596. To install an update with the same signing key and preserve the account, pass `-ApkPath` followed by the APK path. The launcher expects an existing device and reports its registration path if it cannot find one. Offline validation runs without the emulator. [Emulator launcher](../tools/start_test_emulator.ps1)
+
+For playback timing tests, set `hw.audioOutput=yes` in the AVD's `config.ini` and start the AVD from a stopped state. This lets Android use the host audio output clock. Keep `hw.audioInput=no` if the test only needs playback. On hosts with a compatible GPU, set `hw.gpu.mode=host` for hardware-accelerated graphics. The launcher uses SwiftShader by default.
 
 ## Credits and license
 

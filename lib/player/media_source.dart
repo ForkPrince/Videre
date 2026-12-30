@@ -10,6 +10,46 @@ bool sameMediaOrigin(Uri left, Uri right) =>
     left.host.toLowerCase() == right.host.toLowerCase() &&
     left.port == right.port;
 
+bool isMediaSliceParameter(String name) => const {
+      'range',
+      'sq',
+      'segment',
+      'segment_index',
+      'start',
+      'end',
+    }.contains(name.toLowerCase());
+
+final _rawMimePair = RegExp(r'/mime/(\w+)/(\w+)');
+
+Map<String, List<String>>? mediaPlaybackParameters(Uri? uri,
+    {bool includePlaybackPath = false}) {
+  if (uri == null) return null;
+  try {
+    final query = uri.queryParametersAll;
+    if (!includePlaybackPath || !uri.pathSegments.contains('videoplayback')) {
+      return query;
+    }
+    // Invidious also accepts /videoplayback/key/value. It pairs a raw
+    // mime/audio/mp4 as one value, just like mime/audio%2Fmp4.
+    final path = uri.path.replaceAllMapped(
+        _rawMimePair, (match) => '/mime/${match[1]}%2F${match[2]}');
+    final fields = path.split('/').map(Uri.decodeComponent).toList();
+    final start = fields.indexOf('videoplayback') + 1;
+    if (start == 0 || start >= fields.length) return query;
+    final parameters =
+        query.map((key, values) => MapEntry(key, values.toList()));
+    for (int index = start; index < fields.length; index += 2) {
+      final key = fields[index];
+      parameters
+          .putIfAbsent(key, () => [])
+          .add(index + 1 < fields.length ? fields[index + 1] : '');
+    }
+    return parameters;
+  } on FormatException {
+    return null;
+  }
+}
+
 String? parseMediaUrl(String? value) {
   final url = value?.trim();
   final uri = url == null ? null : Uri.tryParse(url);
@@ -32,6 +72,64 @@ String? validatedMediaUrl(String? value, Server server) {
   return null;
 }
 
+/// Resolves an instance's relative media reference without parsing its signed
+/// query into a map. Relative references cannot select an authority, an account
+/// endpoint or a different installation sharing the same reverse proxy.
+String? resolveMediaReference(String? value, Server server) {
+  final raw = value?.trim();
+  if (raw == null || raw.isEmpty || raw.contains(r'\')) return null;
+  final ref = Uri.tryParse(raw);
+  if (ref == null) return null;
+  if (ref.hasScheme) {
+    final url = parseMediaUrl(raw);
+    try {
+      return url != null && !isMediaCompanionAccountRoute(ref) ? url : null;
+    } on FormatException {
+      return null;
+    }
+  }
+  final base = Uri.tryParse(server.url);
+  if (base == null ||
+      !const {'http', 'https'}.contains(base.scheme) ||
+      base.host.isEmpty ||
+      base.userInfo.isNotEmpty ||
+      base.hasQuery ||
+      base.hasFragment ||
+      isOfficialYoutubeHost(base.host) ||
+      ref.hasAuthority ||
+      ref.hasFragment ||
+      ref.path.isEmpty) {
+    return null;
+  }
+  // Validate the original path before Uri normalizes dot segments. Restrict
+  // new relative openings to Invidious playback endpoints.
+  final query = raw.indexOf('?');
+  final path = query < 0 ? raw : raw.substring(0, query);
+  final prefix = base.path.replaceFirst(RegExp(r'/+$'), '');
+  final fullPath = path.startsWith('/') ? path : '$prefix/$path';
+  if (!fullPath.startsWith('$prefix/')) return null;
+  final endpoint = fullPath.substring(prefix.length);
+  if (endpoint != '/videoplayback' &&
+      !endpoint.startsWith('/videoplayback/') &&
+      !endpoint.startsWith('/api/manifest/')) {
+    return null;
+  }
+  try {
+    final decoded = Uri.decodeComponent(fullPath);
+    if (RegExp(r'[\x00-\x1f\x7f\\]').hasMatch(decoded) ||
+        RegExp(r'%(?:2e|2f|5c|25)', caseSensitive: false).hasMatch(decoded) ||
+        decoded.split('/').any((part) => part == '.' || part == '..') ||
+        isMediaCompanionAccountRoute(Uri(path: decoded))) {
+      return null;
+    }
+  } on FormatException {
+    return null;
+  } on ArgumentError {
+    return null;
+  }
+  return '${base.origin}$fullPath${query < 0 ? '' : raw.substring(query)}';
+}
+
 /// Alternate recordings use progressive audio on the selected instance only.
 /// A companion grant or a rewrite of a Googlevideo URL cannot admit a match.
 String? alternateMusicAudioUrl(String candidate, Server server) {
@@ -51,19 +149,8 @@ String? alternateMusicAudioUrl(String candidate, Server server) {
       reference.hasFragment) {
     return null;
   }
-  // Invidious may return a relative URL with a signed query. Preserve the
-  // original spelling and order of its query parameters.
-  final String url;
-  if (reference.hasScheme) {
-    url = raw;
-  } else {
-    final query = raw.indexOf('?');
-    final directory = base.replace(
-        path: base.path.endsWith('/') ? base.path : '${base.path}/');
-    url = query < 0
-        ? directory.resolveUri(reference).toString()
-        : '${directory.resolve(raw.substring(0, query))}${raw.substring(query)}';
-  }
+  final url = resolveMediaReference(raw, server);
+  if (url == null) return null;
   // The onion API can advertise its own public media path. Keep the signed
   // path and query but send the request only to the chosen onion account.
   final admitted = validatedMediaUrl(
@@ -99,7 +186,7 @@ String? validatedPlaybackMediaUrl(String? value, Server server) {
 
 String? proxiedPlaybackMediaUrl(String? value, Server server,
     {bool adaptive = false, void Function()? onBlockedMediaOrigin}) {
-  final url = parseMediaUrl(value);
+  final url = resolveMediaReference(value, server);
   if (url == null) return null;
   final native = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   final target = Uri.parse(url);

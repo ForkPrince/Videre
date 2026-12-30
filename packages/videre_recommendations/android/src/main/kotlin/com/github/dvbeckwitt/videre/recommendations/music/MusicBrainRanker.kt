@@ -14,6 +14,8 @@ data class MusicRankInput(
     val trackId: String,
     val artistKey: String,
     val genre: String? = null,
+    val interestBoost: Double = 0.0,
+    val actionAdjustment: Double = 0.0,
 )
 
 /** Per-surface term weights. Surfaces not listed fall through to the balanced default. */
@@ -115,10 +117,10 @@ internal object MusicBrainRanker {
         nowMs: Long,
     ): Boolean {
         val ts = brain.dislikedArtists[artistKey] ?: return false
-        return nowMs - ts < MusicBrainParams.DISLIKE_COOLDOWN_MS
+        return nowMs - ts in 0 until MusicBrainParams.DISLIKE_COOLDOWN_MS
     }
 
-    // Videre adaptation: expose the unchanged upstream score for truthful diagnostics.
+    // Expose the same pre-diversity score for ranking and explanations.
     internal fun scoreCandidate(
         brain: MusicBrain,
         input: MusicRankInput,
@@ -131,7 +133,7 @@ internal object MusicBrainRanker {
         val fam = brain.artistAffinity[artist]?.score ?: 0.0
         val act = squash(baseLevelActivation(brain, input.trackId, nowMs))
         val rot = (brain.recentRotation[artist] ?: 0.0).coerceIn(0.0, 1.0)
-        val prox = (input.genre?.let { brain.genreAffinity[it] } ?: 0.0).coerceIn(0.0, 1.0)
+        val prox = input.genre?.let { genreAffinity(brain, it, nowMs) } ?: 0.0
         val cooc = coocScore(brain, artist, anchors)
         val ctx = contextScore(brain, bucket, input.genre)
         val novel = if (artist.isEmpty() || artist in brain.seenArtists) 0.0 else 1.0
@@ -139,8 +141,11 @@ internal object MusicBrainRanker {
 
         val base = w.fam * fam + w.act * act + w.rot * rot + w.prox * prox + w.cooc * cooc + w.ctx * ctx + discovery
         val cooldown = if (isInDislikeCooldown(brain, artist, nowMs)) MusicBrainParams.DISLIKE_COOLDOWN_MULTIPLIER else 1.0
-        return base * cooldown
+        return (base + input.interestBoost + input.actionAdjustment) * cooldown
     }
+
+    internal fun genreAffinity(brain: MusicBrain, genre: String, nowMs: Long): Double =
+        maxOf(brain.genreAffinity[genre] ?: 0.0, brain.actions.genreAffinity(genre, nowMs))
 
     fun surfaceTargetNovelty(
         surface: String,
@@ -172,9 +177,10 @@ internal object MusicBrainRanker {
         brain: MusicBrain,
         input: MusicRankInput,
         anchors: List<String>,
+        nowMs: Long,
     ): Boolean =
-        coocScore(brain, input.artistKey, anchors) > 0.0 ||
-            (input.genre?.let { brain.genreAffinity[it] } ?: 0.0) > MusicBrainParams.ADJACENT_GENRE_THRESHOLD
+        input.interestBoost > 0.0 || input.actionAdjustment > 0.0 || coocScore(brain, input.artistKey, anchors) > 0.0 ||
+            (input.genre?.let { genreAffinity(brain, it, nowMs) } ?: 0.0) > MusicBrainParams.ADJACENT_GENRE_THRESHOLD
 
     /**
      * The full pipeline: score → hard-drop blocked → sink dislike-cooldowns to the
@@ -202,7 +208,7 @@ internal object MusicBrainRanker {
 
         val target = surfaceTargetNovelty(surface, brain.discoveryAppetite)
         val novel = primary.filter { inputs[it].artistKey.isNotEmpty() && inputs[it].artistKey !in brain.seenArtists }.toSet()
-        val adjacent = primary.filter { it in novel && isTasteAdjacent(brain, inputs[it], anchors) }.toSet()
+        val adjacent = primary.filter { it in novel && isTasteAdjacent(brain, inputs[it], anchors, nowMs) }.toSet()
         val composed = composeToRatio(primary, novel, adjacent, target)
 
         val maxRun =
@@ -211,7 +217,8 @@ internal object MusicBrainRanker {
             } else {
                 MusicBrainParams.MAX_CONSECUTIVE_ARTIST
             }
-        return spreadArtists(composed + suppressed, inputs, maxRun)
+        val ranked = spreadArtists(composed, inputs, maxRun)
+        return if (suppressed.isEmpty()) ranked else ranked + spreadArtists(suppressed, inputs, maxRun)
     }
 
     /** Interleave familiar and novel picks toward the target ratio, adjacent novelty first. */
@@ -281,8 +288,8 @@ internal object MusicBrainRanker {
 
     /**
      * On Repeat: tracks ordered by raw ACT-R activation. Zero network — the caller
-     * resolves display data from [MusicBrain.trackMeta]. Blocked artists are skipped;
-     * a track with no meta is kept (it just cannot be attributed).
+     * resolves display data from [MusicBrain.trackMeta]. Skip blocked artists and
+     * artists in cooldown, but keep tracks without known artist metadata.
      */
     fun heavyRotation(
         brain: MusicBrain,
@@ -293,7 +300,8 @@ internal object MusicBrainRanker {
             .asSequence()
             .filter { trackId ->
                 val meta = brain.trackMeta[trackId]
-                meta == null || !brain.isArtistBlocked(meta.artistKey)
+                meta == null ||
+                    (!brain.isArtistBlocked(meta.artistKey) && !isInDislikeCooldown(brain, meta.artistKey, nowMs))
             }.map { it to baseLevelActivation(brain, it, nowMs) }
             .filter { it.second > 0.0 }
             .sortedByDescending { it.second }

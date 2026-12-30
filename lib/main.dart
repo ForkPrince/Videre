@@ -1,5 +1,6 @@
 import 'package:clipious/utils/motion.dart';
 import 'package:clipious/app/views/components/session_focus_guard.dart';
+import 'package:clipious/app/views/components/startup_storage.dart';
 import 'package:clipious/utils/motion_binding.dart';
 import 'dart:async';
 import 'dart:io';
@@ -8,6 +9,7 @@ import 'music/services/music_prefetch_network_policy.dart';
 import 'music/views/screens/music.dart';
 import 'content_filter/community_filter.dart';
 import 'network/network_proxy.dart';
+import 'playback_sync/playback_sync.dart';
 import 'package:videre_recommendations/videre_recommendations.dart';
 import 'package:clipious/utils/upstream_licenses.dart';
 
@@ -27,27 +29,31 @@ import 'package:clipious/downloads/states/download_manager.dart';
 import 'package:clipious/downloads/views/components/download_host_approval.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/http_overrides.dart';
+import 'package:clipious/home/views/components/home_feed_warm_host.dart';
 import 'package:clipious/media_handler.dart';
 import 'package:clipious/music/views/components/music_library_actions.dart';
 import 'package:clipious/notifications/notifications.dart';
 import 'package:clipious/player/linux_video_player.dart';
+import 'package:clipious/player/android_audio_service.dart';
 import 'package:clipious/player/models/media_event.dart';
 import 'package:clipious/player/states/player.dart';
+import 'package:clipious/player/views/components/music_skip_notice.dart';
 import 'package:clipious/podcasts/services/podcast_downloads.dart';
 import 'package:clipious/podcasts/services/podcast_background_refresh.dart';
 import 'package:clipious/router.dart';
 import 'package:clipious/settings/states/settings.dart';
+import 'package:clipious/settings/views/components/app_updates.dart';
 import 'package:clipious/utils.dart';
 import 'package:clipious/utils/desktop_window.dart';
 import 'package:clipious/utils/views/components/auto_hide_mouse.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/workmanager.dart';
+import 'package:clipious/downloads/services/offline_discovery_refresh.dart';
 import 'package:logging/logging.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:just_audio_media_kit/just_audio_media_kit.dart';
 
 import 'settings/models/db/app_logs.dart';
-import 'settings/models/db/server.dart';
 import 'settings/models/db/settings.dart';
 import 'settings/models/theme_palette.dart';
 import 'feedback/views/feedback_screenshot.dart';
@@ -90,13 +96,15 @@ late MediaHandler mediaHandler;
 final Logger log = Logger('main');
 
 Future<void> main() async {
+  var databaseReady = false;
   Logger.root.level =
       kDebugMode ? Level.FINEST : Level.INFO; // defaults to Level.INFO
   Logger.root.onRecord.listen((record) async {
     debugPrint(
         '[${record.level.name}] [${record.loggerName}] ${record.message}');
     // we don't want debug
-    if (record.level == Level.INFO || record.level == Level.SEVERE) {
+    if (databaseReady &&
+        (record.level == Level.INFO || record.level == Level.SEVERE)) {
       await db.insertLogs(AppLog(
           logger: record.loggerName,
           level: record.level.name,
@@ -109,6 +117,7 @@ Future<void> main() async {
   HttpOverrides.global = MyHttpOverrides();
 
   VidereWidgetsBinding();
+  if (Platform.isAndroid) AndroidAudioService.install();
   if (isLinuxDesktop) {
     // just_audio and river_player have no native Linux implementations;
     // media_kit (libmpv) provides both.
@@ -122,32 +131,38 @@ Future<void> main() async {
   VidereRecommendations.registerLicenses();
   registerUpstreamUiLicenses();
 
-  packageInfo = await PackageInfo.fromPlatform();
-
-  // FlutterNativeSplash.preserve(widgetsBinding: widgetsBinding);
-  db = await SembastSqfDb.create();
-  await fileDb.syncWithDb();
-  await NetworkProxy.instance.initialize();
+  final startup = await prepareStartupSession(
+    prepareStorage: () async {
+      packageInfo ??= await PackageInfo.fromPlatform();
+      if (!databaseReady) {
+        db = await SembastSqfDb.create();
+        databaseReady = true;
+      }
+      await fileDb.syncOnStartup();
+      await NetworkProxy.instance.initialize();
+    },
+    selectServer: () => db.getCurrentlySelectedServer(),
+    detectTelevision: isDeviceTv,
+  );
+  PlaybackSync.start(db);
   unawaited(communityFilters.reloadForProfile());
 
-  Server? selectedServer;
-  try {
-    selectedServer = await db.getCurrentlySelectedServer();
-  } catch (_) {
-    // The ordinary welcome flow also handles profiles with no server.
-  }
+  final selectedServer = startup.server;
   final hasServer = selectedServer != null;
-  final hasActivity = await MediaHandler.hasMediaActivity();
-  if (hasServer && hasActivity) {
-    await service.validateCurrentSessionSafely();
-    selectedServer = await db.getCurrentlySelectedServer();
-  }
-  // Resolve the interface before constructing its route table.
-  isTv = await isDeviceTv();
+  isTv = startup.television;
   appRouter = AppRouter(
       hasServer: hasServer,
       restoredLibrary:
           db.getSettings(restoredLibrarySettingName)?.value == 'true');
+
+  late final SettingsCubit settings;
+  AppLocalizations notificationLocale() =>
+      lookupAppLocalizations(parseSavedLocale(settings.state.locale) ??
+          basicLocaleListResolution(
+              WidgetsBinding.instance.platformDispatcher.locales,
+              AppLocalizations.supportedLocales));
+  void startNotifications() =>
+      unawaited(initializeNotifications(notificationLocale()));
 
   // Start the shared controller with the engine. Android can ask the media
   // session to play while there is no Activity to build the provider tree.
@@ -156,17 +171,12 @@ Future<void> main() async {
       onResume: () {
     unawaited(communityFilters.refreshIfStale());
     unawaited(reloadPodcastSubscriptions());
+    startNotifications();
   });
-  final settings = SettingsCubit(SettingsState.init(), app);
-  AppLocalizations notificationLocale() =>
-      lookupAppLocalizations(parseSavedLocale(settings.state.locale) ??
-          basicLocaleListResolution(
-              WidgetsBinding.instance.platformDispatcher.locales,
-              AppLocalizations.supportedLocales));
-  await initializeNotifications(notificationLocale());
+  settings = SettingsCubit(SettingsState.init(), app);
   final player = PlayerCubit(PlayerState.init(null), settings,
       ownAudioDecoder:
-          !kIsWeb && defaultTargetPlatform == TargetPlatform.android && !isTv);
+          !kIsWeb && defaultTargetPlatform == TargetPlatform.android);
   final downloads = DownloadManagerCubit(const DownloadManagerState(), player,
       musicPrefetchPolicy: MusicPrefetchNetworkPolicy.instance,
       requestDownloadHostApproval: (origin, cancelled) async {
@@ -181,13 +191,15 @@ Future<void> main() async {
     }
     return showDownloadHostApproval(context, origin, cancelled: cancelled);
   });
+  unawaited(startOfflineDiscoveryRefresh(downloads));
   final downloadNotifications =
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android
           ? DownloadNotifications.android(notificationLocale)
           : null;
   if (downloadNotifications != null) {
     void syncDownloadNotifications(DownloadManagerState state) {
-      if (!app.isClosed &&
+      if (notificationChannelsReady.value &&
+          !app.isClosed &&
           !app.state.globalLoading &&
           !app.state.sessionRecoveryRequired &&
           app.state.profileId == db.profileId) {
@@ -195,21 +207,20 @@ Future<void> main() async {
       }
     }
 
-    syncDownloadNotifications(downloads.state);
+    notificationChannelsReady
+        .addListener(() => syncDownloadNotifications(downloads.state));
     downloads.stream.listen(syncDownloadNotifications);
     app.stream.listen((_) => syncDownloadNotifications(downloads.state));
     NotificationController.onDownloadRetry =
         downloads.retryDownloadFromNotification;
   }
 
+  app.scheduleStartupSessionCheck();
   WidgetsBinding.instance.addPostFrameCallback((_) {
     unawaited(configureBackgroundService(settings));
     unawaited(startPodcastBackgroundRefresh());
     unawaited(
         DesktopWindow.setTitleBarVisible(!settings.state.hideDesktopTitleBar));
-    if (!hasActivity && hasServer) {
-      unawaited(service.validateCurrentSessionSafely());
-    }
     unawaited(_setHighRefreshRate());
   });
   runApp(VidereFeedbackHost(
@@ -220,6 +231,8 @@ Future<void> main() async {
       BlocProvider.value(value: downloads),
     ], child: MyApp(downloadNotifications: downloadNotifications)),
   ));
+  // Notification services can wait on native replies while the app opens.
+  startNotifications();
 }
 
 Future<void> _setHighRefreshRate() async {
@@ -345,9 +358,9 @@ class _MyAppState extends State<MyApp> {
       }
     };
     app.beforeAccountSwitch = () async {
+      await downloads.pauseForProfileSwitch();
       await widget.downloadNotifications?.clear();
       await PodcastDownloads.forProfile(db, db.profileId).cancelAll();
-      await downloads.pauseForProfileSwitch();
       await player.prepareForProfileSwitch();
       if (!isLinuxDesktop) {
         await AwesomeNotifications().dismissAllNotifications();
@@ -403,6 +416,8 @@ class _MyAppState extends State<MyApp> {
               .select((SettingsCubit value) => value.state.motionPreference);
           final musicScreenPrivacy = context
               .select((SettingsCubit value) => value.state.musicScreenPrivacy);
+          final checkUpdates = context
+              .select((SettingsCubit value) => value.state.appUpdateChecks);
           ThemeMode themeMode =
               context.select((SettingsCubit value) => value.state.themeMode);
 
@@ -475,7 +490,17 @@ class _MyAppState extends State<MyApp> {
                                     enabled: musicScreenPrivacy,
                                     child: KeyedSubtree(
                                         key: ValueKey(state.routeRevision),
-                                        child: child!)))),
+                                        child:
+                                            HomeFeedWarmHost(child: child!))))),
+                        if (!state.globalLoading &&
+                            !state.sessionRecoveryRequired)
+                          const MusicSkipNotice(),
+                        if (checkUpdates &&
+                            !state.globalLoading &&
+                            !state.sessionRecoveryRequired)
+                          IdleAppUpdateCheck(
+                              key: ValueKey(
+                                  (state.profileId, state.sessionRevision))),
                         if (state.sessionRecoveryRequired)
                           Positioned.fill(
                             child: Material(

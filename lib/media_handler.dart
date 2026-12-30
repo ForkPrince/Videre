@@ -25,15 +25,6 @@ class MediaHandler extends BaseAudioHandler with SeekHandler {
   static const _systemRecentRoot = 'system-resume-recent';
   Future<void>? _androidResume;
 
-  static Future<bool> hasMediaActivity() async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return true;
-    try {
-      return await _carChannel.invokeMethod<bool>('hasMediaActivity') ?? true;
-    } on MissingPluginException {
-      return true;
-    }
-  }
-
   static final _log = Logger('MediaHandler');
   static const _firstCarId = 1000000000;
   static int _nextCarId = _firstCarId;
@@ -405,22 +396,27 @@ class MediaHandler extends BaseAudioHandler with SeekHandler {
   int? carQueueItemId(String? occurrence) =>
       _carQueueReady ? _carIds[occurrence] : null;
 
-  /// Retire the previous person's native session without the closing animation.
+  /// Retire the native session without waiting for a closing animation.
   Future<void> clearSession() async {
     refreshCarBrowser(force: true);
-    playbackState.add(PlaybackState());
+    final idle = PlaybackState();
+    final previous = mediaItem.value;
+    playbackState.add(idle);
     clearCarQueue();
     queue.add(const <MediaItem>[]);
     queueTitle.add('');
-    await playbackState.firstWhere(
-        (state) => state.processingState == AudioProcessingState.idle);
+    await playbackState.first;
+    if (!identical(playbackState.value, idle) ||
+        !identical(mediaItem.value, previous)) {
+      return;
+    }
     // audio_service ignores null metadata at the native boundary. Send an
     // empty item while idle to clear Android's retained title and artwork and
     // invalidate any pending artwork fetch from the previous person.
     const empty = MediaItem(id: '', title: '', artist: '');
     mediaItem.add(empty);
-    await mediaItem.firstWhere((item) => identical(item, empty));
-    mediaItem.add(null);
+    await mediaItem.first;
+    if (identical(mediaItem.value, empty)) mediaItem.add(null);
   }
 
   // mix in default seek callback implementations
@@ -502,12 +498,13 @@ class MediaHandler extends BaseAudioHandler with SeekHandler {
     if (podcast != null) {
       await podcast.stop();
     } else {
-      await controller.stopFromAndroidTransport();
+      await PlayerCubit.stopMediaSession(this, taskRemoved: false);
     }
   }
 
   @override
-  Future<void> onTaskRemoved() => PlayerCubit.stopForTaskRemoval(this);
+  Future<void> onTaskRemoved() =>
+      PlayerCubit.stopMediaSession(this, taskRemoved: true);
 
   @override
   Future<dynamic> customAction(String name,
@@ -584,6 +581,14 @@ class MediaHandler extends BaseAudioHandler with SeekHandler {
       }
     }
   }
+
+  @override
+  Future<void> setRepeatMode(AudioServiceRepeatMode mode) async =>
+      PlayerCubit.mediaQueueOwner(this)?.setMediaRepeatMode(mode);
+
+  @override
+  Future<void> setShuffleMode(AudioServiceShuffleMode mode) async =>
+      PlayerCubit.mediaQueueOwner(this)?.setMediaShuffleMode(mode);
 
   @override
   Future<void> setSpeed(double speed) async {

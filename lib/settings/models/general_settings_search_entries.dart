@@ -1,12 +1,19 @@
+import 'package:flutter/foundation.dart';
+
 import 'package:clipious/content_filter/community_filter.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
+import 'package:clipious/settings/models/db/settings.dart'
+    show hideSuggestedVideosSettingName;
 import 'package:clipious/settings/models/search_history_control.dart';
 import 'package:clipious/settings/models/settings_search_entry.dart';
+import 'package:clipious/settings/views/screens/app_updates.dart';
 import 'package:clipious/settings/views/components/community_filter_choice.dart';
+import 'package:clipious/settings/views/components/video_preload_setting.dart';
 import 'package:clipious/settings/views/screens/browsing.dart';
 import 'package:clipious/settings/views/screens/community_filter_settings.dart';
 import 'package:clipious/settings/views/screens/instances.dart';
 import 'package:clipious/settings/views/screens/network_proxy.dart';
+import 'package:clipious/settings/views/screens/playback_sync_settings.dart';
 import 'package:clipious/settings/views/screens/search_history_settings.dart';
 import 'package:clipious/settings/views/screens/sponsor_block_settings.dart';
 import 'package:clipious/settings/views/screens/video_left_hold.dart';
@@ -19,6 +26,37 @@ List<SettingsSearchEntry> generalSettingsSearchEntries(
   required bool television,
 }) {
   return [
+    SettingsSearchEntry(
+      id: 'app-updates',
+      title: locals.appUpdates,
+      category: locals.settings,
+      description: locals.appUpdatesSummary,
+      keywords: [
+        locals.appUpdatesAutomatic,
+        locals.version,
+        locals.releaseNotes
+      ],
+      destination: (_, focusNode) =>
+          AppUpdatesScreen(television: television, focusNode: focusNode),
+    ),
+    SettingsSearchEntry(
+      id: hideSuggestedVideosSettingName,
+      title: locals.hideSuggestedVideos,
+      category: locals.browsing,
+      description: television
+          ? locals.hideSuggestedVideosTvDescription
+          : locals.hideSuggestedVideosDescription,
+      keywords: [
+        locals.recommended,
+        locals.distractionFreeMode,
+        locals.addRecommendedToQueue,
+        'Watch',
+        'recommendations',
+        'suggestions',
+      ],
+      destination: (_, focusNode) =>
+          WatchSuggestionsSetting(focusNode: focusNode, television: television),
+    ),
     if (!television)
       SettingsSearchEntry(
         id: 'refresh-on-active-tab-tap',
@@ -41,6 +79,18 @@ List<SettingsSearchEntry> generalSettingsSearchEntries(
         ],
         destination: (_, focusNode) =>
             BrowsingSettingsScreen.subscriptionGroups(focusNode),
+      ),
+    if (!television &&
+        !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android)
+      SettingsSearchEntry(
+        id: 'video-paused-preload-setting',
+        title: locals.preloadPausedVideoSetting,
+        category: locals.videoPlayer,
+        description: locals.preloadPausedVideoHelp,
+        keywords: [locals.preloadPausedVideoPrerequisites],
+        destination: (_, focusNode) =>
+            VideoPreloadSetting.searchPage(focusNode),
       ),
     if (!television)
       SettingsSearchEntry(
@@ -77,6 +127,18 @@ List<SettingsSearchEntry> generalSettingsSearchEntries(
         locals.playbackBackupInstanceBest,
       ],
       destination: (_, __) => InstancesScreen(television: television),
+    ),
+    SettingsSearchEntry(
+      id: 'sync-playback-position',
+      title: locals.playbackSyncTitle,
+      category: locals.profiles,
+      description: locals.playbackSyncSetupHelp,
+      keywords: [
+        locals.playbackSyncUrl,
+        locals.playbackSyncJoin,
+        locals.playbackSyncPairDevice
+      ],
+      destination: PlaybackSyncSettings.fromSearch,
     ),
     SettingsSearchEntry(
       id: 'instances-playback-recovery',

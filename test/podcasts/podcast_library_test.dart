@@ -7,6 +7,8 @@ import 'package:clipious/podcasts/services/podcast_library_service.dart';
 import 'package:clipious/settings/models/db/settings.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:sembast/sembast_memory.dart';
 
 class _Feeds extends PodcastFeedService {
@@ -198,6 +200,39 @@ void main() {
     expect(other.feeds.single.feedUrl, 'https://other.example/rss');
   });
 
+  test('refresh bookkeeping reuses validated episodes until a feed changes',
+      () async {
+    final items = List.generate(
+        500,
+        (index) =>
+            '<item><guid>$index</guid><enclosure type="audio/mpeg" url="/$index.mp3"/></item>');
+    source.response = (link) async => PodcastFeedParser.parse(
+        '<rss><channel><title>Show</title>${items.join()}</channel></rss>',
+        feedUrl: Uri.parse(link));
+    final original = await library.subscribe(url);
+    var episodes = library.feeds.single.episodes.toSet();
+    expect(episodes, hasLength(500));
+    final recreated = <int>[];
+    void readLibrary() {
+      final current = library.feeds.single.episodes;
+      recreated
+          .add(current.where((episode) => !episodes.contains(episode)).length);
+      episodes = current.toSet();
+    }
+
+    library.changes.addListener(readLibrary);
+    source.response = (_) async => throw const FormatException('Offline');
+    await expectLater(library.refresh(original.id), throwsFormatException);
+    await library.setRefreshInterval(original.id, 0);
+    library.changes.removeListener(readLibrary);
+    expect(recreated, [0, 0, 0]);
+    expect(library.feeds.single.refreshIntervalMinutes, 0);
+
+    source.response = null;
+    await library.refresh(original.id);
+    expect(library.feeds.single.episodes.single.title, 'Episode');
+  });
+
   test(
       'feed errors preserve cached metadata and rejected writes do not poison later work',
       () async {
@@ -216,6 +251,42 @@ void main() {
     source.response = null;
     await library.subscribe('https://second.example/rss');
     expect(library.feeds, hasLength(2));
+  });
+
+  test(
+      'an incomplete publisher response keeps cached podcast episodes until recovery',
+      () async {
+    String item(String title, String media) =>
+        '<item><title>$title</title><guid>episode</guid>'
+        '<enclosure type="audio/mpeg" url="$media"/></item>';
+    var entries = item('Available offline', 'audio.mp3');
+    final publisher = PodcastFeedService(
+        createClient: () => MockClient((request) async => http.Response(
+            '<rss><channel><title>Show</title>$entries</channel></rss>', 200,
+            request: request)));
+    final saved = PodcastLibraryService.forProfile(database, database.profileId,
+        feedService: publisher, clock: () => now);
+    final original = await saved.subscribe(url);
+    final id = original.episodes.single.id;
+    now = now.add(const Duration(hours: 1));
+    entries = item('Unavailable link', '');
+    await expectLater(saved.refreshIfDue(original.id), throwsFormatException);
+    final retained = saved.feeds.single;
+    expect(retained.updatedAt, original.updatedAt);
+    expect(retained.refreshFailures, 1);
+    expect(saved.episodesByMediaType(video: false).single.episode.title,
+        'Available offline');
+    entries = item('Invalid link', 'https:///audio.mp3');
+    await expectLater(saved.refresh(original.id), throwsFormatException);
+    expect(saved.feeds.single.episodes.single.id, id);
+    expect(saved.feeds.single.refreshFailures, 2);
+    entries = item('Recovered episode', 'updated.mp3');
+    final recovered = await saved.refresh(original.id);
+    expect(recovered.episodes.single.id, id);
+    expect(recovered.episodes.single.title, 'Recovered episode');
+    expect(recovered.refreshFailures, 0);
+    entries = '';
+    expect((await saved.refresh(original.id)).episodes, isEmpty);
   });
 
   test(

@@ -1,9 +1,10 @@
+import 'package:clipious/search/views/components/voice_search_field.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../../../l10n/generated/app_localizations.dart';
 import '../../../main.dart' show isTv;
-import '../../../utils.dart' show selectKeys;
+import '../../../utils.dart' show selectKeyShortcuts;
 import '../../models/local_music_album.dart';
 import '../../models/local_music_album_editions.dart';
 import '../../services/local_music_library.dart';
@@ -20,10 +21,7 @@ Future<String?> showLocalMusicAlbumEditions(
       useRootNavigator: false,
       barrierDismissible: false,
       builder: (context) => Shortcuts(
-        shortcuts: {
-          for (final key in selectKeys)
-            SingleActivator(key): const ActivateIntent(),
-        },
+        shortcuts: selectKeyShortcuts,
         child: _AlbumEditionsDialog(
           library: library,
           anchorKey: anchorKey,
@@ -59,7 +57,13 @@ class _AlbumEditionsDialogState extends State<_AlbumEditionsDialog> {
   bool _adding = false;
   bool _saving = false;
   bool _saveFailed = false;
-  String _query = '';
+  final _query = ValueNotifier('');
+
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
+  }
 
   bool get _dirty =>
       !listEquals(_keys, _originalKeys) || _preferred != _originalPreference;
@@ -200,7 +204,7 @@ class _AlbumEditionsDialogState extends State<_AlbumEditionsDialog> {
                 onPressed: _saving
                     ? null
                     : () => setState(() {
-                          _query = '';
+                          _query.value = '';
                           _adding = true;
                         }),
                 icon: const Icon(Icons.add),
@@ -262,47 +266,63 @@ class _AlbumEditionsDialogState extends State<_AlbumEditionsDialog> {
 
   Widget _buildPicker(
       AppLocalizations locals, List<LocalMusicAlbum> candidates) {
-    final entries = [
-      for (final album in candidates)
-        (
-          album: album,
-          details: localMusicAlbumDetails(locals, widget.library, album,
-              includeLocation: true),
-        ),
-    ]
-        .where((entry) => '${entry.album.title} ${entry.details}'
-            .toLowerCase()
-            .contains(_query))
-        .toList();
+    final entries = candidates.map((album) {
+      final details = localMusicAlbumDetails(locals, widget.library, album,
+          includeLocation: true);
+      return (
+        album: album,
+        details: details,
+        search: '${album.title} $details'.toLowerCase()
+      );
+    }).toList();
     return Column(mainAxisSize: MainAxisSize.min, children: [
-      TextField(
+      VoiceSearchField(
         decoration: InputDecoration(
           labelText: locals.localMusicFindEdition,
           prefixIcon: const Icon(Icons.search),
         ),
-        onChanged: (value) =>
-            setState(() => _query = value.trim().toLowerCase()),
+        onChanged: (value) {
+          if (!widget.isCurrent()) {
+            setState(() {});
+            return;
+          }
+          _query.value = value.trim().toLowerCase();
+        },
       ),
       Flexible(
-        child: entries.isEmpty
-            ? ListTile(title: Text(locals.musicNoResults))
-            : ListView.builder(
-                shrinkWrap: true,
-                itemCount: entries.length,
-                itemBuilder: (context, index) {
-                  final entry = entries[index];
-                  return ListTile(
-                    key: ValueKey(entry.album.key),
-                    autofocus: isTv && index == 0,
-                    title: Text(entry.album.title),
-                    subtitle: Text(entry.details),
-                    onTap: () => setState(() {
+        child: ValueListenableBuilder<String>(
+          valueListenable: _query,
+          builder: (context, query, _) {
+            final matches = query.isEmpty
+                ? entries
+                : entries
+                    .where((entry) => entry.search.contains(query))
+                    .toList();
+            if (matches.isEmpty) {
+              return ListTile(title: Text(locals.musicNoResults));
+            }
+            return ListView.builder(
+              shrinkWrap: true,
+              itemCount: matches.length,
+              itemBuilder: (context, index) {
+                final entry = matches[index];
+                return ListTile(
+                  key: ValueKey(entry.album.key),
+                  autofocus: isTv && index == 0,
+                  title: Text(entry.album.title),
+                  subtitle: Text(entry.details),
+                  onTap: () {
+                    if (!widget.isCurrent()) return;
+                    setState(() {
                       _keys.add(entry.album.key);
                       _adding = false;
-                    }),
-                  );
-                },
-              ),
+                    });
+                  },
+                );
+              },
+            );
+          },
+        ),
       ),
     ]);
   }

@@ -11,6 +11,7 @@ import 'package:clipious/media_handler.dart';
 import 'package:clipious/music/models/device_playlist_track.dart';
 import 'package:clipious/music/models/music_alternate_upload.dart';
 import 'package:clipious/music/models/song_transition.dart';
+import 'package:clipious/music/services/invidious_music_catalog_service.dart';
 import 'package:clipious/music/services/local_music_library.dart';
 import 'package:clipious/music/services/music_catalog_service.dart';
 import 'package:clipious/music/services/music_playlist_versions.dart';
@@ -40,7 +41,6 @@ import 'package:clipious/videos/models/sponsor_segment_types.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/watch_video_selection.dart';
-import 'package:easy_debounce/easy_throttle.dart';
 import 'package:flutter_bloc/flutter_bloc.dart' show Change;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -51,6 +51,7 @@ import 'package:just_audio/just_audio.dart' show ProgressiveAudioSource;
 import '../test_app_cubit.dart';
 import '../test_player_cubit.dart';
 import '../test_settings_cubit.dart';
+import '../music/music_recommendation_playability_fixture.dart';
 
 class _MetadataService extends Service {
   final requests = <String>[];
@@ -216,10 +217,10 @@ void main() {
   ];
 
   setUp(() async {
-    EasyThrottle.cancel(skipToVideoThrottleName);
     previousService = service;
     service = metadata = _MetadataService();
     db = await SembastSqfDb.createInMemory();
+    usePlayableMusicFixtures(db);
     const server = Server(url: 'https://instance.example');
     await db.upsertServer(server);
     await db.useServer(server);
@@ -240,7 +241,6 @@ void main() {
   });
 
   tearDown(() async {
-    EasyThrottle.cancel(skipToVideoThrottleName);
     await player.close();
     await settings.close();
     await app.close();
@@ -260,6 +260,163 @@ void main() {
     final checkpoint =
         PlaylistProgressService.forProfile(db, db.profileId).get(reference)!;
     expect(checkpoint.resolve(player.state.videos)!.index, 1);
+  });
+
+  test('live mix keeps ten upcoming songs and saves only admitted entries',
+      () async {
+    final mix = PlaylistReference(
+        kind: PlaylistSourceKind.public,
+        playlistId: 'RDtestseed001',
+        profileId: db.profileId);
+    Video song(int index) {
+      final id = 'mixSong${index.toString().padLeft(4, '0')}';
+      return Video(
+          videoId: id,
+          title: id,
+          lengthSeconds: 100,
+          musicMetadata: MusicMetadata(title: id, artist: 'Artist'));
+    }
+
+    final original = [song(0), song(1)];
+    final more = [for (var index = 2; index < 13; index++) song(index)];
+    final cursors = <String>[];
+    final repeatedPage = Completer<List<Video>>();
+    final secondRequest = Completer<void>();
+    await player.playPlaylist(original,
+        reference: mix,
+        fromMusic: true,
+        audio: true,
+        startIndex: 1, continueMix: (tail, {required isCurrent}) async {
+      cursors.add(tail);
+      if (cursors.length == 1) {
+        return [
+          ...original,
+          more.first.copyWith(filterHide: true, videoId: song(99).videoId),
+          ...more,
+          more.last,
+        ];
+      }
+      secondRequest.complete();
+      return repeatedPage.future;
+    });
+
+    Future<void> hasTenAhead() async {
+      if (player.state.playQueue.length != 10) {
+        await player.stream
+            .firstWhere((snapshot) => snapshot.playQueue.length == 10)
+            .timeout(const Duration(seconds: 2));
+      }
+    }
+
+    await hasTenAhead();
+    expect(cursors, [original.last.videoId]);
+    expect(player.playlistComplete, isFalse);
+    expect(player.state.videos.map((video) => video.videoId),
+        [...original, ...more.take(10)].map((video) => video.videoId));
+    await PlaybackSessionPersistence.pendingWrites;
+    expect(player.savedSession?.playlistComplete, isTrue);
+    expect(player.savedSession?.videos.map((video) => video.videoId),
+        [...original, ...more.take(10)].map((video) => video.videoId));
+
+    await player.selectQueueOccurrence(player.state.playQueue.first);
+    await hasTenAhead();
+    expect(cursors, hasLength(1));
+    expect(player.state.videos.last.videoId, more.last.videoId);
+
+    await player.selectQueueOccurrence(player.state.playQueue.first);
+    await secondRequest.future.timeout(const Duration(seconds: 2));
+    expect(cursors, [original.last.videoId, more.last.videoId]);
+    final exhausted = Completer<void>();
+    void completed() {
+      if (player.playlistComplete && !exhausted.isCompleted) {
+        exhausted.complete();
+      }
+    }
+
+    player.playlistLoadingRevision.addListener(completed);
+    try {
+      repeatedPage.complete([more.last, ...original]);
+      await exhausted.future.timeout(const Duration(seconds: 2));
+    } finally {
+      player.playlistLoadingRevision.removeListener(completed);
+    }
+    expect(player.playlistComplete, isTrue);
+    expect(player.state.playQueue, hasLength(9));
+    await player.selectQueueOccurrence(player.state.playQueue.first);
+    await Future<void>.delayed(Duration.zero);
+    expect(cursors, hasLength(2));
+  });
+
+  test('live mix keeps its catalog account after playing on another instance',
+      () async {
+    const id = 'mixStart001';
+    const mixId = 'RD$id';
+    const choice = Server(id: 'chosen-instance', url: 'https://chosen.example');
+    final origin = await db.getCurrentlySelectedServer();
+    await db.upsertServer(choice);
+    final requests = <(String, String, String?)>[];
+    final client = MockClient((request) async {
+      final path = request.url.path;
+      final cursor = request.url.queryParameters['continuation'];
+      requests.add((request.url.origin, path, cursor));
+      final Object body = switch (path) {
+        '/api/v1/mixes/$mixId' => {
+            'mixId': mixId,
+            'title': 'Saved mix',
+            'videos': [
+              {'videoId': id, 'title': 'Listed mix song', 'isListed': true},
+              if (cursor == id)
+                for (var index = 0; index < 10; index++)
+                  {
+                    'videoId': 'mixFollow0$index',
+                    'title': 'Next mix song $index',
+                  },
+            ],
+          },
+        '/api/v1/videos/$id' => {
+            'videoId': id,
+            'title': 'Listed mix song',
+            'isListed': true,
+            'formatStreams': <Object>[],
+            'adaptiveFormats': <Object>[],
+          },
+        _ => <Object>[],
+      };
+      return http.Response(jsonEncode(body), 200,
+          request: request, headers: {'content-type': 'application/json'});
+    });
+    addTearDown(client.close);
+    service = Service(httpClient: client, wait: (_) async {});
+    final catalog = InvidiousMusicCatalogService(api: service);
+    final mix = await catalog.getPlaylist(mixId);
+    await player.playPlaylistOnInstance(
+        mix.tracks.map((track) => track.toVideo()).toList(), choice,
+        reference: PlaylistReference(
+            kind: PlaylistSourceKind.public,
+            playlistId: mixId,
+            profileId: db.profileId),
+        startIndex: 0,
+        expectedGeneration: player.playbackInstanceChoiceGeneration,
+        audio: true,
+        continueMix: mix.continueMix);
+
+    if (player.state.playQueue.length != 10) {
+      await player.stream
+          .firstWhere((state) => state.playQueue.length == 10)
+          .timeout(const Duration(seconds: 2));
+    }
+    expect(player.state.currentlyPlaying?.videoId, id);
+    expect(
+        requests.where((entry) =>
+            entry.$2 == '/api/v1/mixes/$mixId' ||
+            entry.$2 == '/api/v1/videos/$id'),
+        [
+          (origin.url, '/api/v1/mixes/$mixId', null),
+          (choice.url, '/api/v1/videos/$id', null),
+          (origin.url, '/api/v1/mixes/$mixId', id),
+        ]);
+    expect(player.state.videos.skip(1).map((video) => video.watchSource),
+        everyElement(WatchVideoAccount.fromServer(origin)));
   });
 
   test('a late playlist downgrade invalidates current and queued choices',
@@ -317,6 +474,46 @@ void main() {
         WatchVideoAccount.fromServer(origin));
   });
 
+  test(
+      'Other versions expires immediately when the playlist becomes restricted',
+      () async {
+    final origin = await db.getCurrentlySelectedServer();
+    const song = Video(
+        videoId: 'original001',
+        title: 'Song',
+        isListed: true,
+        lengthSeconds: 100,
+        musicMetadata: MusicMetadata(title: 'Song', artist: 'Performer'));
+    final loader = _Pages(
+        Playlist(
+            playlistId: reference.playlistId,
+            title: 'Playlist',
+            author: '',
+            videoCount: 1,
+            videos: [song]),
+        reference);
+    addTearDown(loader.controller.close);
+    await player.playPlaylist([song],
+        reference: reference,
+        playlistLoader: loader,
+        fromMusic: true,
+        audio: true);
+    final current = player.state.currentlyPlaying!;
+    expect(current.canRoutePublicly, isTrue);
+    expect(player.canBrowseMusicPerformances(current), isTrue);
+
+    // A policy change must stop the picker before the displayed row is rebound.
+    loader.restrictedOrigin = origin;
+    expect(player.canBrowseMusicPerformances(current), isFalse);
+    final version = song.copyWith(
+        videoId: 'version0001', playbackConnection: BackendPlayback(origin));
+    expect(
+        await player.playMusicPerformance(current, version,
+            occurrenceId: player.state.currentQueueId!),
+        isFalse);
+    expect(player.state.currentlyPlaying, current);
+  });
+
   for (final audio in [false, true]) {
     test(
         'a confirmed playlist member uses its activity primary and backup '
@@ -346,15 +543,22 @@ void main() {
       final source = await db.getCurrentlySelectedServer();
       const firstId = 'recording01';
       const nextId = 'recording02';
-      final requests = <(String, String, bool)>[];
+      const visibilityFields = 'videoId,isListed,title,paid,premium';
+      const musicPlaybackFields =
+          'videoId,title,isListed,paid,premium,isUpcoming,premiereTimestamp,'
+          'liveNow,lengthSeconds,dashUrl,hlsUrl,formatStreams,adaptiveFormats,'
+          'captions,storyboards,author,authorId,authorUrl,videoThumbnails,'
+          'isShort,chapters,musicMetadata,authorVerified,genre,viewCount,'
+          'published,description,authorThumbnails';
+      final requests = <(String, String, String?)>[];
       final client = MockClient((request) async {
         const headers = {'content-type': 'application/json'};
         if (!request.url.path.startsWith('/api/v1/videos/')) {
           return http.Response('[]', 200, headers: headers);
         }
         final id = request.url.pathSegments.last;
-        final proof = request.url.queryParameters.containsKey('fields');
-        requests.add((id, request.url.origin, proof));
+        final fields = request.url.queryParameters['fields'];
+        requests.add((id, request.url.origin, fields));
         if (id == nextId && request.url.origin == primary.url) {
           return http.Response('{"error":"Unavailable"}', 503,
               headers: headers, request: request);
@@ -365,6 +569,8 @@ void main() {
               'title': 'Public recording',
               'isListed': true,
               'lengthSeconds': 100,
+              if (!audio && fields != visibilityFields)
+                'hlsUrl': '${request.url.origin}/api/manifest/hls/id/$id',
               'formatStreams': <Object>[],
               'adaptiveFormats': <Object>[],
             }),
@@ -387,8 +593,8 @@ void main() {
       await player.playPlaylist(rows,
           reference: reference, audio: audio, fromMusic: audio);
       expect(requests, [
-        (firstId, source.url, true),
-        (firstId, primary.url, false),
+        (firstId, source.url, visibilityFields),
+        (firstId, primary.url, audio ? musicPlaybackFields : null),
       ]);
       expect(player.state.currentlyPlaying?.musicMetadata?.artist, 'Artist');
 
@@ -400,13 +606,78 @@ void main() {
       final state = await next;
       expect(state.currentlyPlaying?.videoId, nextId);
       expect(requests.where((entry) => entry.$1 == nextId).toSet().toList(), [
-        (nextId, source.url, true),
-        (nextId, primary.url, false),
-        (nextId, backup.url, false),
+        (nextId, source.url, visibilityFields),
+        (nextId, primary.url, audio ? musicPlaybackFields : null),
+        (nextId, backup.url, audio ? musicPlaybackFields : null),
       ]);
       expect(player.playlistReference, reference);
       expect(
           player.state.videos.map((video) => video.videoId), [firstId, nextId]);
+    });
+  }
+
+  for (final (primaryBody, backupBody) in [('', '{'), ('{', '')]) {
+    test(
+        'confirmed Watch playlist recovery skips invalid playback replies '
+        '(empty primary=${primaryBody.isEmpty})', () async {
+      const watch = Server(id: 'watch-route', url: 'https://watch.example');
+      const backup = Server(id: 'watch-backup', url: 'https://backup.example');
+      const last = Server(id: 'last-backup', url: 'https://last.example');
+      for (final account in [watch, backup, last]) {
+        await db.upsertServer(account);
+      }
+      await InstanceActivityPreferences.save(
+          db,
+          InstanceActivity.video,
+          InstanceActivityPreference(
+              primaryChoice: InstanceActivityPreferences.choiceId(watch),
+              backups: [
+                InstanceActivityPreferences.choiceId(backup),
+                InstanceActivityPreferences.choiceId(last),
+              ]));
+      final source = await db.getCurrentlySelectedServer();
+      const recording = 'recording01';
+      const visibilityFields = 'videoId,isListed,title,paid,premium';
+      final requests = <(String, String?)>[];
+      final client = MockClient((request) async {
+        const headers = {'content-type': 'application/json'};
+        if (!request.url.path.startsWith('/api/v1/videos/')) {
+          return http.Response('[]', 200, headers: headers);
+        }
+        final fields = request.url.queryParameters['fields'];
+        requests.add((request.url.origin, fields));
+        final body = switch (request.url.origin) {
+          'https://watch.example' => primaryBody,
+          'https://backup.example' => backupBody,
+          _ => jsonEncode({
+              'videoId': recording,
+              'title': 'Public recording',
+              'isListed': true,
+              if (fields != visibilityFields)
+                'hlsUrl': '${last.url}/api/manifest/hls/id/$recording',
+            }),
+        };
+        return http.Response(body, 200, headers: headers, request: request);
+      });
+      addTearDown(client.close);
+      service = Service(httpClient: client, wait: (_) async {});
+      final entry = WatchVideoSelection.bindProvisionalPlaylistMember(
+          const Video(videoId: recording), source);
+
+      await player.playPlaylist([entry], reference: reference, audio: false);
+
+      expect(requests, [
+        (source.url, visibilityFields),
+        (watch.url, null),
+        (backup.url, null),
+        (last.url, null),
+      ]);
+      final admitted = player.state.currentlyPlaying!;
+      expect(admitted.videoId, recording);
+      expect(admitted.canRoutePublicly, isTrue);
+      expect(admitted.playbackConnection?.server.url, last.url);
+      expect(admitted.playbackConnection?.isInstanceFallback, isTrue);
+      expect(player.playlistReference, reference);
     });
   }
 
@@ -644,8 +915,9 @@ void main() {
     addTearDown(reopened.close);
     await reopened.loader.ready;
     await Future<void>.delayed(Duration.zero);
-    expect(reopened.resumeTarget?.index, 1);
-    expect(reopened.resumePosition, const Duration(seconds: 37));
+    final resume = reopened.resumeDetails;
+    expect(resume.target?.index, 1);
+    expect(resume.position, const Duration(seconds: 37));
     final request = await reopened.playbackRequest(resume: true);
     expect(request?.startIndex, 1);
     expect(request?.startAt, const Duration(seconds: 37));
@@ -1005,6 +1277,35 @@ void main() {
         [...previousQueue, playbackQueueId(ordered.last)]);
   });
 
+  test('known rows count toward shifted duplicate occurrence matching',
+      () async {
+    const first = Video(videoId: 'repeat', indexId: 'first', title: 'Original');
+    final initial = assignPlaylistEntryIds([
+      first,
+      const Video(videoId: 'repeat', index: 1),
+    ]);
+    await player.playPlaylist(initial, reference: reference);
+    player.removeVideoFromQueue(playbackQueueId(initial[1]));
+    final retained = player.state.videos.single;
+    // The refreshed page gives the removed second occurrence a stable ID.
+    final refreshed = assignPlaylistEntryIds([
+      first.copyWith(title: 'Updated'),
+      first.copyWith(indexId: 'formerly-unindexed'),
+      first.copyWith(indexId: 'new'),
+    ]);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      expect(
+          player.appendPlaylistVideos(refreshed,
+              reference: reference, generation: player.playlistGeneration),
+          isTrue);
+      expect(player.state.videos.first, same(retained));
+      expect(player.state.videos.map(playbackQueueId),
+          [playbackQueueId(initial.first), playbackQueueId(refreshed.last)]);
+      expect(
+          player.state.playQueue.toList(), [playbackQueueId(refreshed.last)]);
+    }
+  });
+
   test('restored paging preserves removals and manually queued entries',
       () async {
     final ordered = assignPlaylistEntryIds(entries);
@@ -1293,11 +1594,6 @@ void main() {
     for (final target in [untagged, last]) {
       final targetId = playbackQueueId(target);
       expect(player.automaticMusicSuccessor, isNull);
-      if (target == last) {
-        // An earlier ordinary skip must not suppress automatic EOF traversal.
-        EasyThrottle.throttle(
-            skipToVideoThrottleName, const Duration(seconds: 5), () {});
-      }
       metadata.heldVideoId = target.videoId;
       metadata.heldMetadata = Completer<Video>();
       metadata.heldRequested = Completer<void>();
@@ -1305,6 +1601,9 @@ void main() {
           player.stream.firstWhere((s) => s.currentQueueId == targetId);
       player.setEvent(const MediaEvent(state: MediaState.completed));
       await metadata.heldRequested!.future.timeout(const Duration(seconds: 2));
+      // A duplicate completion while metadata is pending belongs to the
+      // old item. It must not consume another queue occurrence.
+      player.setEvent(const MediaEvent(state: MediaState.completed));
       final duringLoad = handler.playbackState.value;
       final fadesIn = player.isAutomaticMusicHandoffTo(targetId);
       metadata.heldMetadata!
@@ -2204,6 +2503,70 @@ void main() {
     // Let the successful switch finish its guarded persistence writes.
     await Future<void>.delayed(const Duration(milliseconds: 20));
   });
+
+  for (final replaceQueue in [false, true]) {
+    test(
+        'a live catalog page respects playback ownership (replaced=$replaceQueue)',
+        () async {
+      var browsing = true;
+      final boundary = Completer<void>();
+      final songs = assignPlaylistEntryIds(entries.map((video) =>
+          video.copyWith(
+              musicMetadata:
+                  MusicMetadata(title: video.videoId, artist: 'Band'))));
+      final prefix = Playlist(
+          title: 'Catalog queue',
+          playlistId: reference.playlistId,
+          author: '',
+          videoCount: songs.length,
+          videos: songs.take(2).toList());
+      final loader = PlaylistLoadSession.progressive(
+          playlist: prefix,
+          database: db,
+          reference: reference,
+          browserIsActive: () => browsing,
+          ownerIsActive: () => true,
+          fetch: (publish, isCurrent) async {
+            publish(prefix, complete: false);
+            await boundary.future;
+            expect(isCurrent(), !replaceQueue);
+            if (!isCurrent()) return;
+            publish(prefix.copyWith(videos: songs), complete: true);
+          });
+      final fetching = loader.retry();
+      await player.playPlaylist(prefix.videos,
+          audio: true,
+          fromMusic: true,
+          reference: reference,
+          playlistLoader: loader);
+      expect(player.playlistComplete, isFalse);
+      player.removeVideoFromQueue(playbackQueueId(songs[1]));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(player.savedSession!.playlistComplete, isTrue);
+      browsing = false;
+      if (replaceQueue) {
+        await player.playVideo([entries.last.copyWith(videoId: 'replacement')]);
+      }
+      boundary.complete();
+      await fetching;
+      await Future<void>.delayed(Duration.zero);
+      expect(player.playlistComplete, isTrue);
+      expect(metadata.playlistRequests, isEmpty);
+      if (replaceQueue) {
+        expect(player.state.currentlyPlaying?.videoId, 'replacement');
+        expect(player.state.playQueue, isEmpty);
+      } else {
+        expect(player.state.currentQueueId, playbackQueueId(songs.first));
+        expect(player.state.playQueue.toList(),
+            songs.skip(2).map(playbackQueueId).toList());
+        final advanced = player.stream.firstWhere(
+            (state) => state.currentQueueId == playbackQueueId(songs[2]));
+        player.playNext();
+        await advanced.timeout(const Duration(seconds: 2));
+        expect(player.state.currentlyPlaying?.videoId, songs[2].videoId);
+      }
+    });
+  }
 
   test('pause cancels an automatic wait at a page boundary', () async {
     final ordered = assignPlaylistEntryIds(entries.take(2));

@@ -1,5 +1,5 @@
 import 'package:clipious/utils/motion.dart';
-import 'package:clipious/utils.dart' show selectKeys;
+import 'package:clipious/utils.dart' show selectKeyShortcuts;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -66,18 +66,24 @@ class _DownloadFolderDialogState extends State<_DownloadFolderDialog> {
   @override
   Widget build(BuildContext context) {
     final locals = AppLocalizations.of(context)!;
-    final state = context.watch<DownloadManagerCubit>().state;
     Widget section({required bool audioOnly}) {
       final type = audioOnly ? 'audio' : 'video';
       final heading =
           audioOnly ? locals.downloadFolderAudio : locals.downloadFolderVideo;
-      final folderName = audioOnly ? state.audioFolderName : state.folderName;
-      final folderUri = audioOnly ? state.audioFolderUri : state.folderUri;
-      final selected = folderUri != null
-          ? _Destination.custom
-          : audioOnly && !state.usePrivateAudioStorage
-              ? _Destination.standard
-              : _Destination.private;
+      final (folderName, selected) =
+          context.select((DownloadManagerCubit manager) {
+        final state = manager.state;
+        final uri = audioOnly ? state.audioFolderUri : state.folderUri;
+        final destination = uri != null
+            ? _Destination.custom
+            : audioOnly && !state.usePrivateAudioStorage
+                ? _Destination.standard
+                : _Destination.private;
+        return (
+          audioOnly ? state.audioFolderName : state.folderName,
+          destination
+        );
+      });
       Widget option(_Destination value, String title, String subtitle) {
         final active = selected == value;
         return Semantics(
@@ -124,10 +130,7 @@ class _DownloadFolderDialogState extends State<_DownloadFolderDialog> {
     return PopScope(
       canPop: !_busy,
       child: Shortcuts(
-          shortcuts: {
-            for (final key in selectKeys)
-              SingleActivator(key): const ActivateIntent()
-          },
+          shortcuts: selectKeyShortcuts,
           child: AlertDialog(
             title: Text(locals.downloadFolder),
             content: SingleChildScrollView(

@@ -50,7 +50,6 @@ Future<void> findMediaCompanionHosts(
   Future<Set<String>>? check;
   final result = await showDialog<Set<String>>(
       context: context,
-      useRootNavigator: false,
       animationStyle: AppMotion.dialogStyle(context),
       builder: (dialogContext) {
         final route = ModalRoute.of(dialogContext)!;
@@ -107,7 +106,6 @@ Future<void> showMediaCompanionHelp(BuildContext context) {
   final locals = AppLocalizations.of(context)!;
   return showDialog<void>(
       context: context,
-      useRootNavigator: false,
       animationStyle: AppMotion.dialogStyle(context),
       builder: (context) => _remoteSelect(AlertDialog(
             scrollable: true,
@@ -179,10 +177,13 @@ class _MediaCompanionChoiceState extends State<_MediaCompanionChoice> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(widget.instance == chocolateMooInstanceUrl
+            Text(const {chocolateMooInstanceUrl, chocolateMooEuInstanceUrl}
+                    .contains(widget.instance)
                 ? locals.mediaCompanionExplain
                 : locals.mediaCompanionSetupHelp(
                     widget.instance, origins.length)),
+            const SizedBox(height: 12),
+            Text(locals.mediaCompanionSetupPrivacy(widget.instance)),
             const SizedBox(height: 12),
             if (single)
               Text(origins.single,
@@ -206,8 +207,6 @@ class _MediaCompanionChoiceState extends State<_MediaCompanionChoice> {
                             }
                           }),
                 ),
-            const SizedBox(height: 12),
-            Text(locals.mediaCompanionSetupPrivacy(widget.instance)),
             const SizedBox(height: 8),
             Text(widget.setup
                 ? locals.mediaCompanionSetupScope
@@ -249,7 +248,6 @@ Future<void> showMediaCompanionDialog(BuildContext context, Server account,
   final settings = context.read<ServerSettingsCubit>();
   return showDialog<void>(
     context: context,
-    useRootNavigator: false,
     animationStyle: AppMotion.dialogStyle(context),
     builder: (_) => _MediaCompanionDialog(
       account: account,

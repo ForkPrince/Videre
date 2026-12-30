@@ -34,6 +34,8 @@ data class MusicTrackMeta(
     val artist: String,
     val artistKey: String,
     val thumbnail: String,
+    val uploaderKey: String? = null,
+    val creditedArtist: Boolean = false,
 )
 
 /** Hour-of-day × weekday/weekend bucket. Wire names must match the desktop sync format exactly. */
@@ -87,6 +89,9 @@ data class MusicSignal(
     val isExplicitLike: Boolean = false,
     val title: String = "",
     val thumbnail: String = "",
+    val autoplay: Boolean = false,
+    val uploaderKey: String? = null,
+    val creditedArtist: Boolean = false,
 )
 
 /**
@@ -95,6 +100,7 @@ data class MusicSignal(
  * MusicBrainLearn functions under the engine mutex.
  */
 class MusicBrain {
+    internal val actions = MusicActionSignals()
     val artistAffinity: MutableMap<String, MusicAffinity> = HashMap()
     val genreAffinity: MutableMap<String, Double> = HashMap()
 
@@ -157,6 +163,8 @@ fun musicArtistKey(
 /** Name keys are force-lowercased, so any uppercase implies a routable browseId. */
 fun isIdKeyedArtist(key: String): Boolean = key.startsWith("UC") || key.any { it in 'A'..'Z' }
 
+internal val musicUploaderKey = Regex("^uploader:UC[A-Za-z0-9_-]{22}$")
+
 /** Stable unordered pair key for the co-occurrence graph. */
 fun musicPairKey(
     a: String,
@@ -176,6 +184,7 @@ object MusicBrainParams {
     const val SESSION_GAP_MS = 1_800_000L
     const val ALPHA_LONG = 0.15
     const val ALPHA_MED = 0.35
+    const val AUTOPLAY_LEARNING_WEIGHT = 0.45
     const val ROTATION_DECAY_PER_DAY = 0.85
     const val ROTATION_PRUNE_FLOOR = 0.02
     const val LIKE_SCORE_FLOOR = 0.8

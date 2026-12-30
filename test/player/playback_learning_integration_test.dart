@@ -5,7 +5,12 @@ import 'package:audio_session/audio_session.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/music/models/local_music_track.dart';
+import 'package:clipious/music/models/music_alternate_upload.dart';
+import 'package:clipious/music/models/music_artist.dart';
 import 'package:clipious/music/services/music_listening_history.dart';
+import 'package:clipious/music/services/local_music_library.dart';
+import 'package:clipious/music/services/music_catalog_service.dart';
+import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/models/local_music_playback.dart';
 import 'package:clipious/player/models/media_event.dart';
 import 'package:clipious/player/models/playback_queue.dart';
@@ -22,13 +27,31 @@ import 'package:clipious/videos/models/db/history_video_cache.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/sponsor_segment_types.dart';
-import 'package:easy_debounce/easy_throttle.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../test_app_cubit.dart';
 import '../test_settings_cubit.dart';
+
+class _RecoveryCatalog extends MusicCatalogService {
+  final MusicAlternateUploadResult result;
+
+  _RecoveryCatalog(this.result);
+
+  @override
+  Future<MusicAlternateUploadResult> prepareAlternateUpload(Video original,
+          {required bool Function() isCurrent, Server? expectedServer}) async =>
+      result;
+}
+
+enum _LearningGate {
+  ignoredCover,
+  ignoredRequest,
+  excludedPlaylist,
+  blockedCoverArtist,
+  disabledLearning
+}
 
 class _LearningPlayer extends PlayerCubit {
   _LearningPlayer(SettingsCubit settings, int Function() clock)
@@ -80,7 +103,6 @@ void main() {
   }
 
   setUp(() async {
-    EasyThrottle.cancel(skipToVideoThrottleName);
     db = await SembastSqfDb.createInMemory();
     app = TestAppCubit(AppState(0, null, HomeLayout()));
     app.intentDataStreamSubscription =
@@ -102,7 +124,6 @@ void main() {
   });
 
   tearDown(() async {
-    EasyThrottle.cancel(skipToVideoThrottleName);
     if (!player.isClosed) await player.close();
     await RecommendationService.flushPending();
     RecommendationService.forgetProfile(db, db.profileId);
@@ -123,6 +144,323 @@ void main() {
     }
     await player.close();
     expect(events, isEmpty);
+  });
+
+  group('Music performance learning', () {
+    const domain = RecommendationDomain.music;
+    late Video original;
+    late Video cover;
+
+    setUp(() async {
+      const server = Server(url: 'https://instance.example');
+      await db.upsertServer(server);
+      await db.useServer(server);
+      for (final type in SponsorSegmentType.values) {
+        await db.saveSetting(SettingsValue(type.settingsName(), 'false'));
+      }
+      player.audioSession = await AudioSession.instance;
+      final previousCatalog = musicCatalogService;
+      addTearDown(() => musicCatalogService = previousCatalog);
+      original = video.copyWith(
+          videoId: 'original_01',
+          title: 'Night Train',
+          author: 'Original artist',
+          authorId: 'UC0123456789012345678901',
+          isListed: true,
+          musicMetadata: const MusicMetadata(
+              title: 'Night Train', artist: 'Original artist'),
+          playbackConnection:
+              BackendPlayback(await db.getCurrentlySelectedServer()),
+          playbackSourceId: Object(),
+          adaptiveFormats: [],
+          formatStreams: []);
+      cover = original.copyWith(
+          videoId: 'coverartist',
+          title: 'Night Train (live cover)',
+          author: 'Cover artist',
+          authorId: 'UC1123456789012345678901',
+          genre: 'Music',
+          musicMetadata: null,
+          lengthSeconds: 130,
+          playbackSourceId: Object());
+    });
+
+    Future<void> recover(Video upload, {required bool sameRecording}) async {
+      musicCatalogService = _RecoveryCatalog(MusicAlternateUploadResult(
+          MusicAlternateUploadStatus.ready,
+          automatic: upload,
+          sameRecording: sameRecording));
+      expect(
+          await player.recoverMusicUpload(
+              player.state.currentlyPlaying!, const NoPlayableMusicRendition(),
+              isCurrent: () => true),
+          isTrue);
+    }
+
+    Future<RecommendationSnapshot> snapshot() async {
+      await RecommendationService.flushPending();
+      return RecommendationSnapshot.tryParse(
+          db.getSettings(recommendationSettingName(domain))?.value,
+          domain: domain)!;
+    }
+
+    for (final manual in [false, true]) {
+      test(
+          'a ${manual ? 'manually chosen' : 'recovered'} cover earns only its confirmed time',
+          () async {
+        await player.playMusicResultSong(original);
+        final occurrence = player.state.currentQueueId!;
+        sample(0);
+        sample(18);
+        final first = (await snapshot()).pendingPlayback.single;
+        expect(first.candidate['id'], original.videoId);
+        expect(first.source, MusicPlaybackSource.selected);
+
+        if (manual) {
+          expect(
+              await player.playMusicPerformance(
+                  player.state.currentlyPlaying!, cover,
+                  occurrenceId: occurrence),
+              isTrue);
+        } else {
+          await recover(cover, sameRecording: false);
+        }
+        expect(player.state.currentQueueId, occurrence);
+        expect(player.state.currentlyPlaying?.videoId, original.videoId);
+        final source = manual
+            ? MusicPlaybackSource.selected
+            : MusicPlaybackSource.autoplay;
+        sample(23, position: 0);
+        sample(40, position: 17);
+        final second = (await snapshot()).pendingPlayback.single;
+        expect(second.id, isNot(first.id));
+        expect(second.recording?.id, cover.videoId);
+        expect(second.candidate['artistKey'], 'uploader:${cover.authorId}');
+        expect(second.playedMs, 17000);
+        expect(second.durationMs, 130000);
+        expect(second.source, source);
+
+        await player.close();
+        expect(events.map((event) => event['id']), [first.id, second.id]);
+        expect(events.map((event) => event['type']), ['listen', 'listen']);
+        expect(
+            events.map((event) => event['source']), ['selected', source.name]);
+        expect(events.map((event) => event['playedMs']), [18000, 17000]);
+        expect(events.map((event) => event['skipped']), [false, false]);
+        expect(events.map((event) => (event['candidate'] as Map)['artist']),
+            [original.author, cover.author]);
+        expect((await snapshot()).pendingPlayback, isEmpty);
+      });
+    }
+
+    for (final linked in [true, false]) {
+      test(
+          'selecting a ${linked ? 'linked' : 'distributor-credited'} cover keeps its performer in the checkpoint and replay',
+          () async {
+        const artist = 'Cover Singer';
+        const performerId = 'UCbbbbbbbbbbbbbbbbbbbbbb';
+        final performance = cover.copyWith(
+          title: 'Night Train',
+          author: linked ? 'Compilation Label' : 'Various Artists - Topic',
+          description: linked
+              ? null
+              : 'Provided to YouTube by Distributor\n\n'
+                  'Night Train · $artist\n\n'
+                  'Cover Album\n\n℗ Label\n\nAuto-generated by YouTube.',
+          musicMetadata: linked
+              ? const MusicMetadata(
+                  title: 'Night Train',
+                  artist: artist,
+                  artistCredits: [
+                      MusicArtistCredit(name: artist, id: performerId)
+                    ])
+              : null,
+        );
+        await player.playMusicResultSong(original);
+        expect(
+            await player.playMusicPerformance(
+                player.state.currentlyPlaying!, performance,
+                occurrenceId: player.state.currentQueueId!),
+            isTrue);
+        sample(0);
+        sample(20);
+
+        final candidate = (await snapshot()).pendingPlayback.single.candidate;
+        final key = linked ? 'artist:$performerId' : 'name:cover singer';
+        expect(candidate['id'], performance.videoId);
+        expect(candidate['authorId'], performance.authorId);
+        expect(candidate['author'], performance.author);
+        expect(candidate['artist'], artist);
+        expect(candidate['artistKey'], key);
+        expect(candidate['creditedArtist'], isTrue);
+
+        await player.close();
+        final replay = (await snapshot()).musicReplay!.steps.single.event;
+        expect(replay['candidate'], events.single['candidate']);
+        expect(replay['source'], 'selected');
+        expect((replay['candidate'] as Map)['artistKey'], key);
+        expect((replay['candidate'] as Map)['creditedArtist'], isTrue);
+      });
+    }
+
+    test(
+        'an exact recording on another upload retains one selection and checkpoint',
+        () async {
+      await player.playMusicResultSong(original);
+      sample(0);
+      sample(18);
+      final first = (await snapshot()).pendingPlayback.single;
+      final mirror = original.copyWith(
+          videoId: 'mirrorvideo',
+          author: 'Archive uploader',
+          authorId: 'UC2123456789012345678901',
+          musicMetadata: null,
+          playbackSourceId: Object());
+      await recover(mirror, sameRecording: true);
+      sample(24, position: 18);
+      sample(41, position: 35);
+      final next = (await snapshot()).pendingPlayback.single;
+      expect(next.id, first.id);
+      expect(next.recording?.id, original.videoId);
+      expect(next.candidate['artistKey'], 'uploader:${original.authorId}');
+      expect(next.source, MusicPlaybackSource.selected);
+      expect(next.playedMs, 35000);
+      await player.close();
+      expect(events.single['id'], first.id);
+      expect(events.single['playedMs'], 35000);
+    });
+
+    test(
+        'choosing a second upload of the same distributor release keeps the cover listen',
+        () async {
+      const album = 'OLAK5uy_CoverRelease';
+      final track = cover.copyWith(
+          musicMetadata: const MusicMetadata(
+              title: 'Night Train (live cover)',
+              artist: 'Cover artist',
+              albumPlaylistId: album,
+              isArtTrack: true));
+      final mirror = cover.copyWith(
+          videoId: 'coversister',
+          authorId: 'UC2123456789012345678901',
+          lengthSeconds: 131,
+          playbackSourceId: Object(),
+          musicMetadata: const MusicMetadata(
+              title: 'Night Train (Live Cover)',
+              artist: 'Cover artist',
+              albumPlaylistId: album,
+              isArtTrack: true));
+
+      await player.playMusicResultSong(original);
+      final occurrence = player.state.currentQueueId!;
+      await recover(track, sameRecording: false);
+      sample(0);
+      sample(18);
+      final first = (await snapshot()).pendingPlayback.single;
+      expect(first.candidate['id'], track.videoId);
+      expect(first.recording?.releaseTrack, isNotNull);
+
+      expect(
+          await player.playMusicPerformance(
+              player.state.currentlyPlaying!, mirror,
+              occurrenceId: occurrence),
+          isTrue);
+      expect(musicTimelineId(player.state.currentlyPlaying!), mirror.videoId);
+      expect(player.state.currentQueueId, occurrence);
+      sample(24, position: 0);
+      sample(44, position: 20);
+      final next = (await snapshot()).pendingPlayback.single;
+      expect(next.id, first.id);
+      expect(next.source, MusicPlaybackSource.autoplay);
+      expect(next.playedMs, 38000);
+      expect(next.candidate['id'], track.videoId);
+      expect(next.candidate['artistKey'], 'uploader:${track.authorId}');
+
+      await player.close();
+      expect(events.single['id'], first.id);
+      expect(events.single['source'], 'autoplay');
+      expect(events.single['playedMs'], 38000);
+    });
+
+    test(
+        'admitting a cover and receiving only its initial position earns no listen',
+        () async {
+      await player.playMusicResultSong(original);
+      sample(0);
+      await recover(cover, sameRecording: false);
+      sample(20, position: 0);
+      sample(40, position: 0);
+      await player.close();
+      expect(events, isEmpty);
+      expect((await snapshot()).pendingPlayback, isEmpty);
+    });
+
+    test(
+        'ignoring the requested song retires its cover checkpoint without ignoring the cover itself',
+        () async {
+      final recommendations =
+          RecommendationService.forProfile(db, db.profileId);
+      await player.playMusicResultSong(original);
+      await recover(cover, sameRecording: false);
+      sample(0);
+      sample(18);
+      final pending = (await snapshot()).pendingPlayback.single;
+      expect(pending.recording?.id, cover.videoId);
+
+      expect(await recommendations.ignoreMusicSong(original), isNotNull);
+      expect((await snapshot()).pendingPlayback, isEmpty);
+      sample(36);
+      expect((await snapshot()).pendingPlayback, isEmpty);
+      expect(recommendations.isMusicSongIgnored(cover), isFalse);
+
+      final direct = cover.copyWith(
+          musicMetadata: const MusicMetadata(
+              title: 'Night Train (live cover)', artist: 'Cover artist'));
+      await player.playMusicResultSong(direct);
+      sample(37, position: 0);
+      sample(57, position: 20);
+      await player.close();
+      expect(events, hasLength(1));
+      expect(events.single['type'], 'listen');
+      expect(events.single['source'], 'selected');
+      expect(events.single['playedMs'], 20000);
+      expect((events.single['candidate'] as Map)['id'], cover.videoId);
+      expect(events.single['id'], isNot(pending.id));
+    });
+
+    for (final gate in _LearningGate.values) {
+      test('${gate.name} prevents fallback checkpoints and listens', () async {
+        final recommendations =
+            RecommendationService.forProfile(db, db.profileId);
+        PlaylistReference? playlist;
+        switch (gate) {
+          case _LearningGate.ignoredCover:
+            await recommendations.ignoreMusicSong(cover);
+          case _LearningGate.ignoredRequest:
+            await recommendations.ignoreMusicSong(original);
+          case _LearningGate.excludedPlaylist:
+            playlist = PlaylistReference(
+                kind: PlaylistSourceKind.local,
+                playlistId: 'local:excluded',
+                profileId: db.profileId);
+            await MusicPlaylistRecommendationExclusions.forDatabase(db)
+                .setExcluded(playlist, excluded: true, isCurrent: () => true);
+          case _LearningGate.blockedCoverArtist:
+            await recommendations.feedback(
+                cover, domain, RecommendationFeedback.block);
+          case _LearningGate.disabledLearning:
+            await recommendations.setLearningEnabled(domain, false);
+        }
+        await player.playVideo([original],
+            audio: true, fromMusic: true, recommendationSource: playlist);
+        await recover(cover, sameRecording: false);
+        sample(0);
+        sample(20);
+        expect((await snapshot()).pendingPlayback, isEmpty);
+        await player.close();
+        expect(events.where((event) => event['type'] == 'listen'), isEmpty);
+      });
+    }
   });
 
   test('native samples count time once and exclude seek jumps', () async {
@@ -152,6 +490,126 @@ void main() {
     expect(
         db.getSettings(recommendationSettingName(RecommendationDomain.music)),
         isNull);
+  });
+
+  test('authorized embedded tags contribute only canonical genre evidence',
+      () async {
+    const files = MethodChannel('com.github.dvbeckwitt.videre/local_music');
+    const tree =
+        'content://com.android.externalstorage.documents/tree/primary%3AMusic';
+    const uri = '$tree/document/primary%3AMusic%2FPrivate%20name.mp3';
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        files,
+        (call) async => switch (call.method) {
+              'getFolder' || 'pickFolder' => {'uri': tree, 'name': 'Music'},
+              'checkFolderAccess' => true,
+              'listTracks' => [
+                  {
+                    'uri': uri,
+                    'title': 'Private recording title',
+                    'artist': 'Private recording artist',
+                    'durationMs': 60000,
+                    'genre': 'Electronic',
+                  },
+                ],
+              'listMovedFileRepairs' => <String, Object?>{},
+              'forgetFolder' => null,
+              _ => throw UnsupportedError(call.method),
+            });
+    final library = LocalMusicLibrary.instance;
+    addTearDown(() async {
+      await library.disable();
+      messenger.setMockMethodCallHandler(files, null);
+    });
+    await library.initialize();
+    await library.chooseFolder();
+    if (!library.loaded) await library.refresh();
+    final authorized = library.tracks.single;
+    player.seedDevice(authorized);
+    sample(0);
+    sample(29);
+    await RecommendationService.flushPending();
+    expect(events, isEmpty);
+    sample(31);
+    await player.close();
+    final event = events.single;
+    expect(event, containsPair('type', 'genreListen'));
+    expect(event, containsPair('genre', 'electronic'));
+    expect(event, containsPair('playedMs', 31000));
+    expect(event, containsPair('durationMs', 60000));
+    expect(event, isNot(contains('candidate')));
+    expect(event.toString(), isNot(contains('Private')));
+    expect(event.toString(), isNot(contains(authorized.playbackId)));
+    expect(event.toString(), isNot(contains(uri)));
+  });
+
+  test('only early unseeked skips of selected songs count as skip evidence',
+      () async {
+    const server = Server(url: 'https://instance.example');
+    await db.upsertServer(server);
+    await db.useServer(server);
+    for (final type in SponsorSegmentType.values) {
+      await db.saveSetting(SettingsValue(type.settingsName(), 'false'));
+    }
+    player.audioSession = await AudioSession.instance;
+    final songs = [
+      for (final id in [
+        'abcdefghijk',
+        'bbbbbbbbbbb',
+        'ccccccccccc',
+        'ddddddddddd',
+        'eeeeeeeeeee'
+      ])
+        video.copyWith(
+            videoId: id,
+            lengthSeconds: 200,
+            musicMetadata: const MusicMetadata(title: 'Song', artist: 'Artist'),
+            formatStreams: [],
+            adaptiveFormats: []),
+    ];
+    await player.playVideo(songs,
+        fromMusic: true, songTap: true, startIndex: 0);
+    final order = player.state.videos.map(playbackQueueId).toList();
+    expect(player.state.currentQueueId, order.first);
+    sample(0);
+    sample(5);
+    await player.selectQueueOccurrence(order[1]);
+    expect(player.state.currentQueueId, order[1]);
+    sample(6, position: 0);
+    sample(11, position: 5);
+    player.seek(const Duration(seconds: 40));
+    await player.selectQueueOccurrence(order[2]);
+    expect(player.state.currentQueueId, order[2]);
+    sample(12, position: 0);
+    sample(17, position: 5);
+    final advanced =
+        player.stream.firstWhere((state) => state.currentQueueId == order[3]);
+    player.playNext(userInitiated: false);
+    await advanced.timeout(const Duration(seconds: 5));
+    sample(18, position: 0);
+    sample(34, position: 16);
+    await RecommendationService.flushPending();
+    const domain = RecommendationDomain.music;
+    final snapshot = RecommendationSnapshot.tryParse(
+        db.getSettings(recommendationSettingName(domain))?.value,
+        domain: domain)!;
+    expect(
+        snapshot.pendingPlayback.single.source, MusicPlaybackSource.autoplay);
+    await player.selectQueueOccurrence(order.last);
+    expect(player.state.currentQueueId, order.last);
+    sample(35, position: 0);
+    sample(40, position: 5);
+    await player.close();
+    expect(events.map((event) => (event['type'], event['source'])), [
+      ('skip', 'selected'),
+      ('listen', 'selected'),
+      ('listen', 'selected'),
+      ('listen', 'autoplay'),
+      ('listen', 'selected'),
+    ]);
+    expect(events.first, containsPair('intentional', true));
   });
 
   test('excluded playlist playback keeps history but never checkpoints',

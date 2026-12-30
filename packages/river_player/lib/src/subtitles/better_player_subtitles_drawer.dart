@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart';
@@ -26,9 +27,9 @@ class BetterPlayerSubtitlesDrawer extends StatefulWidget {
 
 class _BetterPlayerSubtitlesDrawerState
     extends State<BetterPlayerSubtitlesDrawer> {
-  final RegExp htmlRegExp =
-      // ignore: unnecessary_raw_strings
-      RegExp(r"<[^>]*>", multiLine: true);
+  int _firstPossibleCue = 0;
+  Duration? _lastPosition;
+  BetterPlayerSubtitle? _shown;
   late TextStyle _innerTextStyle;
   late TextStyle _outerTextStyle;
 
@@ -36,27 +37,46 @@ class _BetterPlayerSubtitlesDrawerState
       widget.betterPlayerSubtitlesConfiguration ?? setupDefaultConfiguration();
   bool _playerVisible = false;
 
-  ///Stream used to detect if play controls are visible or not
-  late StreamSubscription _visibilityStreamSubscription;
+  late StreamSubscription<bool> _visibilityStreamSubscription;
+  Listenable? _nativePlayer;
 
   @override
   void initState() {
-    _visibilityStreamSubscription =
-        widget.playerVisibilityStream.listen((state) {
-      setState(() {
-        _playerVisible = state;
-      });
-    });
-
-    widget.betterPlayerController.videoPlayerController!
-        .addListener(_updateState);
-    widget.betterPlayerController.addEventsListener(_onPlayerEvent);
-    widget.betterPlayerController.subtitleFontSize
-        .addListener(_onFontSizeChanged);
-    widget.betterPlayerController.subtitleOffset.addListener(_updateState);
-
-    _updateTextStyles();
     super.initState();
+    _listenToVisibility();
+    _attachController(widget.betterPlayerController);
+    _updateNativePlayer();
+    _updateTextStyles();
+  }
+
+  void _listenToVisibility() {
+    _playerVisible = false;
+    _visibilityStreamSubscription = widget.playerVisibilityStream.listen(
+      (visible) => setState(() => _playerVisible = visible),
+    );
+  }
+
+  void _updateNativePlayer() {
+    final player = widget.betterPlayerController.videoPlayerController;
+    if (identical(player, _nativePlayer)) return;
+    _nativePlayer?.removeListener(_onPlaybackTick);
+    _nativePlayer = player;
+    _nativePlayer?.addListener(_onPlaybackTick);
+  }
+
+  void _attachController(BetterPlayerController controller) {
+    _firstPossibleCue = 0;
+    controller.addEventsListener(_onPlayerEvent);
+    controller.subtitleFontSize.addListener(_onFontSizeChanged);
+    controller.subtitleControlInsets.addListener(_updateState);
+    controller.subtitleOffset.addListener(_updateState);
+  }
+
+  void _detachController(BetterPlayerController controller) {
+    controller.removeEventsListener(_onPlayerEvent);
+    controller.subtitleFontSize.removeListener(_onFontSizeChanged);
+    controller.subtitleControlInsets.removeListener(_updateState);
+    controller.subtitleOffset.removeListener(_updateState);
   }
 
   void _onFontSizeChanged() {
@@ -83,22 +103,18 @@ class _BetterPlayerSubtitlesDrawerState
   @override
   void didUpdateWidget(BetterPlayerSubtitlesDrawer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.betterPlayerController != widget.betterPlayerController) {
-      oldWidget.betterPlayerController.videoPlayerController
-          ?.removeListener(_updateState);
-      oldWidget.betterPlayerController.removeEventsListener(_onPlayerEvent);
-      oldWidget.betterPlayerController.subtitleFontSize
-          .removeListener(_onFontSizeChanged);
-      oldWidget.betterPlayerController.subtitleOffset
-          .removeListener(_updateState);
-      widget.betterPlayerController.videoPlayerController
-          ?.addListener(_updateState);
-      widget.betterPlayerController.addEventsListener(_onPlayerEvent);
-      widget.betterPlayerController.subtitleFontSize
-          .addListener(_onFontSizeChanged);
-      widget.betterPlayerController.subtitleOffset.addListener(_updateState);
+    if (oldWidget.playerVisibilityStream != widget.playerVisibilityStream) {
+      _visibilityStreamSubscription.cancel();
+      _listenToVisibility();
     }
-    if (oldWidget.betterPlayerController != widget.betterPlayerController ||
+    final changedController =
+        oldWidget.betterPlayerController != widget.betterPlayerController;
+    if (changedController) {
+      _detachController(oldWidget.betterPlayerController);
+      _attachController(widget.betterPlayerController);
+    }
+    _updateNativePlayer();
+    if (changedController ||
         oldWidget.betterPlayerSubtitlesConfiguration !=
             widget.betterPlayerSubtitlesConfiguration) {
       _updateTextStyles();
@@ -107,23 +123,24 @@ class _BetterPlayerSubtitlesDrawerState
 
   @override
   void dispose() {
-    widget.betterPlayerController.videoPlayerController!
-        .removeListener(_updateState);
-    widget.betterPlayerController.removeEventsListener(_onPlayerEvent);
-    widget.betterPlayerController.subtitleFontSize
-        .removeListener(_onFontSizeChanged);
-    widget.betterPlayerController.subtitleOffset.removeListener(_updateState);
+    _nativePlayer?.removeListener(_onPlaybackTick);
+    _detachController(widget.betterPlayerController);
     _visibilityStreamSubscription.cancel();
     super.dispose();
   }
 
-  ///Called when player state has changed, i.e. new player position, etc.
+  void _onPlaybackTick() {
+    if (mounted && _shown != _getSubtitleAtCurrentPosition()) _updateState();
+  }
+
   void _updateState() {
     if (mounted) setState(() {});
   }
 
   void _onPlayerEvent(BetterPlayerEvent event) {
-    if (event.betterPlayerEventType == BetterPlayerEventType.changedSubtitles) {
+    if (event.betterPlayerEventType == BetterPlayerEventType.changedSubtitles ||
+        event.betterPlayerEventType == BetterPlayerEventType.setupDataSource) {
+      _firstPossibleCue = 0;
       // A remembered track can finish loading while playback is paused, with
       // no native position event to redraw its first cue.
       _updateState();
@@ -132,27 +149,46 @@ class _BetterPlayerSubtitlesDrawerState
 
   @override
   Widget build(BuildContext context) {
-    final BetterPlayerSubtitle? subtitle = _getSubtitleAtCurrentPosition();
-    widget.betterPlayerController.renderedSubtitle = subtitle;
-    final List<String> subtitles = subtitle?.texts ?? [];
-    final List<Widget> textWidgets =
-        subtitles.map((text) => _buildSubtitleTextWidget(text)).toList();
+    _shown = _getSubtitleAtCurrentPosition();
+    widget.betterPlayerController.renderedSubtitle = _shown;
+    final subtitles = _shown?.texts ?? const <String>[];
+    if (subtitles.isEmpty) return const SizedBox.shrink();
 
-    return Container(
-      height: double.infinity,
-      width: double.infinity,
-      child: Padding(
-        padding: EdgeInsets.only(
-            bottom: _playerVisible
-                ? _configuration.bottomPadding + 30
-                : _configuration.bottomPadding,
-            left: _configuration.leftPadding,
-            right: _configuration.rightPadding),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.end,
-          children: textWidgets,
-        ),
-      ),
+    final insets = widget.betterPlayerController.subtitleControlInsets.value;
+    final bottom = insets == null
+        ? _configuration.bottomPadding + (_playerVisible ? 30 : 0)
+        : math.max(_configuration.bottomPadding, insets.bottom);
+    return IgnorePointer(
+      // A cue is display-only, including HTML content and transparent fills.
+      child: LayoutBuilder(builder: (context, constraints) {
+        final lineHeight =
+            MediaQuery.textScalerOf(context).scale(_innerTextStyle.fontSize!) *
+                1.5;
+        final top = insets?.top ?? 0.0;
+        // Keep one line available even when a compact player cannot fit the
+        // whole cue above the controls. Tall cues clip from their upper edge.
+        final roomForInsets = math.max(0.0, constraints.maxHeight - lineHeight);
+        final bottomPadding = math.min(bottom, roomForInsets);
+        return Padding(
+          padding: EdgeInsets.only(
+            top: math.min(top, roomForInsets - bottomPadding),
+            bottom: bottomPadding,
+            left: _configuration.leftPadding + (insets?.left ?? 0),
+            right: _configuration.rightPadding + (insets?.right ?? 0),
+          ),
+          child: ClipRect(
+            child: OverflowBox(
+              alignment: Alignment.bottomCenter,
+              minHeight: 0,
+              maxHeight: double.infinity,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: subtitles.map(_buildSubtitleTextWidget).toList(),
+              ),
+            ),
+          ),
+        );
+      }),
     );
   }
 
@@ -164,12 +200,19 @@ class _BetterPlayerSubtitlesDrawerState
 
     final Duration position =
         value.position - widget.betterPlayerController.subtitleOffset.value;
-    for (final BetterPlayerSubtitle subtitle
-        in widget.betterPlayerController.subtitlesLines) {
-      // Cue intervals exclude their end, so adjacent transcript lines switch
-      // exactly at their shared boundary (including when seeking while paused).
-      if (subtitle.start! <= position && subtitle.end! > position) {
-        return subtitle;
+    final cues = widget.betterPlayerController.subtitlesLines;
+    if (_lastPosition != null && position < _lastPosition!) {
+      _firstPossibleCue = 0;
+    }
+    _lastPosition = position;
+    // Only skip an expired prefix. Overlapping cues and segments appended
+    // out of order must still prefer the first active cue in track order.
+    for (var i = _firstPossibleCue; i < cues.length; i++) {
+      final cue = cues[i];
+      if (cue.end! <= position) {
+        if (i == _firstPossibleCue) _firstPossibleCue++;
+      } else if (cue.start! <= position) {
+        return cue;
       }
     }
     return null;
@@ -192,7 +235,8 @@ class _BetterPlayerSubtitlesDrawerState
       child: Stack(
         children: [
           if (_configuration.outlineEnabled)
-            _buildHtmlWidget(subtitleText, _outerTextStyle)
+            ExcludeSemantics(
+                child: _buildHtmlWidget(subtitleText, _outerTextStyle))
           else
             const SizedBox(),
           _buildHtmlWidget(subtitleText, _innerTextStyle)

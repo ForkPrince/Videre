@@ -1,9 +1,11 @@
+import 'package:clipious/downloads/views/components/playable_downloads.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:clipious/app/states/app.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
+import 'package:clipious/downloads/services/download_stop_pending.dart';
 import 'package:clipious/utils/motion.dart';
 import 'package:clipious/downloads/states/download_manager.dart';
 import 'package:clipious/downloads/views/components/download_retry_time.dart';
@@ -12,7 +14,9 @@ import 'package:clipious/downloads/views/components/download_failure_label.dart'
 import 'package:clipious/globals.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' show isTv;
+import 'package:clipious/music/models/music_artist.dart';
 import 'package:clipious/music/models/music_artist_identity.dart';
+import 'package:clipious/music/models/music_collection.dart';
 import 'package:clipious/music/models/music_collection_order.dart';
 import 'package:clipious/music/models/music_download_order.dart';
 import 'package:clipious/music/models/device_playlist_track.dart';
@@ -36,11 +40,13 @@ import 'package:clipious/music/views/components/music_alternate_upload_button.da
 import 'package:clipious/music/views/components/music_collection_panes.dart';
 import 'package:clipious/music/views/components/music_collection_selection_bar.dart';
 import 'package:clipious/music/views/components/music_collection_sort_menu.dart';
+import 'package:clipious/music/views/components/music_sort_popup.dart';
+import 'package:clipious/music/views/components/music_song_artists.dart';
 import 'package:clipious/music/views/components/music_details_dialog.dart';
 import 'package:clipious/music/views/components/music_home_playlists.dart';
 import 'package:clipious/music/views/components/music_download_removal.dart';
 import 'package:clipious/music/views/components/music_download_storage_summary.dart';
-import 'package:clipious/music/views/components/music_duration_label.dart';
+import 'package:clipious/utils/media_duration.dart';
 import 'package:clipious/music/views/components/music_fast_scroll.dart';
 import 'package:clipious/music/views/components/music_library_actions.dart';
 import 'package:clipious/music/views/components/music_song_row_swipe.dart';
@@ -62,11 +68,13 @@ import 'package:clipious/music/views/components/music_playlist_hidden_songs.dart
 import 'package:clipious/music/views/components/music_playlist_undo.dart';
 import 'package:clipious/music/views/components/music_saved_song_removal.dart';
 import 'package:clipious/music/views/components/music_selection_row.dart';
+import 'package:clipious/music/views/components/music_browse_preload.dart';
 import 'package:clipious/music/views/components/music_song_selection_bar.dart';
 import 'package:clipious/music/views/components/music_song_hold.dart';
 import 'package:clipious/music/views/components/music_status_title.dart';
 import 'package:clipious/music/views/components/music_tab_header.dart';
-import 'package:clipious/music/views/components/music_voice_filter.dart';
+import 'package:clipious/search/views/components/voice_search_field.dart';
+import 'package:clipious/music/views/components/playlist_export_import.dart';
 import 'package:clipious/music/views/components/takeout_import_dialog.dart';
 import 'package:clipious/music/views/screens/music.dart';
 import 'package:clipious/music/views/screens/music_history.dart';
@@ -115,6 +123,23 @@ enum _LibraryFilter {
   };
 }
 
+final class _SearchableSong {
+  _SearchableSong(List<String> fields)
+      : text = normalizeMusicSearchText(fields.join(' '));
+
+  final String text;
+  late final _tokens = MusicSongSearchMatcher.tokens([text]);
+
+  bool matches(List<String> terms, MusicSongSearchMatcher matcher,
+      Iterable<String> aliases) {
+    if (musicSearchMatchesWithArtistAliases(terms, text, aliases)) return true;
+    if (!matcher.enabled) return false;
+    if (aliases.isEmpty) return matcher.matchesTokens(_tokens);
+    return matcher
+        .matchesTokens([..._tokens, ...MusicSongSearchMatcher.tokens(aliases)]);
+  }
+}
+
 typedef _LibraryItem = ({Playlist? playlist, MusicLibraryEntry? bookmark});
 typedef _LibrarySelection = ({
   _LibraryFilter filter,
@@ -128,6 +153,7 @@ class MusicLibraryPage extends StatefulWidget {
   final PlaylistReference? source;
   final LocalMusicLibrary? deviceLibrary;
   final List<Widget>? headerActions;
+  final MusicSectionTabs? sectionTabs;
   final bool showHeaderBack;
 
   final String? _songsProfile;
@@ -137,6 +163,7 @@ class MusicLibraryPage extends StatefulWidget {
     this.source,
     this.deviceLibrary,
     this.headerActions,
+    this.sectionTabs,
     this.showHeaderBack = false,
   }) : _songsProfile = null;
 
@@ -144,6 +171,7 @@ class MusicLibraryPage extends StatefulWidget {
       : source = null,
         deviceLibrary = null,
         headerActions = null,
+        sectionTabs = null,
         showHeaderBack = false;
 
   static Future<void> openSavedSongs(BuildContext context) {
@@ -167,6 +195,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
   String? _folderId;
   Object? _suggestedShuffle;
   MusicLibrarySession? _sourceSession;
+  ({Object key, Playlist? playlist})? _openPlaylist;
   final _playlistQuery = TextEditingController();
   final _playlistQueryFocus = FocusNode(debugLabel: 'Music playlist query');
   final _playlistSearchFocus = FocusNode(debugLabel: 'Search Music playlist');
@@ -189,7 +218,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
   final _libraryFindScroll = ScrollController(keepScrollOffset: false);
   _LibraryFilter? _findFilter;
   bool get _savedSongsFinding => _findFilter == _LibraryFilter.songs;
-  final _downloadSearchText = Expando<String>();
+  final _downloadSearchText = Expando<_SearchableSong>();
   _LibrarySelection? _librarySelection;
   Set<String>? get _savedSongsSelection =>
       _librarySelection?.savedSongs == true ? _librarySelection!.ids : null;
@@ -218,7 +247,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
   }
 
   Future<void> refresh() async {
-    setState(() {});
+    setState(() => _openPlaylist = null);
     if (_filter == _LibraryFilter.onDevice) {
       await (widget.deviceLibrary ?? LocalMusicLibrary.instance).refresh();
     }
@@ -242,6 +271,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.source != widget.source) {
       _sourceSession = null;
+      _openPlaylist = null;
       _folderId = null;
       _resetPlaylistSearch();
       _resetLibraryFind();
@@ -731,29 +761,75 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
   }
 
   String _bookmarkDisplayTitle(
-          MusicLibraryEntry entry, MusicLibraryService library) =>
+          MusicLibraryEntry entry, MusicArtistAliases aliases) =>
       entry.kind == MusicLibraryKind.artist
-          ? library.artistDisplayName(
-              MusicArtistIdentity.catalog(entry.id), entry.title)
+          ? aliases[MusicArtistIdentity.catalog(entry.id)] ?? entry.title
           : entry.displayTitle;
 
   String _bookmarkDisplaySubtitle(MusicLibraryEntry entry, String displayTitle,
-          MusicLibraryService library) =>
+          MusicArtistAliases aliases) =>
       entry.kind == MusicLibraryKind.artist && displayTitle != entry.title
           ? entry.title
-          : library.catalogArtistByline(entry.subtitle, entry.artistCredits);
+          : aliases.catalogArtistByline(entry.subtitle, entry.artistCredits);
+
+  Widget _libraryArtists(
+      List<MusicArtistCredit> credits, MusicArtistAliases? aliases,
+      {TextStyle? style}) {
+    final session =
+        _sourceSession ?? MusicLibrarySession(context.read<AppCubit>());
+    final filter = _filter;
+    final playlist = _playlistId;
+    final source = widget.source;
+    bool available() => _librarySelection == null && !_playlistSelecting;
+    final theme = Theme.of(context);
+    return MusicSongArtists(
+      credits: credits,
+      aliases: aliases,
+      style: style ??
+          theme.textTheme.bodyMedium
+              ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+      interactive: available(),
+      isCurrent: () =>
+          mounted &&
+          available() &&
+          session.isCurrent &&
+          filter == _filter &&
+          playlist == _playlistId &&
+          source == widget.source,
+      onNavigate: () {
+        _libraryQueryFocus.unfocus();
+        _playlistQueryFocus.unfocus();
+        context.read<PlayerCubit?>()?.cancelPendingMusicSelection();
+      },
+    );
+  }
+
+  Widget _bookmarkByline(
+      MusicLibraryEntry? entry, String subtitle, MusicArtistAliases? aliases,
+      {TextStyle? style}) {
+    if (entry != null && entry.kind == MusicLibraryKind.song && !isTv) {
+      return _libraryArtists(
+          entry.artistCredits.isEmpty
+              ? [MusicArtistCredit(name: entry.subtitle)]
+              : entry.artistCredits,
+          aliases,
+          style: style);
+    }
+    return Text(subtitle,
+        maxLines: 1, overflow: TextOverflow.ellipsis, style: style);
+  }
 
   Widget _bookmark(
       _LibraryItem item,
       Future<void> Function() onOpen,
       Future<void> Function() onPlay,
       MusicLayout layout,
-      MusicLibraryService library,
+      MusicArtistAliases aliases,
       {Widget? movePlaylist,
       Video? offlineSong}) {
     final entry = item.bookmark!;
-    final title = _bookmarkDisplayTitle(entry, library);
-    final subtitle = _bookmarkDisplaySubtitle(entry, title, library);
+    final title = _bookmarkDisplayTitle(entry, aliases);
+    final subtitle = _bookmarkDisplaySubtitle(entry, title, aliases);
     final selected = _itemSelected(item);
     final enabled = _librarySelection == null || selected != null;
     final artworkSize = layout.compactRows ? 40.0 : 52.0;
@@ -781,9 +857,8 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                     ? layout.titleLines(2)
                     : 2,
                 overflow: TextOverflow.ellipsis)),
-        subtitle: subtitle.isEmpty
-            ? null
-            : Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle:
+            subtitle.isEmpty ? null : _bookmarkByline(entry, subtitle, aliases),
         trailing: selected != null
             ? ExcludeSemantics(
                 child: Icon(
@@ -880,45 +955,36 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
     bool compact = false,
     Object? voiceScope,
   }) {
-    Widget field(Widget? microphone) => ValueListenableBuilder(
-          valueListenable: controller,
-          builder: (context, input, _) => TextField(
-            key: key,
-            controller: controller,
-            focusNode: focusNode,
-            textInputAction: TextInputAction.search,
-            onChanged: (_) => onQueryChanged(),
-            decoration: InputDecoration(
-              isDense: true,
-              labelText: label,
-              prefixIcon:
-                  microphone ?? (compact ? null : const Icon(Icons.search)),
-              suffixIcon: input.text.isEmpty
-                  ? null
-                  : IconButton(
-                      tooltip:
-                          MaterialLocalizations.of(context).clearButtonTooltip,
-                      icon: const Icon(Icons.clear),
-                      onPressed: () {
-                        controller.clear();
-                        onQueryChanged();
-                        focusNode.requestFocus();
-                      },
-                    ),
-            ),
-          ),
-        );
     return Padding(
       padding: EdgeInsetsDirectional.fromSTEB(16, 4, compact ? 0 : 16, 8),
-      child: voiceScope == null
-          ? field(null)
-          : MusicVoiceFilter(
-              controller: controller,
-              focusNode: focusNode,
-              onQueryChanged: onQueryChanged,
-              scope: voiceScope,
-              builder: field,
-            ),
+      child: ValueListenableBuilder(
+        valueListenable: controller,
+        builder: (context, input, _) => VoiceSearchField(
+          fieldKey: key,
+          scope: voiceScope ?? key,
+          controller: controller,
+          focusNode: focusNode,
+          textInputAction: TextInputAction.search,
+          onChanged: (_) => onQueryChanged(),
+          decoration: InputDecoration(
+            isDense: true,
+            labelText: label,
+            prefixIcon: compact ? null : const Icon(Icons.search),
+            suffixIcon: input.text.isEmpty
+                ? null
+                : IconButton(
+                    tooltip:
+                        MaterialLocalizations.of(context).clearButtonTooltip,
+                    icon: const Icon(Icons.clear),
+                    onPressed: () {
+                      controller.clear();
+                      onQueryChanged();
+                      focusNode.requestFocus();
+                    },
+                  ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -983,6 +1049,11 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
         },
       );
 
+  double _sortLabelWidth(BuildContext context) {
+    final fontSize = Theme.of(context).textTheme.titleSmall?.fontSize ?? 14;
+    return 116 * MediaQuery.textScalerOf(context).scale(fontSize) / fontSize;
+  }
+
   Widget _libraryControlsRow({
     required Widget leading,
     required double leadingWidth,
@@ -1001,8 +1072,9 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
 
   Widget _collectionFindToolbar(Widget field, List<Widget> actions) =>
       LayoutBuilder(builder: (context, constraints) {
+        const searchWidth = 4 * kMinInteractiveDimension + 32;
         final stacked = constraints.maxWidth <
-            160 + actions.length * kMinInteractiveDimension;
+            searchWidth + actions.length * kMinInteractiveDimension;
         return Flex(
           direction: stacked ? Axis.vertical : Axis.horizontal,
           crossAxisAlignment:
@@ -1107,7 +1179,9 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
               (playlist: null, bookmark: entry),
       ];
       return listEquals(selectedIds, [
-        for (final item in _sortedLibraryItems(live, order)) item.bookmark!.id,
+        for (final item
+            in _sortedLibraryItems(live, order, session.library.artistAliases))
+          item.bookmark!.id,
       ]);
     }
 
@@ -1231,6 +1305,27 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                 false)) {
           await devices.refresh();
         }
+        // Fetch at most two online collections at a time. Keep the ordered
+        // selection as the source of queue entries, including duplicate songs.
+        final online = selected.where((item) => item.playlist == null).iterator;
+        final loaded = <String, MusicCollection>{};
+        var stopped = false;
+        bool current() => !stopped && ownerCurrent();
+        Future<void> loadNext() async {
+          while (current() && online.moveNext()) {
+            final id = online.current.bookmark!.id;
+            loaded[id] = await catalog.getPlaylistProgressively(id,
+                onProgress: (_) {}, isCurrent: current);
+          }
+        }
+
+        try {
+          await Future.wait([loadNext(), loadNext()], eagerError: true);
+        } finally {
+          // An error or cancellation must not start more pages or leave
+          // a partially assembled queue that a second attempt could duplicate.
+          stopped = true;
+        }
         for (final item in selected) {
           if (!ownerCurrent()) return unavailable;
           final source = _playlistReference(item, library.profileId);
@@ -1261,8 +1356,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
               recommendationSources.add(source);
             }
           } else {
-            final collection = await catalog.getPlaylist(item.bookmark!.id);
-            if (!ownerCurrent()) return unavailable;
+            final collection = loaded[item.bookmark!.id]!;
             for (final track in collection.tracks) {
               if (source != null &&
                   visibility.isHiddenInPlaylist(source, track.videoId)) {
@@ -1401,10 +1495,11 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
     String displayTitle(Video song) =>
         library.savedSong(song.videoId)?.savedTitle ??
         song.musicMetadata!.title;
+    late final sortAliases = library.artistAliases;
     Object? displaySortValue(Video song, MusicCollectionSortField field) =>
         switch (field) {
           MusicCollectionSortField.title => displayTitle(song),
-          MusicCollectionSortField.artist => library.catalogArtistByline(
+          MusicCollectionSortField.artist => sortAliases.catalogArtistByline(
               song.musicMetadata!.artist, song.musicMetadata!.artistCredits),
           _ => sortValue(song, field),
         };
@@ -1459,11 +1554,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
           _sourceSession?.isCurrent == false) {
         return false;
       }
-      final current = service
-          .getLocalPlaylists(database: db.forProfile(library.profileId))
-          .where(
-              (item) => item.isLocal && item.playlistId == playlist.playlistId)
-          .firstOrNull;
+      final current = _displayPlaylist(library.profileId, playlist.playlistId);
       return current != null &&
           listEquals(queueEntries(current.videos), queueEntries(songs)) &&
           listEquals(playableSongs, songs.where(available).toList());
@@ -1472,14 +1563,14 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
     final searchable = _playlistSearching
         ? [
             for (final song in songs)
-              normalizeMusicSearchText([
+              _SearchableSong([
                 displayTitle(song),
                 song.musicMetadata!.artist,
                 for (final credit in song.musicMetadata!.artistCredits)
                   credit.name,
-              ].join(' ')),
+              ]),
           ]
-        : const <String>[];
+        : const <_SearchableSong>[];
     Future<void> playSong(int index, List<int> visible,
         {bool songTap = false}) {
       _playlistQueryFocus.unfocus();
@@ -1737,13 +1828,15 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
           valueListenable: _playlistQuery,
           builder: (_, input, __) {
             final terms = musicSearchTerms(input.text);
+            late final matcher = MusicSongSearchMatcher(input.text);
+            final aliases = library.artistAliases;
             final visible = [
               for (final index in filteredIndices)
                 if (terms.isEmpty ||
-                    musicSearchMatchesWithArtistAliases(
+                    searchable[index].matches(
                         terms,
-                        searchable[index],
-                        catalogArtistSearchAliases(library,
+                        matcher,
+                        catalogArtistSearchAliases(aliases,
                             songs[index].musicMetadata!.artistCredits)))
                   index,
             ];
@@ -1956,8 +2049,14 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
-                                        Text(library.catalogArtistByline(
-                                            music.artist, music.artistCredits)),
+                                        if (isTv)
+                                          Text(aliases.catalogArtistByline(
+                                              music.artist,
+                                              music.artistCredits))
+                                        else
+                                          _libraryArtists(
+                                              playingArtistCredits(music, song),
+                                              aliases),
                                         if (!offline.enabled &&
                                             !_playlistSelecting)
                                           SkippedMusicVersionButton(
@@ -2000,8 +2099,19 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                               : (action) => MusicLibraryActions.queueSong(
                                   context, song, action,
                                   recommendationSource: reference),
-                          child:
-                              MusicSongHold(onHold: openSongMenu, child: tile),
+                          child: MusicSongHold(
+                            onHold: openSongMenu,
+                            child: device || offline.enabled || !playable
+                                ? tile
+                                : MusicBrowsePreload(
+                                    song: song,
+                                    index: position,
+                                    occurrence: occurrence,
+                                    isCurrent: () =>
+                                        !_playlistSelecting &&
+                                        instanceOccurrenceCurrent(),
+                                    child: tile),
+                          ),
                         );
                       }),
                 if (canSuggest)
@@ -2066,6 +2176,22 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
     }
   }
 
+  // Selection and Find rebuild the page. Retain just the open playlist,
+  // checking the stored value since edits can also come from outside Music.
+  Playlist? _displayPlaylist(String profileId, String id) {
+    final owner = db.forProfile(profileId);
+    final stored = owner.getSettings(localPlaylistsSetting)?.value;
+    final key = (db, service, profileId, id, stored);
+    final cached = _openPlaylist;
+    if (cached != null && cached.key == key) return cached.playlist;
+    final playlist = service
+        .getLocalPlaylists(database: owner)
+        .where((playlist) => playlist.playlistId == id && playlist.isLocal)
+        .firstOrNull;
+    _openPlaylist = (key: key, playlist: playlist);
+    return playlist;
+  }
+
   Widget _sourcePlaylist(PlaylistReference source, MusicLayout layout,
       {required bool active}) {
     final locals = AppLocalizations.of(context)!;
@@ -2080,12 +2206,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
             app.state.profileId == source.profileId &&
             session.isCurrent;
         final playlist = ownsSource
-            ? service
-                .getLocalPlaylists(database: db.forProfile(source.profileId))
-                .where((playlist) =>
-                    playlist.isLocal &&
-                    playlist.playlistId == source.playlistId)
-                .firstOrNull
+            ? _displayPlaylist(source.profileId, source.playlistId)
             : null;
         final title = playlist == null
             ? locals.musicPlaylists
@@ -2152,20 +2273,16 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
       List<_LibraryFilter> filters,
       MusicPlaylistFolderService folderService,
       MusicLayout layout) {
-    final playlists = service
-        .getLocalPlaylists(database: db.forProfile(library.profileId))
-        .where(library.isMusicPlaylist)
-        .toList();
-    final selected = playlists
-        .where((playlist) => playlist.playlistId == _playlistId)
-        .firstOrNull;
-    if (selected != null)
-      return _localPlaylist(context, selected, library, layout);
-    if (_playlistId case final missingId?) {
+    final hasPlaylists =
+        _filter == _LibraryFilter.playlists || _filter == _LibraryFilter.all;
+    // The import dialog can open a playlist from any catalog tab.
+    if (_playlistId case final id?) {
+      final selected = _displayPlaylist(library.profileId, id);
+      if (selected != null && library.isMusicPlaylist(selected)) {
+        return _localPlaylist(context, selected, library, layout);
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted &&
-            _playlistId == missingId &&
-            db.profileId == library.profileId) {
+        if (mounted && _playlistId == id && db.profileId == library.profileId) {
           setState(() {
             _playlistId = null;
             _resetPlaylistSearch();
@@ -2173,6 +2290,12 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
         }
       });
     }
+    _openPlaylist = null;
+    final playlists = hasPlaylists
+        ? service
+            .getLocalPlaylists(database: db.forProfile(library.profileId))
+            .where(library.isMusicPlaylist)
+        : const <Playlist>[];
     final folderData = folderService.snapshot;
     final folder = folderData.folder(_folderId);
     if (_folderId case final missingId? when folder == null) {
@@ -2202,8 +2325,6 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
             entry.kind != MusicLibraryKind.album &&
             (kind == null || entry.kind == kind))
         .toList();
-    final hasPlaylists =
-        _filter == _LibraryFilter.playlists || _filter == _LibraryFilter.all;
     final filter = _filter;
     final settingName = _libraryOrderSetting(filter);
     final order = MusicCollectionSortMenu.readOrder(context, settingName);
@@ -2231,13 +2352,14 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
             folder?.id;
       });
     }
-    final sortedItems = _sortedLibraryItems(folderItems, order);
+    final sortedItems =
+        _sortedLibraryItems(folderItems, order, library.artistAliases);
     final shortcuts = folder == null && _filter == _LibraryFilter.all
         ? filters
             .where((filter) =>
                 filter == _LibraryFilter.songs ||
                 (filter == _LibraryFilter.downloads &&
-                    context.watch<DownloadManagerCubit?>() != null))
+                    context.read<DownloadManagerCubit?>() != null))
             .toList()
         : const <_LibraryFilter>[];
     final pins =
@@ -2349,6 +2471,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
         items.any((item) => item.bookmark?.kind == MusicLibraryKind.song);
     final collectionSelection = _collectionSelection;
     Widget playlistTools() => PopupMenuButton<VoidCallback>(
+          useRootNavigator: true,
           key: const ValueKey('music-library-playlist-tools'),
           tooltip: MaterialLocalizations.of(context).moreButtonTooltip,
           icon: const Icon(Icons.more_horiz),
@@ -2433,55 +2556,61 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                   },
                   icon: Icon(grid ? Icons.view_list : Icons.grid_view)),
             ];
+            if (finding) {
+              return _collectionFindToolbar(
+                _collectionSearchField(
+                    key: const ValueKey('music-saved-songs-query'),
+                    label: locals.musicSearchSavedSongs,
+                    controller: _libraryQuery,
+                    focusNode: _libraryQueryFocus,
+                    onQueryChanged: _jumpToLibraryFindStart,
+                    compact: true),
+                actions,
+              );
+            }
             final width = constraints.maxWidth;
-            final sortWidth = MediaQuery.textScalerOf(context).scale(116);
+            final sortWidth = _sortLabelWidth(context);
             final compactSort = width <
                 sortWidth + (actions.length + 1) * kMinInteractiveDimension;
-            final leadingWidth = finding
-                ? math.min(144.0, width / 2)
-                : compactSort
-                    ? math.min(kMinInteractiveDimension, width)
-                    : sortWidth;
             return _libraryControlsRow(
-              leading: finding
-                  ? _collectionSearchField(
-                      key: const ValueKey('music-saved-songs-query'),
-                      label: locals.musicSearchSavedSongs,
-                      controller: _libraryQuery,
-                      focusNode: _libraryQueryFocus,
-                      onQueryChanged: _jumpToLibraryFindStart,
-                      compact: true)
-                  : Align(
-                      alignment: AlignmentDirectional.centerStart,
-                      child: sortMenu(compact: compactSort)),
+              leading: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: sortMenu(compact: compactSort)),
               actions: actions,
-              leadingWidth: leadingWidth,
+              leadingWidth: compactSort
+                  ? math.min(kMinInteractiveDimension, width)
+                  : sortWidth,
             );
           }),
         );
     if (finding) {
       final searchable = [
         for (final item in items)
-          normalizeMusicSearchText([
+          _SearchableSong([
             item.bookmark!.displayTitle,
             item.bookmark!.subtitle,
             for (final credit in item.bookmark!.artistCredits) credit.name,
-          ].join(' ')),
+          ]),
       ];
       return ValueListenableBuilder(
         valueListenable: _libraryQuery,
         builder: (_, input, __) {
           final terms = musicSearchTerms(input.text);
-          final matches = [
-            for (final (index, item) in items.indexed)
-              if (musicSearchMatchesWithArtistAliases(
-                  terms,
-                  searchable[index],
-                  catalogArtistSearchAliases(
-                      library, item.bookmark!.artistCredits)))
-                item,
-          ];
+          late final matcher = MusicSongSearchMatcher(input.text);
+          final aliases = library.artistAliases;
+          final matches = terms.isEmpty
+              ? items
+              : [
+                  for (final (index, item) in items.indexed)
+                    if (searchable[index].matches(
+                        terms,
+                        matcher,
+                        catalogArtistSearchAliases(
+                            aliases, item.bookmark!.artistCredits)))
+                      item,
+                ];
           return _collection(matches, const [], library, order, layout,
+              aliases: aliases,
               grid: grid,
               playbackItems: items,
               offlineSongs: offlineSongs,
@@ -2551,6 +2680,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                 ? empty
                 : Center(child: Text(locals.musicPlaylistEmptyFolder))
             : _collection(items, shortcuts, library, order, layout,
+                aliases: library.artistAliases,
                 grid: grid,
                 pinnedPlaylistIds: pins,
                 offlineSongs: offlineSongs,
@@ -2613,35 +2743,35 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
       : ValueKey(
           'music-saved-${item.bookmark!.kind.name}-${item.bookmark!.id}');
 
-  String _itemTitle(_LibraryItem item) {
+  String _itemTitle(_LibraryItem item, MusicArtistAliases aliases) {
     if (item.playlist case final playlist?) {
       return playlist.playlistId == localWatchLaterId
           ? AppLocalizations.of(context)!.watchLater
           : playlist.title;
     }
-    return _bookmarkDisplayTitle(
-        item.bookmark!, MusicLibraryService.forProfile(db, db.profileId));
+    return _bookmarkDisplayTitle(item.bookmark!, aliases);
   }
 
   String _libraryOrderSetting(_LibraryFilter filter) =>
       'music-collection-library-order:${filter.name}';
 
-  List<_LibraryItem> _sortedLibraryItems(
-          List<_LibraryItem> items, MusicCollectionOrder order) =>
+  List<_LibraryItem> _sortedLibraryItems(List<_LibraryItem> items,
+          MusicCollectionOrder order, MusicArtistAliases aliases) =>
       [
-        for (final index
-            in order.orderIndices(items, sortValue: _libraryItemSortValue))
+        for (final index in order.orderIndices(items,
+            sortValue: (item, field) =>
+                _libraryItemSortValue(item, field, aliases)))
           items[index],
       ];
 
-  Object? _libraryItemSortValue(
-          _LibraryItem item, MusicCollectionSortField field) =>
+  Object? _libraryItemSortValue(_LibraryItem item,
+          MusicCollectionSortField field, MusicArtistAliases aliases) =>
       switch (field) {
         MusicCollectionSortField.source => null,
-        MusicCollectionSortField.title => _itemTitle(item),
+        MusicCollectionSortField.title => _itemTitle(item, aliases),
         MusicCollectionSortField.artist => switch (item.bookmark) {
-            final entry? => MusicLibraryService.forProfile(db, db.profileId)
-                .catalogArtistByline(entry.subtitle, entry.artistCredits),
+            final entry? =>
+              aliases.catalogArtistByline(entry.subtitle, entry.artistCredits),
             _ => null,
           },
         MusicCollectionSortField.album => item.bookmark?.album,
@@ -2750,6 +2880,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
       MusicCollectionOrder order,
       MusicLayout presentation,
       {required bool grid,
+      required MusicArtistAliases aliases,
       List<_LibraryItem>? playbackItems,
       Map<String, Video> offlineSongs = const {},
       Future<void> Function(_LibraryItem)? onOpenSong,
@@ -2835,7 +2966,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                   songTap: true, onOpenSong: onOpenSong),
               open,
               presentation,
-              library,
+              aliases,
               movePlaylist: move,
               offlineSong: offlineSongs[item.bookmark!.id]);
         }
@@ -2855,7 +2986,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
               fallback: const Icon(Icons.queue_music),
               size: 40,
             ),
-            title: Text(_itemTitle(item)),
+            title: Text(_itemTitle(item, aliases)),
             subtitle: Text(locals.onDevice),
             trailing: selected == null
                 ? _playlistRowActions(
@@ -2890,7 +3021,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
             sortValue: order.field == MusicCollectionSortField.source
                 ? null
                 : (item) => MusicCollectionOrder.normalizeSortValue(
-                    _libraryItemSortValue(item, order.field))),
+                    _libraryItemSortValue(item, order.field, aliases))),
         child: list,
       );
     }
@@ -2950,7 +3081,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
           );
         }
         final item = items[index - itemStart];
-        return _gridItem(item, savedCovers, covers, library, allItems,
+        return _gridItem(item, savedCovers, covers, aliases, allItems,
             onOpenSong: onOpenSong,
             offlineSong: offlineSongs[item.bookmark?.id],
             songTitleLines: presentation.titleLines(2),
@@ -2994,7 +3125,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
       _LibraryItem item,
       Map<String, List<ImageObject>> savedCovers,
       MusicPlaylistCovers covers,
-      MusicLibraryService library,
+      MusicArtistAliases aliases,
       List<_LibraryItem> items,
       {required bool pinned,
       required int songTitleLines,
@@ -3039,17 +3170,16 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                 images: images,
                 instanceOnly: true,
                 decoration: const BoxDecoration()));
-    final title = entry == null
-        ? _itemTitle(item)
-        : _bookmarkDisplayTitle(entry, library);
+    final title = _itemTitle(item, aliases);
     return _gridCard(
       key: _itemKey(item),
       title: title,
       bookmark: entry,
+      aliases: aliases,
       titleLines: plays ? songTitleLines : 2,
       subtitle: entry == null
           ? AppLocalizations.of(context)!.onDevice
-          : _bookmarkDisplaySubtitle(entry, title, library),
+          : _bookmarkDisplaySubtitle(entry, title, aliases),
       artworkRadius: artist ? 300 : 7,
       artwork: local == null
           ? defaultArtwork
@@ -3082,6 +3212,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
     VoidCallback? onLongPress,
     String subtitle = '',
     MusicLibraryEntry? bookmark,
+    MusicArtistAliases? aliases,
     int titleLines = 2,
     Widget? action,
     bool plays = false,
@@ -3167,9 +3298,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                           style: theme.textTheme.titleMedium
                               ?.copyWith(fontWeight: FontWeight.w600))),
                   if (subtitle.isNotEmpty)
-                    Text(subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                    _bookmarkByline(bookmark, subtitle, aliases,
                         style: theme.textTheme.bodyMedium?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant)),
                 ],
@@ -3191,11 +3320,14 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
     }
     try {
       await action(context.read<DownloadManagerCubit>());
-    } catch (_) {
+    } catch (error) {
       if (songTap) rethrow;
       if (mounted && session.isCurrent) {
+        final locals = AppLocalizations.of(context)!;
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(AppLocalizations.of(context)!.musicDownloadError)));
+            content: Text(error is DownloadStopPending
+                ? locals.downloadStopPending
+                : locals.musicDownloadError)));
       }
     }
   }
@@ -3225,11 +3357,18 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
           {bool songTap = false}) =>
       _downloadAction(selected, (manager) async {
         // A track menu may outlive progress, removal or reordering events.
-        final completed = _musicDownloadOrder.sort(
+        final ordered = _musicDownloadOrder.sort(
             _musicDownloads(manager.state, selected.profileId)
                 .where(_downloadReady));
-        final index =
-            completed.indexWhere((video) => video.videoId == selected.videoId);
+        final session = MusicLibrarySession(context.read<AppCubit>());
+        bool current() =>
+            mounted && session.isCurrent && selected.profileId == db.profileId;
+        final completed =
+            await playableDownloads(context, ordered, isCurrent: current);
+        if (!mounted || !current()) return;
+        final currentSelection = _currentMusicDownload(selected);
+        final index = completed
+            .indexWhere((video) => video.hasSameSavedData(currentSelection));
         if (index < 0) return;
         if (_findFilter == _LibraryFilter.downloads) {
           _libraryQueryFocus.unfocus();
@@ -3329,37 +3468,50 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
       onPlay: (tracks) async {
         final files = resolveDownloads(tracks);
         if (files == null || files.isEmpty) return;
-        await context
-            .read<PlayerCubit>()
-            .playOfflineVideos(files, fromMusic: true);
+        final player = context.read<PlayerCubit>();
+        final ready =
+            await playableDownloads(context, files, isCurrent: isCurrent);
+        if (ready.isNotEmpty && isCurrent()) {
+          await player.playOfflineVideos(ready, fromMusic: true);
+        }
       },
     );
   }
 
-  SliverChildBuilderDelegate _downloadRows(DownloadManagerState state,
-      List<DownloadedVideo> videos, MusicLibraryService library) {
+  SliverChildBuilderDelegate _downloadRows(
+      List<DownloadedVideo> videos, MusicArtistAliases aliases) {
     final locals = AppLocalizations.of(context)!;
     ValueKey<(String, String)> rowKey(DownloadedVideo video) =>
         ValueKey((video.profileId, video.videoId));
     final positions = {
       for (final (index, video) in videos.indexed) rowKey(video): index,
     };
-    return SliverChildBuilderDelegate((context, index) {
-      final video = videos[index];
+    Widget buildRow(BuildContext context, DownloadedVideo video) {
       final selected = _downloadsSelection?.contains(video.videoId);
-      final paused = state.pausedVideoIds.contains(video.videoId);
       final ready = _downloadReady(video);
       final retry = video.downloadFailed ||
           video.authenticationRequired ||
           video.storageFailed;
-      final progress = state.downloadProgresses[video.videoId];
-      final waitingForSpace = state.waitingForSpaceFor(video);
-      final waitingForWifi = state.waitingForWifiFor(video);
-      final waitingForNetwork = state.waitingForNetworkFor(video);
+      final (
+        paused,
+        progress,
+        waitingForSpace,
+        waitingForWifi,
+        waitingForNetwork
+      ) = context.select((DownloadManagerCubit manager) {
+        final state = manager.state;
+        return (
+          state.pausedVideoIds.contains(video.videoId),
+          state.downloadProgresses[video.videoId],
+          state.waitingForSpaceFor(video),
+          state.waitingForWifiFor(video),
+          state.waitingForNetworkFor(video),
+        );
+      });
 
       String status() {
         if (ready) {
-          return library.catalogArtistByline(
+          return aliases.catalogArtistByline(
               video.musicMetadata!.artist, video.musicMetadata!.artistCredits);
         }
         if (video.authenticationRequired ||
@@ -3436,7 +3588,10 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
               preserveChild: true,
               child: MusicStatusTitle.download(
                   file: video, child: Text(video.musicMetadata!.title))),
-          subtitle: Text(status()),
+          subtitle: ready && !isTv
+              ? _libraryArtists(
+                  playingArtistCredits(video.musicMetadata!, video), aliases)
+              : Text(status()),
           onLongPress: selected == null && ready ? openSongMenu : null,
           onTap: selected != null
               ? () => _toggleLibrarySelection(video.videoId)
@@ -3464,7 +3619,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                   : video.downloadComplete
                       ? null
                       : queueActions());
-      return Column(key: rowKey(video), children: [
+      return Column(children: [
         MusicSongRowSwipe(
           trailingInset: 112,
           onAction: selected == null && ready
@@ -3505,6 +3660,12 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                 child: LinearProgressIndicator(value: progress.fraction)),
           ),
       ]);
+    }
+
+    return SliverChildBuilderDelegate((_, index) {
+      final video = videos[index];
+      return Builder(
+          key: rowKey(video), builder: (context) => buildRow(context, video));
     },
         childCount: videos.length,
         findChildIndexCallback: (key) => positions[key]);
@@ -3515,6 +3676,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
     final player = context.read<PlayerCubit?>();
     final manager = context.read<DownloadManagerCubit>();
     return PopupMenuButton<Future<void> Function()>(
+      useRootNavigator: true,
       key: const ValueKey('music-downloads-actions'),
       enabled: hasCompletedSongs && player != null,
       onSelected: (command) => unawaited(command()),
@@ -3535,10 +3697,13 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
         Future<void> apply({required bool enqueue}) async {
           if (player == null || !isCurrent()) return;
           if (enqueue && !player.canAddMusicDownloadsToQueue) return;
-          final files = _musicDownloadOrder.sort(
+          final ordered = _musicDownloadOrder.sort(
               _musicDownloads(manager.state, session.library.profileId)
                   .where(_downloadReady));
-          if (files.isEmpty) return;
+          if (ordered.isEmpty) return;
+          final files =
+              await playableDownloads(context, ordered, isCurrent: isCurrent);
+          if (files.isEmpty || !isCurrent()) return;
           if (_findFilter == _LibraryFilter.downloads) {
             _libraryQueryFocus.unfocus();
           }
@@ -3583,17 +3748,18 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
           MusicDownloadSortField.album => locals.localMusicSortAlbum,
           MusicDownloadSortField.duration => locals.searchDuration,
         };
-    return PopupMenuButton<Future<void> Function()>(
+    return musicSortPopup<MusicDownloadSortField>(
+      context,
       key: const ValueKey('music-downloads-sort'),
       enabled: settings != null,
-      tooltip: locals.searchSortBy,
-      onSelected: (command) => unawaited(command()),
-      itemBuilder: (_) {
+      compact: compact,
+      fields: MusicDownloadSortField.values,
+      field: order.field,
+      descending: order.descending,
+      label: label,
+      onOpen: () {
         final session = MusicLibrarySession(context.read<AppCubit>());
-        Future<void> change({
-          MusicDownloadSortField? field,
-          bool? descending,
-        }) async {
+        return ({field, descending}) async {
           if (!mounted ||
               !session.isCurrent ||
               _filter != _LibraryFilter.downloads ||
@@ -3617,52 +3783,16 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                   SnackBar(content: Text(locals.musicLibraryActionError)));
             }
           }
-        }
-
-        return [
-          for (final field in MusicDownloadSortField.values)
-            CheckedPopupMenuItem(
-              checked: field == order.field,
-              value: () => change(field: field),
-              child: Text(label(field)),
-            ),
-          const PopupMenuDivider(),
-          for (final descending in [false, true])
-            CheckedPopupMenuItem(
-              checked: descending == order.descending,
-              value: () => change(descending: descending),
-              child: Text(descending
-                  ? locals.localMusicDescending
-                  : locals.localMusicAscending),
-            ),
-        ];
+        };
       },
-      icon: compact ? const Icon(Icons.sort) : null,
-      child: compact
-          ? null
-          : Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                Flexible(
-                  child: Text(label(order.field),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleSmall),
-                ),
-                const SizedBox(width: 8),
-                Icon(
-                    order.descending
-                        ? Icons.arrow_downward_rounded
-                        : Icons.arrow_upward_rounded,
-                    size: 16),
-              ]),
-            ),
     );
   }
 
-  Widget _downloads() =>
-      BlocBuilder<DownloadManagerCubit, DownloadManagerState>(
-          builder: (context, state) {
+  Widget _downloads() => BlocBuilder<DownloadManagerCubit,
+          DownloadManagerState>(
+      // A transfer tick must not re-sort or re-filter the collection.
+      buildWhen: (before, after) => before.videos != after.videos,
+      builder: (context, state) {
         final locals = AppLocalizations.of(context)!;
         final profileId = db.profileId;
         final library = MusicLibraryService.forProfile(db, profileId);
@@ -3683,7 +3813,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
         Widget content() {
           if (_findFilter != _LibraryFilter.downloads) {
             if (videos.isEmpty && selection == null) return _empty();
-            final duration = musicDurationLabel(
+            final duration = mediaDurationLabel(
                 locals,
                 videos
                     .where(_downloadReady)
@@ -3697,8 +3827,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                       children: [
                         LayoutBuilder(builder: (context, constraints) {
                           final width = constraints.maxWidth;
-                          final sortWidth =
-                              MediaQuery.textScalerOf(context).scale(116);
+                          final sortWidth = _sortLabelWidth(context);
                           final compact =
                               width < sortWidth + 4 * kMinInteractiveDimension;
                           return _libraryControlsRow(
@@ -3732,7 +3861,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                         child: ListView.custom(
                           key: PageStorageKey(('music-downloads', profileId)),
                           childrenDelegate:
-                              _downloadRows(state, videos, library),
+                              _downloadRows(videos, library.artistAliases),
                           semanticChildCount: videos.length,
                         ),
                       ),
@@ -3765,21 +3894,23 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
             valueListenable: _libraryQuery,
             builder: (context, input, _) {
               final terms = musicSearchTerms(input.text);
+              late final matcher = MusicSongSearchMatcher(input.text);
+              final aliases = library.artistAliases;
               final matches = terms.isEmpty
                   ? videos
                   : videos.where((video) {
                       final music = video.musicMetadata!;
-                      final text = _downloadSearchText[video] ??=
-                          normalizeMusicSearchText([
+                      final song =
+                          _downloadSearchText[video] ??= _SearchableSong([
                         music.title,
                         music.artist,
                         for (final credit in music.artistCredits) credit.name,
-                      ].join(' '));
-                      return musicSearchMatchesWithArtistAliases(
+                      ]);
+                      return song.matches(
                           terms,
-                          text,
+                          matcher,
                           catalogArtistSearchAliases(
-                              library, music.artistCredits));
+                              aliases, music.artistCredits));
                     }).toList();
               final readyMatches = matches.where(_downloadReady);
               return MusicScrollThumb(
@@ -3803,11 +3934,25 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                               ? _empty()
                               : Center(child: Text(locals.musicNoResults)),
                         )
-                      : SliverList(
-                          delegate: _downloadRows(state, matches, library)),
+                      : SliverList(delegate: _downloadRows(matches, aliases)),
                 ),
               );
             },
+          );
+        }
+
+        Widget storageSummary() {
+          final ids = videos.map((video) => video.videoId).toSet();
+          final files = videos.toSet();
+          return BlocSelector<DownloadManagerCubit, DownloadManagerState, bool>(
+            selector: (state) =>
+                state.downloadProgresses.keys.any(ids.contains),
+            builder: (_, transferring) => MusicDownloadStorageSummary(
+              key: ValueKey(('music-downloads-storage-summary', profileId)),
+              profileId: profileId,
+              downloads: files,
+              transferring: transferring,
+            ),
           );
         }
 
@@ -3816,13 +3961,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
             Container(
               alignment: AlignmentDirectional.centerStart,
               padding: const EdgeInsetsDirectional.fromSTEB(18, 6, 8, 4),
-              child: MusicDownloadStorageSummary(
-                key: ValueKey(('music-downloads-storage-summary', profileId)),
-                profileId: profileId,
-                downloads: videos.toSet(),
-                transferring: videos.any((video) =>
-                    state.downloadProgresses.containsKey(video.videoId)),
-              ),
+              child: storageSummary(),
             ),
           Expanded(child: content()),
         ]);
@@ -3859,18 +3998,81 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
     );
   }
 
+  Widget _headerMenu<T extends Object>(
+    BuildContext context, {
+    required Key key,
+    required String tooltip,
+    required Widget icon,
+    required List<PopupMenuEntry<T>> Function(MusicLibrarySession) items,
+    required ValueChanged<T> onSelected,
+    bool enabled = true,
+  }) =>
+      Builder(builder: (anchor) {
+        Future<void> open() async {
+          final session = MusicLibrarySession(context.read<AppCubit>());
+          if (!session.isCurrent) return;
+          // Rotation can replace the entire header while the menu is open.
+          final button = anchor.findRenderObject()! as RenderBox;
+          final overlay = Navigator.of(anchor, rootNavigator: true)
+              .overlay!
+              .context
+              .findRenderObject()! as RenderBox;
+          final origin = button.localToGlobal(Offset.zero, ancestor: overlay);
+          final choice = await showMenu<T>(
+            context: anchor,
+            useRootNavigator: true,
+            position: RelativeRect.fromRect(
+                origin & button.size, Offset.zero & overlay.size),
+            items: items(session),
+          );
+          if (choice != null && context.mounted && session.isCurrent) {
+            onSelected(choice);
+          }
+        }
+
+        return IconButton(
+          key: key,
+          tooltip: tooltip,
+          icon: icon,
+          onPressed: enabled ? open : null,
+        );
+      });
+
+  Widget _categoryMenu(BuildContext context, List<_LibraryFilter> filters) {
+    final locals = AppLocalizations.of(context)!;
+    final selected = _filter.category?.label(locals) ?? locals.musicSearchAll;
+    return _headerMenu<_LibraryFilter>(
+      context,
+      key: const ValueKey('music-library-category-menu'),
+      tooltip: '${locals.musicLayoutLibraryCategories} · $selected',
+      icon: Badge(
+          isLabelVisible: _filter != _LibraryFilter.all,
+          child: const Icon(Icons.filter_list)),
+      onSelected: _selectFilter,
+      items: (_) => [
+        for (final filter in [_LibraryFilter.all, ...filters])
+          CheckedPopupMenuItem(
+            key: ValueKey('music-library-tab-${filter.name}'),
+            value: filter,
+            checked: filter == _filter,
+            child:
+                Text(filter.category?.label(locals) ?? locals.musicSearchAll),
+          ),
+      ],
+    );
+  }
+
   Widget _libraryMoreMenu(BuildContext context, AppState state,
       {required bool canCustomize}) {
     final locals = AppLocalizations.of(context)!;
-    final session = MusicLibrarySession(context.read<AppCubit>());
-    return PopupMenuButton<VoidCallback>(
+    return _headerMenu<VoidCallback>(
+      context,
       key: const ValueKey('music-library-more'),
       tooltip: MaterialLocalizations.of(context).moreButtonTooltip,
+      icon: Icon(Icons.adaptive.more),
       enabled: !state.globalLoading && !state.sessionRecoveryRequired,
-      onSelected: (action) {
-        if (mounted && session.isCurrent) action();
-      },
-      itemBuilder: (_) => [
+      onSelected: (action) => action(),
+      items: (session) => [
         if (canCustomize)
           _libraryMenuItem(
               'music-library-arrange',
@@ -3896,6 +4098,16 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
             () => Navigator.of(context).push<void>(MaterialPageRoute(
                 builder: (_) => const MusicScreenPrivacySurface(
                     child: MusicListeningStatisticsPage())))),
+        _libraryMenuItem(
+            'music-library-playlist-export-import', locals.playlistExportImport,
+            () async {
+          final id = await showPlaylistExportImport(context);
+          if (!mounted || !session.isCurrent || id == null) return;
+          setState(() {
+            _resetPlaylistSearch();
+            _playlistId = id;
+          });
+        }),
         _libraryMenuItem('music-library-takeout', locals.takeoutImport,
             () async {
           final imported = await showTakeoutImport(context);
@@ -3928,6 +4140,7 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
             before.sessionRecoveryRequired != after.sessionRecoveryRequired ||
             before.globalLoading != after.globalLoading,
         listener: (context, state) => setState(() {
+          _openPlaylist = null;
           _playlistId = null;
           _folderId = null;
           _resetPlaylistSearch();
@@ -3948,6 +4161,10 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
           final library = MusicLibraryService.forProfile(db, db.profileId);
           final playlistFolders =
               MusicPlaylistFolderService.forProfile(db, library.profileId);
+          final menuFilters = widget.sectionTabs != null &&
+              widget.headerActions != null &&
+              filters.isNotEmpty &&
+              MusicTabHeader.compactLandscape(context);
           final showLibraryChrome = !_playlistSearching &&
               !_playlistSelecting &&
               _findFilter == null &&
@@ -3980,8 +4197,11 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                           if (widget.headerActions case final actions?)
                             MusicTabHeader(
                               title: locals.musicLibrary,
+                              sectionTabs: widget.sectionTabs,
                               showBack: widget.showHeaderBack,
                               actions: [
+                                if (menuFilters)
+                                  _categoryMenu(context, filters),
                                 ...actions,
                                 _libraryMoreMenu(context, state,
                                     canCustomize: canCustomize),
@@ -4005,7 +4225,13 @@ class MusicLibraryPageState extends State<MusicLibraryPage> {
                                     canCustomize: canCustomize),
                               ]),
                             ),
-                        if (showLibraryChrome && filters.isNotEmpty)
+                        if ((!showLibraryChrome ||
+                                widget.headerActions == null) &&
+                            widget.sectionTabs != null)
+                          widget.sectionTabs!,
+                        if (showLibraryChrome &&
+                            filters.isNotEmpty &&
+                            !menuFilters)
                           SingleChildScrollView(
                             scrollDirection: Axis.horizontal,
                             padding: const EdgeInsets.symmetric(horizontal: 12),

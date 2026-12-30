@@ -21,6 +21,19 @@ enum PlaybackCacheCompanionPolicy {
   refresh,
 }
 
+/// Shared only while building the fallback sources of one playback plan.
+/// The selected URL, route grants and Music opening still need per-source
+/// checks. Alternate uploads have source-dependent muxed entries.
+final class PlaybackCacheBatch {
+  ({
+    Video video,
+    Server server,
+    int? companion,
+    String sessionId,
+    Map<String, Map<String, Object?>> resources,
+  })? _index;
+}
+
 /// Transient source metadata for the native playback cache, never HTTP headers.
 ///
 /// Only native hashed keys may be persisted. Resource URLs retain their exact
@@ -35,7 +48,9 @@ Map<String, Object?>? playbackCacheIdentity({
   bool mediaCompanions = false,
   bool alternateMusicUpload = false,
   AdaptiveFormat? progressiveMusicAudio,
+  String? preferredMusicAudio,
   Video? openingFor,
+  PlaybackCacheBatch? batch,
   PlaybackCacheCompanionPolicy companionPolicy =
       PlaybackCacheCompanionPolicy.unchanged,
 }) {
@@ -73,7 +88,7 @@ Map<String, Object?>? playbackCacheIdentity({
           ? null
           : alternateMusicAudioUrl(candidate, server);
     }
-    final parsed = parseMediaUrl(candidate);
+    final parsed = resolveMediaReference(candidate, server);
     return parsed == null
         ? null
         : validatedMediaUrl(
@@ -84,7 +99,15 @@ Map<String, Object?>? playbackCacheIdentity({
     if (video.dashUrl != null) admit(video.dashUrl, adaptive: true),
     if (video.hlsUrl != null) admit(video.hlsUrl, adaptive: true),
   }..remove(null);
-  final resources = <String, Map<String, Object?>>{};
+  final index = alternateMusicUpload ? null : batch?._index;
+  final cached = index != null &&
+          identical(index.video, video) &&
+          identical(index.server, server) &&
+          index.companion == companion &&
+          index.sessionId == sessionId
+      ? index.resources
+      : null;
+  final resources = cached ?? <String, Map<String, Object?>>{};
 
   Map<String, Object?> sessionResource(String url) => {
         'url': url,
@@ -106,15 +129,16 @@ Map<String, Object?>? playbackCacheIdentity({
         (resources.length >= 511 && !resources.containsKey(url))) {
       return;
     }
-    final fallback = sessionResource(url);
-    final resource = representation == null || fallback['manifest'] == true
-        ? fallback
-        : <String, Object?>{
-            'url': url,
-            'key': representation,
-            'persistent': true,
-            'manifest': false,
-          };
+    late final fallback = sessionResource(url);
+    final resource =
+        representation == null || manifests.contains(url) || _isManifestUrl(url)
+            ? fallback
+            : <String, Object?>{
+                'url': url,
+                'key': representation,
+                'persistent': true,
+                'manifest': false,
+              };
     final previous = resources[url];
     // A URL described as two incompatible representations cannot safely inherit
     // either persistent identity. Exact session URL identity remains usable.
@@ -123,29 +147,34 @@ Map<String, Object?>? playbackCacheIdentity({
         : resource;
   }
 
-  for (final format in video.adaptiveFormats ?? const []) {
-    if (alternateMusicUpload &&
-        !format.type.trim().toLowerCase().startsWith('audio/')) {
-      continue;
-    }
-    final url = admit(format.url);
-    if (url == null) continue;
-    add(
-        url,
-        _representationKey(
-            url: url,
-            itag: format.itag,
-            clen: format.clen,
-            lmt: format.lmt,
-            type: format.type,
-            audioTrack: format.audioTrack?.id,
-            companion: companion));
-  }
-  if (!alternateMusicUpload) {
-    for (final format in video.formatStreams ?? const []) {
+  if (cached == null) {
+    for (final format in video.adaptiveFormats ?? const []) {
+      if (alternateMusicUpload &&
+          !format.type.trim().toLowerCase().startsWith('audio/')) {
+        continue;
+      }
       final url = admit(format.url);
       if (url == null) continue;
-      final query = _query(url) ?? const <String, List<String>>{};
+      add(
+          url,
+          _representationKey(
+              url: url,
+              itag: format.itag,
+              clen: format.clen,
+              lmt: format.lmt,
+              type: format.type,
+              audioTrack: format.audioTrack?.id,
+              companion: companion));
+    }
+    for (final format in video.formatStreams ?? const []) {
+      final url = admit(format.url);
+      if (url == null ||
+          alternateMusicUpload &&
+              (url != admittedSource || format.isLegacyHd720)) {
+        continue;
+      }
+      final query = mediaPlaybackParameters(Uri.tryParse(url)) ??
+          const <String, List<String>>{};
       add(
           url,
           _representationKey(
@@ -157,11 +186,21 @@ Map<String, Object?>? playbackCacheIdentity({
               audioTrack: format.audioTrack?.id,
               companion: companion));
     }
+    if (batch != null && !alternateMusicUpload) {
+      batch._index = (
+        video: video,
+        server: server,
+        companion: companion,
+        sessionId: sessionId,
+        resources: resources
+      );
+    }
   }
   if (alternateMusicUpload && !resources.containsKey(admittedSource)) {
     return null;
   }
-  resources.putIfAbsent(admittedSource, () => sessionResource(admittedSource));
+  // Unknown URLs on one rendition must not enter another rendition's table.
+  final selected = resources[admittedSource] ?? sessionResource(admittedSource);
 
   final music = openingFor?.musicMetadata ?? video.musicMetadata;
   final seconds = video.lengthSeconds;
@@ -177,7 +216,7 @@ Map<String, Object?>? playbackCacheIdentity({
       mime.startsWith('audio/') &&
       !mime.toLowerCase().contains('mpegurl') &&
       admit(progressiveMusicAudio.url) == admittedSource &&
-      resources[admittedSource]?['manifest'] == false;
+      selected['manifest'] == false;
   final musicSong = canPrepareOpening &&
           !alternateMusicUpload &&
           openingFor == null &&
@@ -188,13 +227,15 @@ Map<String, Object?>? playbackCacheIdentity({
           seconds > 0 &&
           byteLength != null &&
           byteLength > 0 &&
-          (mime == 'audio/mp4' || mime == 'audio/webm') &&
-          resources[admittedSource]?['persistent'] == true
+          const {'audio/mp4', 'audio/webm', 'audio/mpeg'}.contains(mime) &&
+          selected['persistent'] == true
       ? {
           'title': music.title,
           'artist': music.artist,
           'lengthSeconds': seconds,
           'byteLength': byteLength,
+          if (video.canRoutePublicly && preferredMusicAudio != null)
+            'preference': preferredMusicAudio,
         }
       : null;
 
@@ -222,7 +263,7 @@ Map<String, Object?>? playbackCacheIdentity({
         case final context?)
       'gatewayContext': context.encoded,
     'resources': [
-      resources[admittedSource]!,
+      selected,
       ...resources.entries
           .where((entry) => entry.key != admittedSource)
           .take(511)
@@ -250,18 +291,12 @@ String? _representationKey({
       type.length > 256) {
     return null;
   }
-  final query = _query(url, includePlaybackPath: true);
+  final query =
+      mediaPlaybackParameters(Uri.tryParse(url), includePlaybackPath: true);
   if (query == null) return null;
   // A partial URL has a different byte-zero from the complete representation.
   // Treat it conservatively until a segment-aware identity is explicitly given.
-  if (query.keys.any((name) => const {
-        'range',
-        'sq',
-        'segment',
-        'segment_index',
-        'start',
-        'end',
-      }.contains(name.toLowerCase()))) {
+  if (query.keys.any(isMediaSliceParameter)) {
     return null;
   }
   for (final field in [
@@ -309,37 +344,6 @@ String? _representationKey({
 String? _single(Map<String, List<String>> query, String name) {
   final values = query[name];
   return values?.length == 1 ? values!.single : null;
-}
-
-final _rawMimePair = RegExp(r'/mime/(\w+)/(\w+)');
-
-Map<String, List<String>>? _query(String value,
-    {bool includePlaybackPath = false}) {
-  try {
-    final uri = Uri.parse(value);
-    final query = uri.queryParametersAll;
-    if (!includePlaybackPath || !uri.pathSegments.contains('videoplayback')) {
-      return query;
-    }
-    // Invidious also accepts /videoplayback/key/value. It pairs a raw
-    // mime/audio/mp4 as one value, just like mime/audio%2Fmp4.
-    final path = uri.path.replaceAllMapped(
-        _rawMimePair, (match) => '/mime/${match[1]}%2F${match[2]}');
-    final fields = path.split('/').map(Uri.decodeComponent).toList();
-    final start = fields.indexOf('videoplayback') + 1;
-    if (start == 0 || start >= fields.length) return query;
-    final parameters =
-        query.map((key, values) => MapEntry(key, values.toList()));
-    for (int index = start; index < fields.length; index += 2) {
-      final key = fields[index];
-      parameters
-          .putIfAbsent(key, () => [])
-          .add(index + 1 < fields.length ? fields[index + 1] : '');
-    }
-    return parameters;
-  } on FormatException {
-    return null;
-  }
 }
 
 String? _positiveInteger(String? value) {

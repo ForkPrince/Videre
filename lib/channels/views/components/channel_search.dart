@@ -2,6 +2,7 @@
 // ChannelContent.kt, ChannelViewModel.kt and ChannelSearchResults.kt at
 // 565d1f7a. Submit and pagination use Videre's admitted Invidious route.
 
+import 'package:clipious/search/views/components/voice_search_field.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
@@ -125,6 +126,7 @@ class _ChannelSearchPaneState extends State<_ChannelSearchPane> {
   bool _loading = false;
   bool _error = false;
   bool _hasMore = false;
+  bool _noNewVideos = false;
 
   @override
   void initState() {
@@ -153,6 +155,7 @@ class _ChannelSearchPaneState extends State<_ChannelSearchPane> {
       _results.clear();
       _loading = false;
       _hasMore = false;
+      _noNewVideos = false;
       _request++;
     });
     _loadPage();
@@ -208,9 +211,13 @@ class _ChannelSearchPaneState extends State<_ChannelSearchPane> {
       await check();
       if (!sameConnection()) throw const _ChannelSearchRetired();
       setState(() {
+        final previousCount = _results.length;
         for (final video in result.videos) {
           _results.putIfAbsent(video.videoId, () => video);
         }
+        // Overlapping pages can precede fresh results. Let the user keep paging.
+        _noNewVideos =
+            page > 1 && result.rawCount > 0 && _results.length == previousCount;
         _hasMore =
             result.rawCount > 0 && _page < Service.channelSearchMaximumPage;
         _page++;
@@ -242,8 +249,10 @@ class _ChannelSearchPaneState extends State<_ChannelSearchPane> {
           icon: const Icon(Icons.close_rounded),
         ),
         titleSpacing: 0,
-        title: TextField(
-          key: const ValueKey('channel-search-query'),
+        title: VoiceSearchField(
+          mode: VoiceSearchMode.online,
+          scope: widget.channelId,
+          fieldKey: const ValueKey('channel-search-query'),
           autofocus: true,
           focusNode: _focus,
           controller: _field,
@@ -289,10 +298,15 @@ class _ChannelSearchPaneState extends State<_ChannelSearchPane> {
                       children: [
                         if (_error)
                           Text(locals.itemlistErrorGeneric)
+                        else if (_noNewVideos)
+                          Semantics(
+                              liveRegion: true,
+                              child: Text(locals.subscriptionGroupNoNewVideos))
                         else if (videos.isEmpty)
                           Text(locals.nVideos(0)),
                         if (_error || _hasMore)
                           TextButton.icon(
+                            key: const ValueKey('channel-search-page-action'),
                             onPressed: _loadPage,
                             icon: Icon(_error
                                 ? Icons.refresh_rounded

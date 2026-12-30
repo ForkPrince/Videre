@@ -3,12 +3,16 @@ import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' as app;
+import 'package:clipious/music/models/device_music_artwork_preferences.dart';
 import 'package:clipious/music/models/music_background_playback.dart';
 import 'package:clipious/music/models/music_mini_player_preferences.dart';
 import 'package:clipious/music/models/music_song_row_swipe_action.dart';
 import 'package:clipious/music/models/music_song_tap_queue_scope.dart';
 import 'package:clipious/music/models/music_player_appearance.dart';
+import 'package:clipious/music/services/music_lyrics_preferences.dart';
+import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
+import 'package:clipious/settings/models/music_settings_group.dart';
 import 'package:clipious/settings/models/music_unavailable_song_action.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/settings/views/components/music_provider_settings.dart';
@@ -43,21 +47,116 @@ void main() {
     await db.close();
   });
 
-  Future<void> showSettings(WidgetTester tester) async {
+  Future<void> showSettings(WidgetTester tester,
+      [MusicSettingsGroup? group]) async {
     await tester.pumpWidget(MultiBlocProvider(
       providers: [
         BlocProvider.value(value: appCubit),
         BlocProvider.value(value: settings),
       ],
-      child: const MaterialApp(
+      child: MaterialApp(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: Scaffold(
-            body: SingleChildScrollView(child: MusicProviderSettings())),
+            body: SingleChildScrollView(
+                child: MusicProviderSettings(group: group))),
       ),
     ));
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+      'Downloads settings ignore changes to the playback and queue groups',
+      (tester) async {
+    final counter = _SettingsReads(db as SembastSqfDb);
+    db = counter;
+    await showSettings(tester, MusicSettingsGroup.queueAndControls);
+    await showSettings(tester, MusicSettingsGroup.downloadsAndStorage);
+    expect(counter.reads[musicDownloadFormatSettingName], 1);
+    counter.reads.clear();
+    await tester.runAsync(() => settings.setMusicQueuePrefetchCount(5));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => settings.setMusicPauseAtZeroVolume(true));
+    await tester.pumpAndSettle();
+    expect(counter.reads[musicDownloadFormatSettingName] ?? 0, 0);
+  });
+
+  testWidgets(
+      'device artwork rows share one snapshot and dialogs read live values',
+      (tester) async {
+    final counter = _SettingsReads(db as SembastSqfDb);
+    db = counter;
+    const keys = [
+      deviceMusicArtworkLoadingSettingName,
+      deviceMusicArtworkSourceSettingName,
+      deviceMusicArtworkQualitySettingName,
+      deviceMusicArtworkCropSettingName,
+    ];
+    List<int> reads() => [for (final key in keys) counter.reads[key] ?? 0];
+    await showSettings(tester, MusicSettingsGroup.libraryAndPrivacy);
+    expect(reads(), [1, 1, 1, 1]);
+    counter.reads.clear();
+    await tester.runAsync(() => DeviceMusicArtworkPreferences.setQuality(
+        db, DeviceMusicArtworkQuality.high));
+    await tester.pumpAndSettle();
+    final tile =
+        find.byKey(const ValueKey('device-music-artwork-quality-setting'));
+    expect(
+        find.descendant(of: tile, matching: find.text('High')), findsOneWidget);
+    expect(reads(), [1, 1, 1, 1]);
+
+    // A database change can precede the revision notification.
+    await tester.runAsync(() => db.saveSetting(
+        SettingsValue(deviceMusicArtworkQualitySettingName, 'balanced')));
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    final balanced =
+        find.byKey(const ValueKey('device-music-artwork-quality-balanced'));
+    expect(tester.widget<ListTile>(balanced).selected, isTrue);
+    final original = db.forProfile(db.profileId);
+    final other = (await tester
+        .runAsync(() => db.createProfile('Other artwork profile')))!;
+    await tester.runAsync(() => db.useProfile(other.id));
+    await tester.pumpAndSettle();
+    await tester
+        .tap(find.byKey(const ValueKey('device-music-artwork-quality-high')));
+    await tester.pumpAndSettle();
+    for (final owner in [original, db]) {
+      expect(DeviceMusicArtworkPreferences.forDatabase(owner).quality,
+          DeviceMusicArtworkQuality.balanced);
+    }
+  });
+
+  testWidgets(
+      'provider switches retire pending actions during a session change',
+      (tester) async {
+    await showSettings(tester);
+    SwitchListTile tile(String id) =>
+        tester.widget<SwitchListTile>(find.byKey(ValueKey(id)));
+    const key = 'music-lrclib-setting';
+    final oldChange = tile(key).onChanged!;
+    expect(isLrclibEnabled(), isFalse);
+    appCubit.setGlobalLoading(true);
+    oldChange(true);
+    await tester.pumpAndSettle();
+    expect(isLrclibEnabled(), isFalse);
+    for (final id in [
+      key,
+      'music-community-cover-setting',
+      'music-similar-radio-setting',
+      'device-music-artwork-loading-setting',
+    ]) {
+      expect(tile(id).onChanged, isNull, reason: id);
+    }
+
+    appCubit.setGlobalLoading(false);
+    await tester.pumpAndSettle();
+    tile(key).onChanged!(true);
+    await tester.pumpAndSettle();
+    expect(isLrclibEnabled(), isTrue);
+    expect(tile(key).value, isTrue);
+  });
 
   testWidgets('upcoming song buffer defaults to three and saves all choices', (
     tester,
@@ -77,6 +176,144 @@ void main() {
       await tester.tap(option);
       await tester.pumpAndSettle();
       expect(SettingsState.init().musicQueuePrefetchCount, count);
+    }
+  });
+
+  testWidgets('browse preloading needs local consent and shows when paused',
+      (tester) async {
+    await showSettings(tester);
+    final tile = find.byKey(const ValueKey('music-browse-preload-setting'));
+    expect(tester.widget<SwitchListTile>(tile).value, isFalse);
+    expect(find.textContaining('song IDs'), findsOneWidget);
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(SettingsState.init().preloadMusicWhileBrowsing, isTrue);
+    expect(
+        UserBackup.validSetting(
+            SettingsValue(preloadMusicWhileBrowsingSettingName, 'true')),
+        isFalse);
+
+    await tester.runAsync(() => settings.setMusicQueuePrefetchCount(0));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Paused because Buffer upcoming songs is off'),
+        findsOneWidget);
+    // The user can revoke consent even when buffering is suspended.
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(SettingsState.init().preloadMusicWhileBrowsing, isFalse);
+  });
+
+  testWidgets('browse openings need separate consent and both prerequisites',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await showSettings(tester);
+    final tile =
+        find.byKey(const ValueKey('music-browse-openings-preload-setting'));
+    final openingHelp =
+        find.descendant(of: tile, matching: find.textContaining('256 KiB'));
+    expect(tester.widget<SwitchListTile>(tile).value, isFalse);
+    expect(settings.state.canPreloadMusicOpeningsWhileBrowsing, isFalse);
+    expect(openingHelp, findsOneWidget);
+    expect(
+        tester.widget<Text>(openingHelp).data, contains('On unmetered Wi-Fi'));
+    expect(find.textContaining('Paused until both required settings are on'),
+        findsOneWidget);
+    await tester.ensureVisible(tile);
+    final help = tester.getRect(openingHelp);
+    expect(tester.getRect(tile).contains(help.bottomRight - const Offset(1, 1)),
+        isTrue);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(settings.state.preloadMusicOpeningsWhileBrowsing, isTrue);
+    expect(settings.state.preloadMusicWhileBrowsing, isFalse);
+    expect(settings.state.canPreloadMusicOpeningsWhileBrowsing, isFalse);
+
+    await tester.runAsync(() => settings.setPreloadMusicWhileBrowsing(true));
+    await tester.pumpAndSettle();
+    expect(settings.state.canPreloadMusicOpeningsWhileBrowsing, isTrue);
+    expect(find.textContaining('Paused until both required settings are on'),
+        findsNothing);
+
+    await tester.runAsync(() => settings.setMusicQueuePrefetchCount(0));
+    await tester.pumpAndSettle();
+    expect(settings.state.canPreloadMusicOpeningsWhileBrowsing, isFalse);
+    expect(tester.widget<SwitchListTile>(tile).value, isTrue);
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(settings.state.preloadMusicOpeningsWhileBrowsing, isFalse);
+  });
+
+  testWidgets('approved media host preload has its own consent and pauses',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 640);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.runAsync(() async {
+      await settings.setPreloadMusicWhileBrowsing(true);
+      await settings.setPreloadMusicOpeningsWhileBrowsing(true);
+    });
+    await showSettings(tester);
+    final tile = find.byKey(
+        const ValueKey('music-browse-companion-openings-preload-setting'));
+    final help = find.descendant(
+        of: tile, matching: find.textContaining('connection’s IP address'));
+    final paused = find.descendant(
+        of: tile, matching: find.textContaining('Paused until Preload song'));
+    expect(tester.widget<SwitchListTile>(tile).value, isFalse);
+    expect(
+        settings.state.canPreloadMusicCompanionOpeningsWhileBrowsing, isFalse);
+    expect(help, findsOneWidget);
+    expect(find.textContaining('only in memory'), findsOneWidget);
+    expect(paused, findsNothing);
+    await tester.ensureVisible(tile);
+    expect(
+        tester
+            .getRect(tile)
+            .contains(tester.getRect(help).bottomRight - const Offset(1, 1)),
+        isTrue);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(
+        settings.state.canPreloadMusicCompanionOpeningsWhileBrowsing, isTrue);
+
+    await tester
+        .runAsync(() => settings.setPreloadMusicOpeningsWhileBrowsing(false));
+    await tester.pumpAndSettle();
+    expect(
+        settings.state.canPreloadMusicCompanionOpeningsWhileBrowsing, isFalse);
+    expect(tester.widget<SwitchListTile>(tile).value, isTrue);
+    expect(paused, findsOneWidget);
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(settings.state.preloadMusicCompanionOpeningsWhileBrowsing, isFalse);
+  });
+
+  test('browse openings and companion consent stay local to the profile',
+      () async {
+    final second = await db.createProfile('Another listener');
+    final secondDb = db.forProfile(second.id);
+    final initial = SettingsState.init();
+    expect(initial.preloadMusicOpeningsWhileBrowsing, isFalse);
+    expect(initial.preloadMusicCompanionOpeningsWhileBrowsing, isFalse);
+    await settings.setPreloadMusicOpeningsWhileBrowsing(true);
+    await settings.setPreloadMusicCompanionOpeningsWhileBrowsing(true);
+    expect(SettingsState.init().preloadMusicCompanionOpeningsWhileBrowsing,
+        isTrue);
+    for (final key in [
+      preloadMusicOpeningsWhileBrowsingSettingName,
+      preloadMusicCompanionOpeningsWhileBrowsingSettingName,
+    ]) {
+      expect(db.getSettings(key)?.value, 'true');
+      expect(secondDb.getSettings(key), isNull);
+      expect(UserBackup.validSetting(SettingsValue(key, 'true')), isFalse);
     }
   });
 
@@ -630,4 +867,19 @@ void main() {
       );
     },
   );
+}
+
+class _SettingsReads extends SembastSqfDb {
+  _SettingsReads(SembastSqfDb source) : super(source.db);
+
+  final reads = <String, int>{};
+
+  @override
+  Future<void> upsertServer(Server server) async => super.upsertServer(server);
+
+  @override
+  SettingsValue? getSettings(String name) {
+    reads[name] = (reads[name] ?? 0) + 1;
+    return super.getSettings(name);
+  }
 }

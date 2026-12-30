@@ -14,7 +14,6 @@ import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.container.Mp4TimestampData;
 import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl;
 import androidx.media3.exoplayer.DefaultLoadControl;
-import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.LivePlaybackSpeedControl;
 import androidx.media3.exoplayer.LoadControl;
@@ -54,11 +53,17 @@ import androidx.media3.exoplayer.source.SilenceMediaSource; // Deprecated
 import androidx.media3.common.TrackGroup;
 import androidx.media3.exoplayer.dash.DashMediaSource; // Deprecated
 import androidx.media3.exoplayer.dash.DefaultDashChunkSource;
+import androidx.media3.exoplayer.dash.manifest.DashManifest;
+import androidx.media3.exoplayer.dash.manifest.DashManifestParser;
 import androidx.media3.exoplayer.hls.HlsMediaSource; // Deprecated
 import androidx.media3.exoplayer.hls.HlsDataSourceFactory;
 import androidx.media3.exoplayer.trackselection.TrackSelectionArray;
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo;
 import androidx.media3.datasource.DataSource;
-import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException;
+import androidx.media3.datasource.TransferListener;
+import com.github.dvbeckwitt.videre.proxy.AudioTimestampRenderersFactory;
 import com.github.dvbeckwitt.videre.proxy.MediaOriginFailure;
 import com.github.dvbeckwitt.videre.proxy.NadekoMediaRefusal;
 import com.github.dvbeckwitt.videre.proxy.NativeHttpRetryPolicy;
@@ -76,7 +81,9 @@ import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler;
 import io.flutter.plugin.common.MethodChannel.Result;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -85,6 +92,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 public class AudioPlayer implements MethodCallHandler, Player.Listener, MetadataOutput {
     public static final int ERROR_ABORT = 10000000;
@@ -102,12 +113,32 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     private long updatePosition;
     private long updateTime;
     private long bufferedPosition;
-    private long sourceRevision;
+    private volatile long sourceRevision;
+    private Long videreLoadRevision;
+    private int automaticTransitionIndex = -1;
+    private static final ThreadPoolExecutor albumSnapshotWorker = new ThreadPoolExecutor(
+            0, 1, 15, TimeUnit.SECONDS, new SynchronousQueue<>(),
+            work -> new Thread(work, "Videre album cache read"));
+    private AlbumSnapshot preparedAlbumSnapshot;
+
+    private static final class AlbumSnapshot {
+        final String uri;
+        final Object cache;
+        final DataSource.Factory factory;
+
+        AlbumSnapshot(String uri, Object cache, DataSource.Factory factory) {
+            this.uri = uri;
+            this.cache = cache;
+            this.factory = factory;
+        }
+    }
+    private NetworkOpening opening;
     private Long seekPos;
     private Result prepareResult;
     private Result playResult;
     private Result seekResult;
     private Map<String, MediaSource> mediaSources = new HashMap<String, MediaSource>();
+    private final Map<String, ProgressiveSource> progressiveSources = new HashMap<>();
     private IcyInfo icyInfo;
     private IcyHeaders icyHeaders;
     private AudioAttributes pendingAudioAttributes;
@@ -131,6 +162,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     private Map<String, Object> pendingPlaybackEvent;
 
     private ExoPlayer player;
+    private boolean disposed;
     private Integer audioSessionId;
     private Integer errorCode;
     private String errorMessage;
@@ -193,20 +225,16 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                 .setAudioOffloadMode((Integer)audioOffloadPreferences.get("audioOffloadMode"))
                 .build();
         } else {
-            final int offloadMode = offloadSchedulingEnabled
+            final int offloadMode = this.offloadSchedulingEnabled
                 ? AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
                 : AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED;
             this.audioOffloadPreferences = new AudioOffloadPreferences.Builder()
-                .setIsGaplessSupportRequired(!offloadSchedulingEnabled)
-                .setIsSpeedChangeSupportRequired(!offloadSchedulingEnabled)
+                .setIsGaplessSupportRequired(!this.offloadSchedulingEnabled)
+                .setIsSpeedChangeSupportRequired(!this.offloadSchedulingEnabled)
                 .setAudioOffloadMode(offloadMode)
                 .build();
         }
 
-        methodChannel = new MethodChannel(messenger, "com.ryanheise.just_audio.methods." + id);
-        methodChannel.setMethodCallHandler(this);
-        eventChannel = new BetterEventChannel(messenger, "com.ryanheise.just_audio.events." + id);
-        dataEventChannel = new BetterEventChannel(messenger, "com.ryanheise.just_audio.data." + id);
         processingState = ProcessingState.idle;
         if (audioLoadConfiguration != null) {
             Map<?, ?> loadControlMap = (Map<?, ?>)audioLoadConfiguration.get("androidLoadControl");
@@ -238,6 +266,11 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                 livePlaybackSpeedControl = builder.build();
             }
         }
+        // Configuration can fail. Publish the player only after it is usable.
+        methodChannel = new MethodChannel(messenger, "com.ryanheise.just_audio.methods." + id);
+        eventChannel = new BetterEventChannel(messenger, "com.ryanheise.just_audio.events." + id);
+        dataEventChannel = new BetterEventChannel(messenger, "com.ryanheise.just_audio.data." + id);
+        methodChannel.setMethodCallHandler(this);
     }
 
     private void startWatchingBuffer() {
@@ -307,23 +340,29 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     private static final class MusicCacheTag {
         final String sourceId;
         final Runnable confirmation;
+        final boolean pausedPreload;
 
-        MusicCacheTag(String sourceId, Runnable confirmation) {
+        MusicCacheTag(String sourceId, Runnable confirmation, boolean pausedPreload) {
             this.sourceId = sourceId;
             this.confirmation = confirmation;
+            this.pausedPreload = pausedPreload;
         }
     }
 
     @Override
     public void onEvents(Player player, Player.Events events) {
-        if (!(events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) || events.contains(Player.EVENT_TRACKS_CHANGED))
+        if (!(events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED)
+                || events.contains(Player.EVENT_TRACKS_CHANGED)
+                || events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED))
                 || player.getPlaybackState() != Player.STATE_READY) return;
         final MediaItem item = player.getCurrentMediaItem();
         final MediaItem.LocalConfiguration local = item == null ? null : item.localConfiguration;
         if (local == null || !(local.tag instanceof MusicCacheTag)) return;
+        final MusicCacheTag music = (MusicCacheTag) local.tag;
+        if (music.pausedPreload && !player.getPlayWhenReady()) return;
         final Tracks tracks = player.getCurrentTracks();
         if (tracks.isTypeSelected(C.TRACK_TYPE_AUDIO) && !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
-            ((MusicCacheTag) local.tag).confirmation.run();
+            music.confirmation.run();
         }
     }
 
@@ -347,7 +386,11 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         updatePosition();
         switch (reason) {
         case Player.DISCONTINUITY_REASON_AUTO_TRANSITION:
+            automaticTransitionIndex = newPosition.mediaItemIndex;
+            updateCurrentIndex();
+            break;
         case Player.DISCONTINUITY_REASON_SEEK:
+            automaticTransitionIndex = -1;
             updateCurrentIndex();
             break;
         }
@@ -373,7 +416,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                     }
                 }
             } catch (Exception e) {
-                e.printStackTrace();
+                Log.e(TAG, "Timeline seek failed: " + e.getClass().getSimpleName());
             }
         }
         lastPlaylistLength = player.getMediaItemCount();
@@ -394,8 +437,12 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     public void onPlaybackStateChanged(int playbackState) {
         switch (playbackState) {
         case Player.STATE_READY:
-            if (player.getPlayWhenReady())
+            // Media3 may have adjusted the seek. Publish the settled position
+            // even while paused, before completing the pending seek reply.
+            if (seekPos != null || player.getPlayWhenReady()) {
+                seekPos = null;
                 updatePosition();
+            }
             processingState = ProcessingState.ready;
             errorCode = null;
             errorMessage = null;
@@ -457,39 +504,25 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         // final playhead now so recovery resumes where playback stopped.
         final Result failedSeek = takeSeekResult();
         updatePosition();
-        int code = error.errorCode;
-        if (error instanceof ExoPlaybackException) {
-            final ExoPlaybackException exoError = (ExoPlaybackException)error;
-            code = exoError.type;
-            switch (exoError.type) {
-            case ExoPlaybackException.TYPE_SOURCE:
-                Log.e(TAG, "TYPE_SOURCE: " + exoError.getSourceException().getMessage());
-                break;
-
-            case ExoPlaybackException.TYPE_RENDERER:
-                Log.e(TAG, "TYPE_RENDERER: " + exoError.getRendererException().getMessage());
-                break;
-
-            case ExoPlaybackException.TYPE_UNEXPECTED:
-                Log.e(TAG, "TYPE_UNEXPECTED: " + exoError.getUnexpectedException().getMessage());
-                break;
-
-            default:
-                Log.e(TAG, "default ExoPlaybackException: " + exoError.getUnexpectedException().getMessage());
-            }
-        } else {
-            Log.e(TAG, "default PlaybackException: " + error.getMessage());
-        }
+        // The typed callback below feeds the opt-in diagnostics in Dart.
+        // Native exception messages can contain the entire signed media URI.
+        final int code = error instanceof ExoPlaybackException
+                ? ((ExoPlaybackException) error).type : error.errorCode;
         final Long retryAfterMillis = NativeHttpRetryPolicy.retryAfterMillis(error);
+        final MediaItem item = player.getCurrentMediaItem();
         final Map<String, Object> details = mapOf(
                 "index", currentIndex,
                 "mediaOriginBlocked", MediaOriginFailure.isBlocked(error),
                 "nadekoMediaRefused", NadekoMediaRefusal.isPresent(error),
+                "mediaAccessRefused", BackendRetryability.isMediaAccessRefused(error, item),
+                "manifestHttpStatus", BackendRetryability.manifestHttpStatus(error, item),
                 "retryAfterMillis", retryAfterMillis,
                 "hasInstanceCooldown", retryAfterMillis != null,
-                "renditionUnplayable", BackendRetryability.isRenditionUnplayable(error, player.getCurrentMediaItem()),
-                "uploadUnavailable", BackendRetryability.isMissingUpload(error, player.getCurrentMediaItem()),
-                "backendRetryable", BackendRetryability.isRetryable(error));
+                "androidMediaFailure", BackendRetryability.mediaFailure(error, item),
+                "renditionUnplayable", BackendRetryability.isRenditionUnplayable(error, item),
+                "uploadUnavailable", BackendRetryability.isMissingUpload(error, item),
+                "backendRetryable", BackendRetryability.isRetryable(error),
+                "networkTransportFailure", BackendRetryability.isNetworkTransportFailure(error));
         sendError(code, error.getMessage(), details);
         if (failedSeek != null) failedSeek.error(String.valueOf(code), error.getMessage(), details);
     }
@@ -508,6 +541,11 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
 
     @Override
     public void onMethodCall(final MethodCall call, final Result result) {
+        // The messenger can queue a call with the old handler before removal.
+        if (disposed) {
+            result.error("player_disposed", "The audio player was disposed.", null);
+            return;
+        }
         // Optional sound controls must never initialise a decoder, and failures
         // must stay on their own method result rather than the playback stream.
         if (Boolean.TRUE.equals(call.argument("lazyAndroidEqualizer"))) {
@@ -517,6 +555,123 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         // A diagnostic probe must not create or reactivate a decoder.
         if ("getPlaybackProgress".equals(call.method)) {
             result.success(player == null ? null : getPlaybackProgress());
+            return;
+        }
+        if ("getSelectedAudioAdaptationSetId".equals(call.method)) {
+            String selected = null;
+            if (player != null) {
+                for (Tracks.Group group : player.getCurrentTracks().getGroups()) {
+                    if (group.getType() == C.TRACK_TYPE_AUDIO && group.isSelected()) {
+                        if (selected != null) {
+                            selected = null;
+                            break;
+                        }
+                        selected = group.getMediaTrackGroup().id;
+                    }
+                }
+            }
+            result.success(selected);
+            return;
+        }
+        if ("getPlaylistItem".equals(call.method)) {
+            result.success(player == null ? null : getPlaylistItem());
+            return;
+        }
+        if ("prepareCachedAlbumSuccessor".equals(call.method)) {
+            final Long revision = getLong(call.argument("nativeRevision"));
+            final Map<?, ?> source = call.argument("source");
+            if (!canAppendAlbumItem(revision) || source == null
+                    || !"progressive".equals(source.get("type"))) {
+                result.success(false);
+                return;
+            }
+            final String uri = (String) source.get("uri");
+            final Map<?, ?> cache = mapGet(source, "playbackCache");
+            final Object selection = cache == null ? null : cache.get("cachedMusic");
+            if (uri == null || !"videre-cache".equals(Uri.parse(uri).getScheme())
+                    || selection == null) {
+                result.success(false);
+                return;
+            }
+            try {
+                albumSnapshotWorker.execute(() -> {
+                    DataSource.Factory factory = null;
+                    try {
+                        factory = PlaybackMediaCache.cachedAlbumSnapshotFactory(context, uri, selection);
+                    } catch (Exception ignored) {
+                        // Expired admission or an evicted span is a missed preparation.
+                    }
+                    final AlbumSnapshot snapshot = factory == null ? null : new AlbumSnapshot(uri, selection, factory);
+                    handler.post(() -> {
+                        if (disposed || snapshot == null || !canAppendAlbumItem(revision)) {
+                            result.success(false);
+                            return;
+                        }
+                        preparedAlbumSnapshot = snapshot;
+                        handler.postDelayed(() -> {
+                            if (preparedAlbumSnapshot == snapshot) preparedAlbumSnapshot = null;
+                        }, 2000);
+                        result.success(true);
+                    });
+                });
+            } catch (RejectedExecutionException busy) {
+                result.success(false);
+            }
+            return;
+        }
+        if ("appendLocalSuccessor".equals(call.method)) {
+            final Long revision = getLong(call.argument("nativeRevision"));
+            final Map<?, ?> source = call.argument("source");
+            final Object url = source == null ? null : source.get("uri");
+            final String scheme = url instanceof String ? Uri.parse((String) url).getScheme() : null;
+            if (!canAppendAlbumItem(revision) || source == null
+                    || !"progressive".equals(source.get("type"))) {
+                result.success(false);
+                return;
+            }
+            try {
+                final MediaSource successor;
+                if ("file".equals(scheme) || "content".equals(scheme)) {
+                    successor = getAudioSource(source);
+                } else {
+                    final AlbumSnapshot snapshot = preparedAlbumSnapshot;
+                    final Map<?, ?> cache = mapGet(source, "playbackCache");
+                    if (snapshot == null || !snapshot.uri.equals(url) || cache == null
+                            || !snapshot.cache.equals(cache.get("cachedMusic"))) {
+                        result.success(false);
+                        return;
+                    }
+                    preparedAlbumSnapshot = null;
+                    successor = new ProgressiveSource(source, (String) source.get("id"), snapshot.factory).create(null);
+                }
+                automaticTransitionIndex = -1;
+                player.addMediaSource(successor);
+                result.success(true);
+            } catch (RuntimeException e) {
+                result.error("local_successor_error", "Could not append local audio", null);
+            }
+            return;
+        }
+        if ("trimLocalSuccessor".equals(call.method)) {
+            final Long revision = getLong(call.argument("nativeRevision"));
+            final Integer index = call.argument("index");
+            if (player == null || revision == null || revision != sourceRevision
+                    || index == null || (index != 0 && index != 1)
+                    || player.getMediaItemCount() != 2
+                    || player.getCurrentMediaItemIndex() == index
+                    || player.getPlaybackState() == Player.STATE_ENDED) {
+                result.success(false);
+                return;
+            }
+            player.removeMediaItem(index);
+            result.success(true);
+            return;
+        }
+        if ("getNetworkOpeningProgress".equals(call.method)
+                || "getNetworkOpeningIdleMillis".equals(call.method)) {
+            final Map<String, Object> progress = networkOpeningProgress(call.argument("audioSourceId"));
+            result.success(progress != null && "getNetworkOpeningIdleMillis".equals(call.method)
+                    ? progress.get("idleMillis") : progress);
             return;
         }
         if ("getCurrentFileAdvisory".equals(call.method)) {
@@ -545,14 +700,40 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                 Long initialPosition = getLong(call.argument("initialPosition"));
                 Integer initialIndex = call.argument("initialIndex");
                 Map<?, ?> audioSourceMap = call.argument("audioSource");
-                MediaSource[] children = getAudioSourcesArray(audioSourceMap.get("children"));
+                List<?> sourceMaps = mapGet(audioSourceMap, "children");
+                NetworkOpening pendingOpening = networkOpeningFor(sourceMaps);
+                List<MediaSource> children = pendingOpening == null
+                        ? getAudioSources(sourceMaps)
+                        : Collections.singletonList(progressiveSource((Map<?, ?>)sourceMaps.get(0))
+                                .create(pendingOpening));
                 ShuffleOrder shuffleOrder = decodeShuffleOrder(mapGet(audioSourceMap, "shuffleOrder"));
-                load(Arrays.asList(children), shuffleOrder,
+                videreLoadRevision = getLong(call.argument("videreLoadRevision"));
+                load(children, shuffleOrder, pendingOpening,
                         initialPosition == null ? C.TIME_UNSET : initialPosition / 1000,
                         initialIndex, result);
                 break;
             case "play":
                 play(result);
+                break;
+            case "playReady":
+                final Long requestedRevision = getLong(call.argument("videreLoadRevision"));
+                final boolean canPlay = requestedRevision != null
+                        && requestedRevision.equals(videreLoadRevision)
+                        && (processingState == ProcessingState.ready
+                            || processingState == ProcessingState.buffering)
+                        && player.getPlayerError() == null && seekResult == null;
+                if (canPlay) {
+                    if (Boolean.TRUE.equals(call.argument("preferMusicOffload"))) {
+                        try {
+                            preferMusicOffload();
+                        } catch (RuntimeException ignored) {
+                            // Unsupported offload preferences leave normal playback available.
+                        }
+                    }
+                    player.setPlayWhenReady(true);
+                    updatePosition();
+                }
+                result.success(canPlay);
                 break;
             case "pause":
                 pause();
@@ -664,14 +845,24 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                 break;
             }
         } catch (IllegalStateException e) {
-            e.printStackTrace();
-            result.error("Illegal state: " + e.getMessage(), e.toString(), null);
+            failCommand(result, "Illegal state: " + e.getMessage(), e);
         } catch (Exception e) {
-            e.printStackTrace();
-            result.error("Error: " + e, e.toString(), null);
+            failCommand(result, "Error: " + e, e);
         } finally {
             broadcastPendingPlaybackEvent();
         }
+    }
+
+    private void failCommand(Result result, String code, Exception error) {
+        // A synchronous Media3 rejection may follow registration of the asynchronous reply.
+        if (prepareResult == result) {
+            prepareResult = null;
+            processingState = ProcessingState.idle;
+            enqueuePlaybackEvent();
+        }
+        if (playResult == result) playResult = null;
+        if (seekResult == result) takeSeekResult();
+        result.error(code, error.toString(), null);
     }
 
     private ShuffleOrder decodeShuffleOrder(List<Integer> indexList) {
@@ -743,33 +934,40 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         Map<?, ?> map = (Map<?, ?>)json;
         String id = (String)map.get("id");
         switch ((String)map.get("type")) {
-        case "progressive": {
-            final DataSource.Factory dataSource = buildDataSourceFactory(map, PlaybackCacheRequest.PROGRESSIVE);
-            final Runnable confirmation = PlaybackMediaCache.musicConfirmation(dataSource);
-            return new ProgressiveMediaSource.Factory(dataSource,
-                    buildExtractorsFactory(mapGet(map, "options")))
-                    .setLoadErrorHandlingPolicy(new NerdVpnMediaLoadErrorPolicy())
-                    .createMediaSource(new MediaItem.Builder()
-                            .setUri(Uri.parse((String)map.get("uri")))
-                            .setTag(confirmation == null ? id : new MusicCacheTag(id, confirmation))
-                            .build());
-        }
-        case "dash":
-            return new DashMediaSource.Factory(
+        case "progressive":
+            return progressiveSource(map).create(null);
+        case "dash": {
+            final Uri uri = Uri.parse((String)map.get("uri"));
+            final MediaItem item = new MediaItem.Builder()
+                    .setUri(uri)
+                    .setMimeType(MimeTypes.APPLICATION_MPD)
+                    .setTag(new WatchAudioTrackSelector.Preference(map))
+                    .build();
+            final DashMediaSource.Factory factory = new DashMediaSource.Factory(
                     new DefaultDashChunkSource.Factory(buildDataSourceFactory(map, PlaybackCacheRequest.ADAPTIVE_MEDIA)),
                     buildDataSourceFactory(map, PlaybackCacheRequest.BYPASS))
-                    .setLoadErrorHandlingPolicy(new NerdVpnMediaLoadErrorPolicy())
-                    .createMediaSource(new MediaItem.Builder()
-                            .setUri(Uri.parse((String)map.get("uri")))
-                            .setMimeType(MimeTypes.APPLICATION_MPD)
-                            .setTag(id)
-                            .build());
+                    .setLoadErrorHandlingPolicy(new NerdVpnMediaLoadErrorPolicy());
+            final String inline = (String)map.get("inlineDashManifest");
+            if (inline == null) return factory.createMediaSource(item);
+            if (!"https".equalsIgnoreCase(uri.getScheme()) && !"http".equalsIgnoreCase(uri.getScheme())) {
+                throw new IllegalArgumentException("An inline DASH manifest requires a network origin.");
+            }
+            try (ByteArrayInputStream stream = new ByteArrayInputStream(inline.getBytes(StandardCharsets.UTF_8))) {
+                final DashManifest manifest = new DashManifestParser().parse(uri, stream);
+                if (manifest.dynamic) throw new IllegalArgumentException("An inline DASH manifest must be static.");
+                return factory.createMediaSource(manifest, item);
+            } catch (IOException | RuntimeException error) {
+                // Parser failures may contain signed child URLs.
+                throw new IllegalArgumentException("Invalid inline DASH manifest.");
+            }
+        }
         case "hls":
             return new HlsMediaSource.Factory(buildHlsDataSourceFactory(map))
                     .setLoadErrorHandlingPolicy(new NerdVpnMediaLoadErrorPolicy())
                     .createMediaSource(new MediaItem.Builder()
                             .setUri(Uri.parse((String)map.get("uri")))
                             .setMimeType(MimeTypes.APPLICATION_M3U8)
+                            .setTag(new WatchAudioTrackSelector.Preference(map))
                             .build());
         case "silence":
             return new SilenceMediaSource.Factory()
@@ -883,14 +1081,175 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
             userAgent = Util.getUserAgent(context, "just_audio");
         }
         final Map<?, ?> companions = mapGet(source, "mediaCompanions");
-        HttpDataSource.Factory http = ProxyDataSource.factory(userAgent, stringHeaders, sourceUri, companions);
-        return PlaybackMediaCache.factory(context, ProxyDataSource.withLocalSources(context, http),
+        final String pausedToken = playbackCache == null ? null : (String) playbackCache.get("pausedPlaybackToken");
+        final String scheme = Uri.parse(sourceUri).getScheme();
+        final boolean remoteAdaptive = request != PlaybackCacheRequest.PROGRESSIVE
+                && ("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme));
+        // Every child of a remote manifest belongs to its guarded media route.
+        // Local sources remain available for intentionally local audio files.
+        final DataSource.Factory upstream = remoteAdaptive
+                ? ProxyDataSource.playbackFactory(userAgent, stringHeaders, sourceUri, companions, pausedToken)
+                : ProxyDataSource.playbackFactory(context, userAgent, stringHeaders, sourceUri, companions, pausedToken);
+        return PlaybackMediaCache.factory(context, upstream,
                 sourceUri, playbackCache, request, companions);
     }
 
-    private void load(final List<MediaSource> mediaSources, ShuffleOrder shuffleOrder, final long initialPosition, final Integer initialIndex, final Result result) {
+    private ProgressiveSource progressiveSource(Map<?, ?> source) {
+        final String id = (String)source.get("id");
+        // Preserve the admitted data source and its cache/proxy epochs when
+        // a caller loads the same Music source again.
+        ProgressiveSource existing = progressiveSources.get(id);
+        if (existing == null) {
+            existing = new ProgressiveSource(source, id);
+            progressiveSources.put(id, existing);
+        }
+        return existing;
+    }
+
+    private final class ProgressiveSource {
+        final DataSource.Factory dataSource;
+        final Map<?, ?> options;
+        final MediaItem item;
+        final boolean hasChartBackup;
+
+        ProgressiveSource(Map<?, ?> source, String id) {
+            this(source, id, buildDataSourceFactory(source, PlaybackCacheRequest.PROGRESSIVE));
+        }
+
+        ProgressiveSource(Map<?, ?> source, String id, DataSource.Factory factory) {
+            dataSource = factory;
+            options = mapGet(source, "options");
+            final Runnable confirmation = PlaybackMediaCache.musicConfirmation(dataSource);
+            final Map<?, ?> cache = mapGet(source, "playbackCache");
+            hasChartBackup = cache != null && Boolean.TRUE.equals(cache.get("hasChartBackup"));
+            final boolean pausedPreload = cache != null && cache.get("pausedPlaybackToken") instanceof String;
+            item = new MediaItem.Builder()
+                    .setUri(Uri.parse((String)source.get("uri")))
+                    .setTag(confirmation == null ? id : new MusicCacheTag(id, confirmation, pausedPreload))
+                    .build();
+        }
+
+        MediaSource create(NetworkOpening opening) {
+            // The listener belongs to this load's MediaSource, even when an
+            // older load of the same source still has callbacks in flight.
+            final DataSource.Factory observed = opening == null ? dataSource : () -> {
+                final DataSource reader = dataSource.createDataSource();
+                reader.addTransferListener(opening);
+                return reader;
+            };
+            final NerdVpnMediaLoadErrorPolicy errors = opening == null
+                    ? new NerdVpnMediaLoadErrorPolicy()
+                    : new NerdVpnMediaLoadErrorPolicy() {
+                        @Override public long getRetryDelayMsFor(LoadErrorInfo info) {
+                            final boolean beforeFirstByte = opening.onLoadError();
+                            if (beforeFirstByte && hasChartBackup && item.localConfiguration != null
+                                    && info.exception instanceof InvalidResponseCodeException) {
+                                final InvalidResponseCodeException response = (InvalidResponseCodeException) info.exception;
+                                if (response.dataSpec.httpMethod == DataSpec.HTTP_METHOD_GET
+                                        && response.dataSpec.position == 0
+                                        && NativeHttpRetryPolicy.isMissingProgressiveUpload(
+                                                item.localConfiguration.uri, response)) {
+                                    return C.TIME_UNSET;
+                                }
+                            }
+                            return super.getRetryDelayMsFor(info);
+                        }
+                    };
+            return new ProgressiveMediaSource.Factory(observed, buildExtractorsFactory(options))
+                    .setLoadErrorHandlingPolicy(errors)
+                    .createMediaSource(item);
+        }
+    }
+
+    private static NetworkOpening networkOpeningFor(List<?> sources) {
+        if (sources.size() != 1) return null;
+        final Map<?, ?> source = (Map<?, ?>)sources.get(0);
+        if (!"progressive".equals(source.get("type")) || Boolean.TRUE.equals(source.get("podcast"))) return null;
+        final String scheme = Uri.parse((String)source.get("uri")).getScheme();
+        if (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) return null;
+        final Map<?, ?> cache = (Map<?, ?>)source.get("playbackCache");
+        if (cache != null && (cache.get("download") != null || cache.get("cachedMusic") != null)) return null;
+        return new NetworkOpening((String)source.get("id"));
+    }
+
+    /** Transfer callbacks run on loader threads. Snapshot both clocks and
+     * sticky byte evidence together for a pending Android load. */
+    private static final class NetworkOpening implements TransferListener {
+        final String id;
+        private DataSource activeTransfer;
+        private long startedAt;
+        private long lastActivity;
+        private boolean receivedBytes;
+        private int requestRevision;
+        private long networkBytes;
+        private boolean requestFailed;
+
+        NetworkOpening(String id) {
+            this.id = id;
+        }
+
+        @Override public synchronized void onTransferInitializing(DataSource source, DataSpec spec, boolean network) {
+            if (!network) return;
+            activeTransfer = source;
+            startedAt = lastActivity = SystemClock.uptimeMillis();
+            requestRevision++;
+            networkBytes = 0;
+            requestFailed = false;
+        }
+
+        @Override public synchronized void onTransferStart(DataSource source, DataSpec spec, boolean network) {
+            if (network && activeTransfer == source) lastActivity = SystemClock.uptimeMillis();
+        }
+
+        @Override public synchronized void onBytesTransferred(DataSource source, DataSpec spec, boolean network, int bytes) {
+            if (bytes <= 0) return;
+            receivedBytes = true;
+            if (network && activeTransfer == source) {
+                networkBytes += bytes;
+                lastActivity = SystemClock.uptimeMillis();
+            }
+        }
+
+        @Override public synchronized void onTransferEnd(DataSource source, DataSpec spec, boolean network) {
+            if (network && activeTransfer == source) activeTransfer = null;
+        }
+
+        synchronized boolean onLoadError() {
+            // An HTTP open that throws before headers may never call transferEnd.
+            requestFailed = true;
+            return !receivedBytes;
+        }
+
+        synchronized Map<String, Object> progress() {
+            if (activeTransfer == null) return null;
+            final long now = SystemClock.uptimeMillis();
+            final Map<String, Object> result = new HashMap<>();
+            result.put("idleMillis", now - lastActivity);
+            if (!requestFailed) {
+                result.put("requestRevision", requestRevision);
+                result.put("networkBytes", networkBytes);
+            }
+            if (!receivedBytes && !requestFailed) result.put("zeroByteMillis", now - startedAt);
+            return result;
+        }
+    }
+
+    private Map<String, Object> networkOpeningProgress(Object sourceId) {
+        final NetworkOpening current = opening;
+        if (current == null || sourceId == null || !sourceId.equals(current.id)
+                || player == null || !player.isLoading()
+                || player.getPlayerError() != null || prepareResult == null
+                || processingState != ProcessingState.loading) return null;
+        return current.progress();
+    }
+
+    private void load(final List<MediaSource> mediaSources, ShuffleOrder shuffleOrder,
+                      NetworkOpening pendingOpening, final long initialPosition, final Integer initialIndex, final Result result) {
         completeSeek();
         sourceRevision++;
+        automaticTransitionIndex = -1;
+        preparedAlbumSnapshot = null;
+        opening = pendingOpening;
         currentIndex = initialIndex != null ? initialIndex : 0;
         switch (processingState) {
         case idle:
@@ -916,11 +1275,43 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         player.prepare();
     }
 
+    // This only creates and configures the empty player. The source and system
+    // audio focus still belong to the actual playback request.
+    void initializeMusicPlayer(Map<?, ?> options) {
+        AudioAttributes attributes = null;
+        if (options.get("usage") != null) {
+            attributes = new AudioAttributes.Builder()
+                    .setContentType((Integer)options.get("contentType"))
+                    .setFlags((Integer)options.get("flags"))
+                    .setUsage((Integer)options.get("usage"))
+                    .build();
+        }
+        ensurePlayerInitialized(attributes);
+        setVolume(((Number)options.get("volume")).floatValue());
+        final float speed = ((Number)options.get("speed")).floatValue();
+        final float pitch = ((Number)options.get("pitch")).floatValue();
+        if (speed != 1 || pitch != 1) {
+            player.setPlaybackParameters(new PlaybackParameters(speed, pitch));
+        }
+        if (Boolean.TRUE.equals(options.get("skipSilence"))) {
+            player.setSkipSilenceEnabled(true);
+        }
+        final int loopMode = (Integer)options.get("loopMode");
+        if (loopMode != Player.REPEAT_MODE_OFF) player.setRepeatMode(loopMode);
+        if (Boolean.TRUE.equals(options.get("shuffleModeEnabled"))) {
+            player.setShuffleModeEnabled(true);
+        }
+    }
+
     private void ensurePlayerInitialized() {
+        ensurePlayerInitialized(null);
+    }
+
+    private void ensurePlayerInitialized(AudioAttributes initialAttributes) {
         if (player == null) {
-            DefaultRenderersFactory baseRenderersFactory = musicGainProcessor == null
-                ? new DefaultRenderersFactory(context)
-                : new DefaultRenderersFactory(context) {
+            AudioTimestampRenderersFactory baseRenderersFactory = musicGainProcessor == null
+                ? new AudioTimestampRenderersFactory(context)
+                : new AudioTimestampRenderersFactory(context) {
                     @Override
                     protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput,
                                                         boolean enableAudioTrackPlaybackParams) {
@@ -942,7 +1333,9 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                 return allRenderers;
             };
             ExoPlayer.Builder builder = new ExoPlayer.Builder(context, renderersFactory);
+            builder.setTrackSelector(new WatchAudioTrackSelector(context));
             builder.setUseLazyPreparation(useLazyPreparation);
+            if (initialAttributes != null) builder.setAudioAttributes(initialAttributes, false);
             if (loadControl != null) {
                 builder.setLoadControl(loadControl);
             }
@@ -1146,6 +1539,32 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         return progress;
     }
 
+    private Map<String, Object> getPlaylistItem() {
+        final Map<String, Object> item = new HashMap<>();
+        item.put("nativeRevision", sourceRevision);
+        item.put("index", player.getCurrentMediaItemIndex());
+        item.put("automaticIndex", automaticTransitionIndex);
+        item.put("seekable", player.isCurrentMediaItemSeekable());
+        final androidx.media3.common.Format format = player.getAudioFormat();
+        if (format != null) {
+            item.put("mime", format.sampleMimeType);
+            item.put("sampleRate", format.sampleRate);
+            item.put("channels", format.channelCount);
+            item.put("pcmEncoding", format.pcmEncoding);
+            item.put("encoderDelay", format.encoderDelay);
+            item.put("encoderPadding", format.encoderPadding);
+        }
+        return item;
+    }
+
+    private boolean canAppendAlbumItem(Long revision) {
+        return player != null && revision != null && revision == sourceRevision
+                && player.getPlaybackState() == Player.STATE_READY
+                && player.getPlayerError() == null && player.isPlaying()
+                && player.getMediaItemCount() == 1 && player.getCurrentMediaItemIndex() == 0
+                && player.getDuration() - player.getCurrentPosition() >= 500;
+    }
+
     private Integer getCurrentFileAdvisory(String sourceId) {
         if (player == null || player.getPlaybackState() != Player.STATE_READY
                 || player.getPlayerError() != null) return null;
@@ -1153,7 +1572,10 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         final MediaItem.LocalConfiguration local = item == null ? null : item.localConfiguration;
         if (local == null) return null;
         final Object tag = local.tag;
-        if (!sourceId.equals(tag instanceof MusicCacheTag ? ((MusicCacheTag) tag).sourceId : tag)) return null;
+        final Object taggedId = tag instanceof MusicCacheTag ? ((MusicCacheTag) tag).sourceId
+                : tag instanceof WatchAudioTrackSelector.Preference ? ((WatchAudioTrackSelector.Preference) tag).sourceId
+                : tag;
+        if (!sourceId.equals(taggedId)) return null;
         final String scheme = local.uri.getScheme();
         if (!"file".equals(scheme) && !"content".equals(scheme)) return null;
 
@@ -1295,16 +1717,18 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     }
 
     private void sendError(int errorCode, String errorMsg, Object details, boolean switchToIdle) {
-        eventChannel.error(String.valueOf(errorCode), errorMsg, details);
-        this.errorCode = errorCode;
-        this.errorMessage = errorMsg;
-        if (switchToIdle) {
-            processingState = ProcessingState.idle;
-        }
-        broadcastImmediatePlaybackEvent();
-        if (prepareResult != null) {
-            prepareResult.error(String.valueOf(errorCode), errorMsg, details);
-            prepareResult = null;
+        final Result pending = prepareResult;
+        prepareResult = null;
+        try {
+            eventChannel.error(String.valueOf(errorCode), errorMsg, details);
+            this.errorCode = errorCode;
+            this.errorMessage = errorMsg;
+            if (switchToIdle) {
+                processingState = ProcessingState.idle;
+            }
+            broadcastImmediatePlaybackEvent();
+        } finally {
+            if (pending != null) pending.error(String.valueOf(errorCode), errorMsg, details);
         }
     }
 
@@ -1402,24 +1826,64 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     }
 
     public void dispose() {
-        completeSeek();
-        if (processingState == ProcessingState.loading) {
-            abortExistingConnection(true);
+        preparedAlbumSnapshot = null;
+        if (disposed) return;
+        disposed = true;
+        try {
+            methodChannel.setMethodCallHandler(null);
+            finishPendingRequests();
+        } finally {
+            try {
+                releaseDecoder();
+            } finally {
+                closeEventChannels();
+            }
         }
-        if (playResult != null) {
-            playResult.success(new HashMap<String, Object>());
-            playResult = null;
+    }
+
+    private void finishPendingRequests() {
+        try {
+            completeSeek();
+        } finally {
+            try {
+                if (prepareResult != null || processingState == ProcessingState.loading) {
+                    abortExistingConnection(true);
+                }
+            } finally {
+                final Result pending = playResult;
+                playResult = null;
+                if (pending != null) pending.success(Collections.emptyMap());
+            }
         }
+    }
+
+    private void closeEventChannels() {
+        // ConcatenatingMediaSource also uses this Handler for method replies.
+        handler.removeCallbacks(bufferWatcher);
+        handler.removeCallbacks(reportPosition);
+        try {
+            eventChannel.dispose();
+        } finally {
+            dataEventChannel.dispose();
+        }
+    }
+
+    private void releaseDecoder() {
+        opening = null;
         mediaSources.clear();
-        clearAudioEffects();
-        if (player != null) {
-            player.release();
-            player = null;
-            processingState = ProcessingState.idle;
-            broadcastImmediatePlaybackEvent();
+        progressiveSources.clear();
+        try {
+            clearAudioEffects();
+        } finally {
+            if (player != null) {
+                final ExoPlayer decoder = player;
+                decoder.removeListener(this);
+                player = null;
+                decoder.release();
+                processingState = ProcessingState.idle;
+                broadcastImmediatePlaybackEvent();
+            }
         }
-        eventChannel.endOfStream();
-        dataEventChannel.endOfStream();
     }
 
     private void abortExistingConnection(boolean switchToIdle) {
@@ -1468,6 +1932,10 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
         completed
     }
 
+    private final Runnable reportPosition = () -> {
+        if (!disposed && updatePositionIfChanged()) broadcastImmediatePlaybackEvent();
+    };
+
     public class ObserverRenderer extends NoSampleRenderer {
         private long lastPosUs = 0L;
         private int consecutivePosCount = 0;
@@ -1478,11 +1946,7 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
                 consecutivePosCount++;
             } else {
                 if (consecutivePosCount >= 3) {
-                    handler.post(() -> {
-                        if (updatePositionIfChanged()) {
-                            broadcastImmediatePlaybackEvent();
-                        }
-                    });
+                    handler.post(reportPosition);
                 }
                 consecutivePosCount = 0;
             }

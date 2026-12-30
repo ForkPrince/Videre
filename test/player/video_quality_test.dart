@@ -19,10 +19,13 @@ import 'package:clipious/player/models/playback_recovery.dart';
 import 'package:clipious/player/models/playback_reliability.dart';
 import 'package:clipious/player/models/recording_playback_failure.dart';
 import 'package:clipious/player/models/video_quality.dart';
+import 'package:clipious/player/models/watch_audio_track.dart';
 import 'package:clipious/player/services/watch_local_subtitles.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/player/states/tv_player_settings.dart';
 import 'package:clipious/player/states/video_player.dart';
+import 'package:clipious/player/views/components/audio_language_picker.dart';
+import 'package:clipious/player/watch_dash_manifest.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/backend_selector.dart';
 import 'package:clipious/settings/models/db/server.dart';
@@ -33,6 +36,7 @@ import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/adaptive_format.dart';
 import 'package:clipious/videos/models/caption.dart';
+import 'package:clipious/videos/models/db/progress.dart';
 import 'package:clipious/videos/models/format_stream.dart';
 import 'package:clipious/videos/models/sponsor_segment.dart';
 import 'package:clipious/videos/models/sponsor_segment_types.dart';
@@ -49,6 +53,24 @@ import '../support/media_companion_transport.dart';
 import '../test_app_cubit.dart';
 import '../test_player_cubit.dart';
 import '../test_settings_cubit.dart';
+
+class _ReaderHost extends TestPlayerCubit {
+  _ReaderHost(super.initialState, super.settings);
+
+  Future<Duration?> Function()? reader;
+
+  @override
+  void registerWatchPositionReader(Future<Duration?> Function() reader) {
+    super.registerWatchPositionReader(reader);
+    this.reader = reader;
+  }
+
+  @override
+  void unregisterWatchPositionReader(Future<Duration?> Function() reader) {
+    super.unregisterWatchPositionReader(reader);
+    if (identical(this.reader, reader)) this.reader = null;
+  }
+}
 
 class _VideoPlayer extends VideoPlayerCubit {
   _VideoPlayer(super.initialState, super.player, super.settings);
@@ -74,6 +96,25 @@ Video _video(String id,
             '1920x$height'),
     ]);
 
+AdaptiveFormat adaptive(String url, String itag, {int? height}) =>
+    AdaptiveFormat(
+        '500-999',
+        '100000',
+        '0-499',
+        url,
+        itag,
+        height == null
+            ? 'audio/mp4; codecs="mp4a.40.2"'
+            : 'video/mp4; codecs="avc1.640028"',
+        '1000000',
+        '',
+        'RECTANGULAR',
+        'mp4',
+        null,
+        null,
+        null,
+        size: height == null ? null : '1280x$height');
+
 Future<void> _flush() async {
   for (var i = 0; i < 15; i++) {
     await Future<void>.delayed(Duration.zero);
@@ -93,9 +134,16 @@ void main() {
   late TestPlayerCubit player;
   late List<String> sources;
   late int nativeDurationMs;
+  Map<dynamic, dynamic>? createOptions;
+  Completer<int>? pendingPosition;
+  Completer<void>? pendingSeek;
   late List<Map<dynamic, dynamic>> nativeSources;
   late List<int?> initialDashHeights;
   late List<int> trackHeights;
+  late List<String?> nativeAudioSelections;
+  late Map<String, Object?>? nativeAutomaticAudio;
+  Completer<bool>? confirmAudio;
+  Completer<Map<String, Object?>>? readAudio;
   late List<int>? nativeDashHeights;
   late List<({String key, int height})> nativeDashSelections;
   late Completer<List<int>>? pendingDashHeights;
@@ -123,9 +171,16 @@ void main() {
     player = TestPlayerCubit(PlayerState.init(null), settings);
     sources = [];
     nativeDurationMs = 60000;
+    createOptions = null;
+    pendingPosition = null;
+    pendingSeek = null;
     nativeSources = [];
     initialDashHeights = [];
     trackHeights = [];
+    nativeAudioSelections = [];
+    nativeAutomaticAudio = null;
+    confirmAudio = null;
+    readAudio = null;
     nativeDashHeights = null;
     nativeDashSelections = [];
     pendingDashHeights = null;
@@ -140,10 +195,27 @@ void main() {
             const StandardMessageCodec().encodeMessage(<Object?>[null]));
     messenger.setMockMethodCallHandler(events, (_) async => null);
     messenger.setMockMethodCallHandler(channel, (call) async {
-      if (call.method == 'create') return {'textureId': 1};
-      if (call.method == 'position') return 12000;
+      if (call.method == 'create') {
+        createOptions = call.arguments;
+        return {'textureId': 1};
+      }
+      if (call.method == 'position') {
+        final position = pendingPosition;
+        pendingPosition = null;
+        return position?.future ?? 12000;
+      }
+      if (call.method == 'seekTo' && pendingSeek != null) {
+        await pendingSeek!.future;
+      }
       if (call.method == 'setTrackParameters') {
         trackHeights.add(call.arguments['height'] as int);
+      }
+      if (call.method == 'getSelectedAudioTrack') {
+        return readAudio?.future ?? nativeAutomaticAudio;
+      }
+      if (call.method == 'setAudioTrack') {
+        nativeAudioSelections.add(call.arguments['name'] as String?);
+        return confirmAudio?.future ?? true;
       }
       if (call.method == 'getDashVideoHeights') {
         expect(call.arguments['key'], nativeSources.last['key']);
@@ -488,6 +560,148 @@ void main() {
     }
   });
 
+  group('Watch handoff reader', () {
+    late _ReaderHost host;
+    late _VideoPlayer video;
+
+    setUp(() async {
+      await player.close();
+      final entry = _video('handoff', heights: [360]);
+      host = _ReaderHost(
+          PlayerState.init([entry])
+              .copyWith(currentlyPlaying: entry, isHidden: false),
+          settings);
+      player = host;
+      video = create(entry);
+      addTearDown(() async {
+        if (!video.isClosed) await video.close();
+      });
+    });
+
+    test('samples once on demand and skips inactive clocks', () async {
+      expect(host.reader, isNotNull);
+      final read = host.reader!;
+      expect(await read(), isNull);
+      await video.playVideo(false);
+      final native = video.videoController!.videoPlayerController!;
+      var reads = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method != 'position') return null;
+        reads++;
+        return 12345;
+      });
+      expect(await read(), const Duration(milliseconds: 12345));
+      native.value = native.value.copyWith(isBuffering: true);
+      expect(await read(), isNull);
+      native.value =
+          native.value.copyWith(isBuffering: false, isLiveStream: true);
+      expect(await read(), isNull);
+      native.value = native.value.copyWith(isLiveStream: false);
+      video.pause();
+      expect(await read(), isNull);
+      expect(reads, 1);
+    });
+
+    test('reads the settled pause position after polling stops', () async {
+      await video.playVideo(false);
+      final native = video.videoController!.videoPlayerController!;
+      native.value =
+          native.value.copyWith(position: const Duration(seconds: 12));
+      player.pause();
+      video.handleCommand(player.state.mediaCommand!);
+      await _flush();
+      expect(player.state.isPlaying, isFalse);
+      expect(native.value.isPlaying, isFalse);
+      expect(native.value.position, const Duration(seconds: 12));
+
+      pendingPosition = Completer<int>()..complete(12250);
+      expect(await host.reader!(), const Duration(milliseconds: 12250));
+      expect(player.state.isPlaying, isFalse);
+      expect(native.value.isPlaying, isFalse);
+      native.value = native.value.copyWith(isPlaying: true);
+      expect(await host.reader!(), isNull);
+    });
+
+    test('ignores a missing native position and an active rewind', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await video.playVideo(false);
+      final native = video.videoController!.videoPlayerController!;
+      native.value =
+          native.value.copyWith(position: const Duration(seconds: 7));
+      var reads = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'startReversePlayback') return true;
+        if (call.method == 'position') {
+          reads++;
+          throw PlatformException(code: 'Unavailable');
+        }
+        return null;
+      });
+      expect(host.reader, isNotNull);
+      expect(await host.reader!(), isNull);
+      final hold = video.startRewindHold(rate: 2)!;
+      expect(await host.reader!(), isNull);
+      hold.cancel();
+      expect(reads, 1);
+    });
+
+    for (final change in [
+      'seek',
+      'pause',
+      'resume',
+      'replace',
+      'mode switch',
+      'close'
+    ]) {
+      test('rejects a position returned after $change', () async {
+        await video.playVideo(false);
+        if (change == 'resume') {
+          player.pause();
+          video.handleCommand(player.state.mediaCommand!);
+          await _flush();
+        }
+        expect(host.reader, isNotNull);
+        final read = host.reader!;
+        final position = pendingPosition = Completer<int>();
+        final pending = read();
+        expect(pendingPosition, isNull);
+        switch (change) {
+          case 'seek':
+            final seek = pendingSeek = Completer<void>();
+            final seeking = video.seek(const Duration(seconds: 3));
+            expect(await read(), isNull);
+            seek.complete();
+            await seeking;
+          case 'pause':
+            video.pause();
+          case 'resume':
+            player.play();
+            video.handleCommand(player.state.mediaCommand!);
+          case 'replace':
+            await video.playVideo(false);
+          case 'mode switch':
+            player.setAudio(true);
+          case 'close':
+            final closing = video.close();
+            expect(host.reader, isNull);
+            await closing;
+        }
+        position.complete(12345);
+        expect(await pending, isNull);
+      });
+    }
+  });
+
+  test('Watch sends the Android player bounded buffering durations', () async {
+    final video = await createWatch(_video('buffer', heights: [360]));
+    await video.playVideo(false);
+    expect(createOptions?['minBufferMs'], 25000);
+    expect(createOptions?['maxBufferMs'], 50000);
+    expect(createOptions?['bufferForPlaybackMs'], 3000);
+    expect(createOptions?['bufferForPlaybackAfterRebufferMs'], 6000);
+  });
+
   test('Watch startup exposes the native duration for a video with no length',
       () async {
     final entry = _video('untimed', heights: [360]).copyWith(lengthSeconds: 0);
@@ -606,7 +820,7 @@ void main() {
     final queue = player.state.currentQueueId;
     await player.onProgress(const Duration(seconds: 12));
     player.switchAudio(true);
-    player.rememberWatchAudioTrack(entry, 'fr.1');
+    await player.saveWatchAudioChoice(entry, 'fr.1');
     player.switchAudio(false);
     final after = create(entry);
     addTearDown(after.close);
@@ -794,6 +1008,142 @@ void main() {
     expect(video.videoController?.betterPlayerAsmsTracks.last.height, 360);
   });
 
+  test('HLS selected audio and manifest survive Listen with DASH disabled',
+      () async {
+    mockMediaCompanionTransport();
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    await settings.setUseDash(false);
+    final selected =
+        (await db.getCurrentlySelectedServer()).copyWith(gatewayEnabled: true);
+    await db.upsertServer(selected);
+    await db.setMediaCompanionOrigin(selected, 'https://media.example',
+        enabled: true);
+    const hls = 'https://instance.example/manifest.m3u8';
+    service.httpClient.close();
+    service = Service(httpClient: MockClient((request) async {
+      return http.Response(
+          '#EXTM3U\n'
+          '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="english.m3u8"\n'
+          '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="French",LANGUAGE="fr",DEFAULT=NO,AUTOSELECT=YES,URI="french.m3u8"\n'
+          '#EXT-X-STREAM-INF:BANDWIDTH=100000,RESOLUTION=640x360,AUDIO="audio"\n'
+          'variant.m3u8\n',
+          200,
+          request: request);
+    }));
+    final video = await createWatch(
+        const Video(videoId: 'video', hlsUrl: hls, lengthSeconds: 60));
+    await video.playVideo(false);
+    await _flush();
+    expect(video.getAudioTracks(), ['English', 'French']);
+    expect(video.selectedAudioTrack(), 0);
+    final tv =
+        TvPlayerSettingsCubit(const TvPlayerSettingsState(), video, settings);
+    addTearDown(tv.close);
+    expect(tv.audioTrackNames, ['English', 'French']);
+    await video.selectAudioTrack(1);
+    expect(video.selectedAudioTrack(), 1);
+    player.switchAudio(true);
+    final mounted = player.watchManifestFor(video.state.video!);
+    expect(mounted?.url, '$hls?local=true');
+    expect(mounted?.dash, isFalse);
+    expect(mounted?.language, 'fr');
+    expect(mounted?.label, 'French');
+    expect(player.savedWatchAudioTrackId, 'fr');
+    player.rememberWatchAudioTrack(video.state.video!, 'fr');
+    player.switchAudio(false);
+    nativeAudioSelections.clear();
+    await video.playVideo(false, startAt: player.state.startAt);
+    await _flush();
+    expect(video.selectedAudioTrack(), 1);
+    expect(nativeAudioSelections, isNotEmpty);
+    expect(nativeAudioSelections, everyElement('French'));
+  });
+
+  for (final outcome in [
+    'success',
+    'missing check',
+    'refused',
+    'cooldown',
+    'transient',
+    'signed failed',
+    'direct',
+    'direct success',
+    'direct refused',
+    'other video',
+    'other port',
+    'watch refused'
+  ]) {
+    test('unsigned Companion redirect on a custom port: $outcome', () async {
+      mockMediaCompanionTransport();
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      const companion = 'https://media.example:8443';
+      const path = '/api/manifest/dash/id/ABCDEFGHIJK';
+      const unsigned = '$companion/companion$path?local=true';
+      const signed = '$unsigned&check=test%2Bvalue';
+      final selected = (await db.getCurrentlySelectedServer())
+          .copyWith(customHeaders: {'X-Test-Instance': 'frontend'});
+      await db.upsertServer(selected);
+      await db.setMediaCompanionOrigin(selected, companion, enabled: true);
+      final requests = <http.Request>[];
+      service.httpClient.close();
+      service = Service(httpClient: MockClient((request) async {
+        requests.add(request);
+        if (request.url.path == '/watch') {
+          if (outcome == 'watch refused') return http.Response('Denied', 403);
+          final link = switch (outcome) {
+            'other video' => signed.replaceAll('ABCDEFGHIJK', 'ABCDEFGHIJL'),
+            'other port' => signed.replaceAll(':8443', ':9443'),
+            _ => signed,
+          };
+          return http.Response(
+              '<video id="player"><source type="application/dash+xml" src="${link.replaceAll('&', '&amp;')}"></video>',
+              200);
+        }
+        return http.Response('', 302, headers: {'location': unsigned});
+      }));
+      final direct = outcome.startsWith('direct');
+      final refused = outcome.endsWith('refused') && outcome != 'watch refused';
+      final success = outcome.endsWith('success');
+      if (refused) {
+        deniedSources.add(unsigned);
+      } else if (outcome == 'cooldown') {
+        rateLimitedSources.add(unsigned);
+      } else if (outcome == 'transient') {
+        transientSources.add(unsigned);
+      } else if (!success) {
+        failedSources.add(unsigned);
+        if (outcome == 'signed failed') failedSources.add(signed);
+      }
+      final video = create(Video(
+          videoId: 'ABCDEFGHIJK',
+          lengthSeconds: 60,
+          dashUrl: direct ? unsigned : 'https://instance.example$path'));
+      addTearDown(video.close);
+      await video.playVideo(false);
+      await _flush();
+      final probe = !success &&
+          !refused &&
+          !const {'cooldown', 'transient'}.contains(outcome);
+      final recovered = outcome == 'missing check' ||
+          outcome == 'signed failed' ||
+          outcome == 'direct';
+      expect(requests.map((request) => request.url.path),
+          [if (!direct) path, if (probe) '/watch']);
+      expect(
+          requests.every((r) =>
+              r.url.origin == selected.url &&
+              r.headers['X-Test-Instance'] == 'frontend'),
+          isTrue);
+      expect(sources, [unsigned, if (recovered) signed]);
+      for (final item in nativeSources) {
+        expect(item['headers'], isEmpty);
+        expect(item['mediaCompanions']['origins'], [companion]);
+      }
+    });
+  }
+
   test('signed companion handoff clears frontend headers before native setup',
       () async {
     mockMediaCompanionTransport();
@@ -951,6 +1301,7 @@ void main() {
     var bytes = Uint8List.fromList(utf8
         .encode('\uFEFF1\r\n00:00:00,000 --> 00:00:05,000\r\nLocal caption'));
     var readable = true;
+    var readableAfterSave = true;
     var saves = 0;
     messenger.setMockMethodCallHandler(documents, (call) async {
       if (['attachment', 'pick', 'read', 'remove'].contains(call.method)) {
@@ -967,7 +1318,7 @@ void main() {
           saves++;
           attachedName = name;
           attachedBytes = bytes;
-          readable = true;
+          readable = readableAfterSave;
           return null;
         case 'discardPick':
           return null;
@@ -1038,9 +1389,43 @@ void main() {
     expect(await reopened.removeLocalSubtitle(), WatchLocalSubtitleResult.done);
     expect(reopened.localSubtitleName, isNull);
     expect(controller.subtitlesLines, isEmpty);
+
+    expect(await reopened.pickLocalSubtitle(), WatchLocalSubtitleResult.done);
+    final selectedLocal = controller.betterPlayerSubtitlesSource!;
+    name = 'revoked.vtt';
+    bytes = Uint8List.fromList(
+        utf8.encode('WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nNew caption'));
+    readableAfterSave = false;
+    expect(await reopened.pickLocalSubtitle(), WatchLocalSubtitleResult.done);
+    expect(attachedName, name);
+    expect(reopened.localSubtitleName, name);
+    expect(tracks, isNot(contains(selectedLocal)));
+    expect(reopened.state.subtitleFailed, isTrue);
+    expect(controller.betterPlayerSubtitlesSource, same(selectedLocal));
+    expect(controller.subtitlesLines.single.texts, ['Replacement']);
+    expect(await reopened.removeLocalSubtitle(), WatchLocalSubtitleResult.done);
+    expect(attachedName, isNull);
+    expect(reopened.localSubtitleName, isNull);
+    expect(controller.subtitlesLines, isEmpty);
+    expect(controller.betterPlayerSubtitlesSource?.type,
+        BetterPlayerSubtitlesSourceType.none);
+    expect(reopened.state.subtitleFailed, isFalse);
     expect(tracks, contains(french));
     await controller.setupSubtitleSource(french);
     expect(controller.subtitlesLines.single.texts, ['Bonjour']);
+
+    final remote = BetterPlayerSubtitlesSource(
+        type: BetterPlayerSubtitlesSourceType.network,
+        name: 'English',
+        contentLoader: () async =>
+            'WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nServer caption');
+    tracks.add(remote);
+    await controller.setupSubtitleSource(remote);
+    expect(await reopened.pickLocalSubtitle(), WatchLocalSubtitleResult.done);
+    expect(reopened.state.subtitleFailed, isTrue);
+    expect(await reopened.removeLocalSubtitle(), WatchLocalSubtitleResult.done);
+    expect(controller.betterPlayerSubtitlesSource, same(remote));
+    expect(controller.subtitlesLines.single.texts, ['Server caption']);
     expect(sources, [download.storageUri, download.storageUri]);
   });
 
@@ -1162,6 +1547,12 @@ void main() {
         'https://instance.example/first-480.mp4',
         'https://instance.example/first-360.mp4',
       ]);
+      final first = nativeSources.first['playbackCache'] as Map;
+      final fallback = nativeSources[1]['playbackCache'] as Map;
+      expect(fallback['sessionId'], first['sessionId']);
+      expect(first['resources'].first['url'], sources.first);
+      expect(fallback['resources'].first['url'], sources[1]);
+      expect(fallback['resources'], unorderedEquals(first['resources']));
       expect(settings.state.lastVideoQuality, 480);
     } finally {
       await video.close();
@@ -1280,16 +1671,32 @@ void main() {
       bool upcoming = false,
       bool listed = true,
       int manifestStatus = 200,
+      String manifest = mpd,
+      List<AudioTrack> audioTracks = const [],
+      List<AdaptiveFormat>? formats,
+      bool advertiseHls = true,
     }) async {
       service.httpClient.close();
       service = Service(httpClient: MockClient((request) async {
         requests.add(request.url);
-        return http.Response(manifestStatus == 200 ? mpd : '', manifestStatus,
+        return http.Response(
+            manifestStatus == 200 ? manifest : '', manifestStatus,
             request: request);
       }));
-      final entry = _video('watchtest01', heights: [360]).copyWith(
+      final video = _video('watchtest01', heights: [360]);
+      final entry = video.copyWith(
         dashUrl: dash,
-        hlsUrl: hls,
+        hlsUrl: advertiseHls ? hls : null,
+        adaptiveFormats: formats,
+        playbackConnection:
+            BackendPlayback(await db.getCurrentlySelectedServer()),
+        formatStreams: [
+          ...video.formatStreams!,
+          for (final track in audioTracks)
+            FormatStream('$origin/${track.id}.mp4', '18', 'video/mp4', 'medium',
+                'mp4', 'h264', '360p', '360p', '640x360',
+                audioTrack: track),
+        ],
         isListed: listed,
         isUpcoming: upcoming,
         liveNow: live,
@@ -1300,12 +1707,426 @@ void main() {
       return cubit;
     }
 
+    const audio = '$origin/videoplayback?itag=140&sig=a%2Fb&part=1&part=2';
+    const picture = '$origin/videoplayback?itag=134';
+    List<AdaptiveFormat> tracks() => [
+          adaptive(picture, '134', height: 360),
+          adaptive(audio, '140'),
+        ];
+
+    test('same-instance VOD uses supplied indexes before requesting an MPD',
+        () async {
+      await settings.setLastVideoQuality(360);
+      final cubit = await open(formats: tracks());
+      expect(requests, isEmpty);
+      expect(sources, ['$dash?local=true']);
+      expect(initialDashHeights, [360]);
+      final source = cubit.videoController!.betterPlayerDataSource!;
+      expect(source.inlineDashManifest, contains(picture));
+      expect(
+          source.inlineDashManifest, contains(audio.replaceAll('&', '&amp;')));
+      expect(source.inlineDashManifest, contains('indexRange="500-999"'));
+      expect(source.useAsmsAudioTracks, isFalse);
+    });
+
+    for (final kind in [
+      'unusable range',
+      'partial video ladder',
+      'external audio',
+      'account path',
+      'labeled track',
+      'labeled combined'
+    ]) {
+      test('retains instance MPD for $kind', () async {
+        final formats = tracks();
+        const track = AudioTrack(id: 'fr.1', displayName: 'French');
+        switch (kind) {
+          case 'unusable range':
+            formats.last.index = '800-999';
+          case 'partial video ladder':
+            formats.add(
+                adaptive('$origin/videoplayback?itag=137', '137', height: 1080)
+                  ..index = null);
+          case 'external audio':
+            formats.last.url = 'https://other.example/videoplayback';
+          case 'account path':
+            formats.last.url = '$origin/api/v1/auth/preferences';
+          case 'labeled track':
+            formats.last.audioTrack = track;
+        }
+        final cubit = await open(
+            formats: formats,
+            audioTracks: kind == 'labeled combined' ? [track] : []);
+        expect(requests, [Uri.parse('$dash?local=true')]);
+        expect(sources, ['$dash?local=true']);
+        expect(
+            cubit.videoController!.betterPlayerDataSource!.inlineDashManifest,
+            mpd);
+      });
+    }
+
+    test('a native refusal suppresses requests for another source', () async {
+      deniedSources.add('$dash?local=true');
+      await open(formats: tracks());
+      expect(nativeSources.single['inlineDashManifest'], contains(picture));
+      expect(sources, ['$dash?local=true']);
+      expect(requests, isEmpty);
+    });
+
+    test('an unusable indexed source retains the ordinary MPD fallback',
+        () async {
+      failedSources.add('$dash?local=true');
+      await open(formats: tracks());
+      expect(requests, [Uri.parse('$dash?local=true')]);
+      expect(
+          sources, ['$dash?local=true', '$dash?local=true', '$hls?local=true']);
+      expect(nativeSources.first['inlineDashManifest'], contains(picture));
+      expect(nativeSources[1]['inlineDashManifest'], mpd);
+    });
+
     test('tries the instance MPD and preserves its advertised audio', () async {
       final cubit = await open();
       expect(requests, [Uri.parse('$dash?local=true')]);
       expect(sources, ['$dash?local=true']);
       expect(cubit.videoController!.betterPlayerDataSource!.inlineDashManifest,
           mpd);
+    });
+
+    for (final preference in ['fr.1', watchOriginalAudioPreference]) {
+      test('unlisted Watch audio can clear the saved $preference preference',
+          () async {
+        await db.saveSettings([
+          SettingsValue(watchAudioTrackSetting, preference),
+          SettingsValue(watchAudioTrackLabelSetting, 'French'),
+        ]);
+        await settings.setUseDash(false);
+        final video = await open(advertiseHls: false);
+        final occurrence = video.state.video!;
+        final target = AudioLanguageTarget.capture(player, video)!;
+        final mounted = video.videoController!.betterPlayerDataSource;
+        final url = sources.single;
+        expect(video.getAudioTracks(), isEmpty);
+        expect(video.selectedAudioTrack(), -1);
+        expect(player.savedWatchAudioTrackId, preference);
+        expect(video.canResetUnlistedWatchAudioPreference, isTrue);
+        expect(target.preferredDefault, isFalse);
+        expect(
+            await video.chooseWatchAudioTrack(null, original: true), isFalse);
+        expect(player.savedWatchAudioTrackId, preference);
+        expect(await target.action(null)(), isTrue);
+        expect(player.savedWatchAudioTrackId, isNull);
+        expect(player.savedWatchAudioLabel, isEmpty);
+        expect(target.preferredDefault, isTrue);
+        expect(video.selectedAudioTrack(), -1);
+        expect(video.videoController!.betterPlayerDataSource, same(mounted));
+        expect(sources, [url]);
+        expect(nativeAudioSelections, isEmpty);
+        expect(player.watchAudioPreferenceFor(occurrence),
+            (trackId: null, progressiveUrl: url));
+      });
+    }
+
+    test('unlisted Watch audio cannot clear a preference from a retired mode',
+        () async {
+      await db.saveSetting(SettingsValue(watchAudioTrackSetting, 'fr.1'));
+      await settings.setUseDash(false);
+      final video = await open(advertiseHls: false);
+      final target = AudioLanguageTarget.capture(player, video)!;
+      final action = target.action(null);
+      expect(video.canResetUnlistedWatchAudioPreference, isTrue);
+      player.switchAudio(true);
+      expect(action(), isNull);
+      expect(await video.chooseWatchAudioTrack(null), isFalse);
+      expect(player.savedWatchAudioTrackId, 'fr.1');
+      expect(nativeAudioSelections, isEmpty);
+    });
+
+    test(
+        'discovers a published three-language manifest without interrupting '
+        'progressive playback and rolls back a failed exact choice', () async {
+      await settings.setUseDash(false);
+      const advertisedManifest = '<MPD type="static"><Period>'
+          '<AdaptationSet id="2" contentType="audio" lang="en">'
+          '<Label>English dubbed</Label><Role value="dub"/></AdaptationSet>'
+          '<AdaptationSet id="3" contentType="audio" lang="fr">'
+          '<Label>French original Stable Volume</Label>'
+          '<Role value="original"/></AdaptationSet>'
+          '<AdaptationSet id="4" contentType="audio" lang="fr">'
+          '<Label>French original</Label><Role value="original"/>'
+          '<Role value="main"/></AdaptationSet></Period></MPD>';
+      final video = await open(
+          formats: tracks(), advertiseHls: false, manifest: advertisedManifest);
+      final progressive = sources.single;
+      expect(progressive, endsWith('-360.mp4'));
+      expect(requests, isEmpty);
+      expect(video.getAudioTracks(), isEmpty);
+
+      // The advertised MPD can be read even when the adaptive media fails.
+      failedSources.add('$dash?local=true');
+      expect(await video.checkOtherAudioTracks(), isTrue);
+      expect(requests, [Uri.parse('$dash?local=true')]);
+      expect(sources, [progressive]);
+      expect(video.getAudioTracks(), [
+        'English dubbed',
+        'French original Stable Volume',
+        'French original',
+      ]);
+      expect(video.selectedAudioTrack(), -1);
+      expect(player.savedWatchAudioTrackId, isNull);
+
+      expect(await video.chooseWatchAudioTrack(1), isFalse);
+      await _flush();
+      expect(sources, [progressive, '$dash?local=true', progressive]);
+      expect(video.getAudioTracks(), hasLength(3));
+      expect(video.selectedAudioTrack(), -1);
+      expect(player.savedWatchAudioTrackId, isNull);
+      expect(player.state.mediaEvent.state, isNot(MediaState.error));
+
+      failedSources.remove('$dash?local=true');
+      expect(await video.chooseWatchAudioTrack(1), isTrue);
+      await _flush();
+      expect(sources.last, '$dash?local=true');
+      expect(video.selectedAudioTrack(), 1);
+      expect(nativeAudioSelections.last, 'French original Stable Volume');
+      expect(player.savedWatchAudioTrackId, 'fr.original.stable-volume');
+      expect(requests, [Uri.parse('$dash?local=true')]);
+    });
+    test(
+        'Listen follows a late Watch audio confirmation without delaying playback',
+        () async {
+      confirmAudio = Completer<bool>();
+      final video = await open(
+          advertiseHls: false,
+          manifest: '<MPD type="static"><Period>'
+              '<AdaptationSet id="2" contentType="audio" lang="en">'
+              '<Label>English dubbed</Label><Role value="dub"/></AdaptationSet>'
+              '<AdaptationSet id="3" contentType="audio" lang="fr">'
+              '<Label>French</Label><Role value="main"/></AdaptationSet>'
+              '</Period></MPD>');
+      final source = video.state.video!;
+      expect(nativeAudioSelections, ['French']);
+      expect(player.watchManifestFor(source)?.language, isNull);
+      final updates = <String>[];
+      final listener = video.videoController!.controllerEventStream
+          .listen((event) => updates.add(event.name));
+      addTearDown(listener.cancel);
+      confirmAudio!.complete(true);
+      await _flush();
+      expect(video.selectedAudioTrack(), 1);
+      player.switchAudio(true);
+      expect(player.watchManifestFor(source)?.language, 'fr');
+      expect(player.savedWatchAudioTrackId, isNull);
+      expect(updates, contains('changeAudioTrack'));
+    });
+
+    for (final choice in ['automatic', 'confirmed', 'refused']) {
+      test('Watch ignores obsolete native audio reads ($choice)', () async {
+        final pending = readAudio = Completer<Map<String, Object?>>();
+        final video = await open(
+            advertiseHls: false,
+            manifest: '<MPD type="static"><Period>'
+                '<AdaptationSet id="2" contentType="audio" lang="en">'
+                '<Label>English</Label><Role value="main"/></AdaptationSet>'
+                '<AdaptationSet id="3" contentType="audio" lang="fr">'
+                '<Label>French</Label><Role value="main"/></AdaptationSet>'
+                '</Period></MPD>');
+        expect(nativeAudioSelections, isEmpty);
+        final automatic = choice == 'automatic';
+        if (!automatic) {
+          readAudio = null;
+          nativeAutomaticAudio = {'adaptationSetId': '2', 'index': 0};
+          final accepted = choice == 'confirmed';
+          confirmAudio = Completer<bool>()..complete(accepted);
+          expect(await video.chooseWatchAudioTrack(accepted ? 0 : 1), accepted);
+        }
+        pending.complete({'adaptationSetId': '3', 'index': 1});
+        await _flush();
+        expect(video.selectedAudioTrack(), automatic ? 1 : 0);
+        expect(player.watchManifestFor(video.state.video!)?.language,
+            automatic ? 'fr' : 'en');
+      });
+    }
+
+    test(
+        'multiple main original variants stay automatic until explicitly chosen',
+        () async {
+      nativeAutomaticAudio = {'adaptationSetId': '3', 'index': 1};
+      final video = await open(
+          advertiseHls: false,
+          manifest: '<MPD type="static"><Period>'
+              '<AdaptationSet id="2" contentType="audio" lang="en">'
+              '<Label>English dubbed</Label><Role value="alternate"/>'
+              '<Role value="dub"/></AdaptationSet>'
+              '<AdaptationSet id="3" contentType="audio" lang="fr">'
+              '<Label>French original Stable Volume</Label>'
+              '<Role value="original"/><Role value="main"/></AdaptationSet>'
+              '<AdaptationSet id="4" contentType="audio" lang="fr">'
+              '<Label>French original</Label><Role value="original"/>'
+              '<Role value="main"/></AdaptationSet></Period></MPD>');
+      await _flush();
+      final target = AudioLanguageTarget.capture(player, video)!;
+      expect(video.defaultWatchAudioTrackIndex, isNull);
+      expect(video.selectedAudioTrack(), 1);
+      expect(target.preferredDefault, isTrue);
+      expect(
+          target.labelAt(target.defaultIndex), 'French original Stable Volume');
+      expect(nativeAudioSelections, isEmpty);
+      expect(player.savedWatchAudioTrackId, isNull);
+
+      expect(await video.chooseWatchAudioTrack(0), isTrue);
+      expect(video.selectedAudioTrack(), 0);
+      expect(player.savedWatchAudioTrackId, 'en.dubbed');
+      expect(target.defaultIndex, isNull);
+      expect(await video.chooseWatchAudioTrack(null, original: true), isTrue);
+      expect(video.selectedAudioTrack(), 2);
+      expect(player.watchAudioPreferenceIsOriginal, isTrue);
+
+      nativeAudioSelections.clear();
+      expect(await video.chooseWatchAudioTrack(null), isTrue);
+      expect(nativeAudioSelections, [null]);
+      expect(video.selectedAudioTrack(), 1);
+      expect(target.preferredDefault, isTrue);
+      expect(
+          target.labelAt(target.defaultIndex), 'French original Stable Volume');
+      expect(player.savedWatchAudioTrackId, isNull);
+
+      nativeAudioSelections.clear();
+      await video.playVideo(false);
+      await _flush();
+      expect(nativeAudioSelections, isEmpty);
+      expect(video.selectedAudioTrack(), 1);
+      expect(player.savedWatchAudioTrackId, isNull);
+    });
+    test('nested original and dubbed labels select the declared default',
+        () async {
+      final video = await open(
+          advertiseHls: false,
+          manifest: '<MPD type="static"><Period>'
+              '<AdaptationSet id="2" contentType="audio" lang="en">'
+              '<Label>English dubbed</Label><Role value="dub"/></AdaptationSet>'
+              '<AdaptationSet id="3" contentType="audio" lang="fr">'
+              '<Label>French original Stable Volume</Label><Role value="original"/></AdaptationSet>'
+              '<AdaptationSet id="4" contentType="audio" lang="fr">'
+              '<Label>French original</Label><Role value="original"/>'
+              '<Role value="main"/></AdaptationSet></Period></MPD>');
+      await _flush();
+      expect(video.getAudioTracks(), hasLength(3));
+      expect(video.getAudioTracks().toSet(), hasLength(3));
+      expect(video.selectedAudioTrack(), 2);
+      expect(player.savedWatchAudioTrackId, isNull);
+      expect(await video.chooseWatchAudioTrack(1), isTrue);
+      expect(video.selectedAudioTrack(), 1);
+      expect(await video.chooseWatchAudioTrack(null, original: true), isTrue);
+      expect(video.selectedAudioTrack(), 2);
+      expect(player.watchAudioPreferenceIsOriginal, isTrue);
+      expect(await video.chooseWatchAudioTrack(null), isTrue);
+      expect(player.savedWatchAudioTrackId, isNull);
+      final occurrence = video.state.video!;
+      final manifest = player.watchManifestFor(occurrence)!;
+      player.switchAudio(true);
+      await player.saveWatchAudioChoice(occurrence, 'fr.original.stable-volume',
+          label: 'French original Stable Volume');
+      player.rememberListenManifestAudio(occurrence, (
+        url: manifest.url,
+        dash: true,
+        inlineDashManifest: manifest.inlineDashManifest,
+        generated: false,
+        language: 'fr',
+        label: 'French original Stable Volume',
+        trackId: 'fr.original.stable-volume'
+      ));
+      player.switchAudio(false);
+      await video.playVideo(false, startAt: player.state.startAt);
+      await _flush();
+      expect(video.selectedAudioTrack(), 1);
+    });
+
+    test('explicit Watch and TV audio choices carry into Listen', () async {
+      final video = await open(
+        manifest: '<MPD type="static"><Period>'
+            '<AdaptationSet contentType="audio" lang="en" label="English"/>'
+            '<AdaptationSet contentType="audio" lang="fr" label="French"/>'
+            '<AdaptationSet contentType="audio" lang="fr" label="Commentary"/>'
+            '<AdaptationSet contentType="audio" lang="it"/>'
+            '</Period></MPD>',
+        audioTracks: const [
+          AudioTrack(id: 'en.1', displayName: 'English', audioIsDefault: true),
+          AudioTrack(id: 'fr.1', displayName: 'French'),
+        ],
+      );
+      final tv =
+          TvPlayerSettingsCubit(const TvPlayerSettingsState(), video, settings);
+      addTearDown(tv.close);
+      expect(tv.audioTrackNames, ['English', 'French', 'Commentary', 'it']);
+      expect(player.savedWatchAudioTrackId, isNull);
+
+      await video.selectAudioTrack(1);
+      expect(player.savedWatchAudioTrackId, 'fr.1');
+      // The provider does not identify the separate French commentary track.
+      await tv.changeChangeAudioTrack(2);
+      expect(player.savedWatchAudioTrackId, 'fr.1');
+      await tv.changeChangeAudioTrack(3);
+      player.switchAudio(true);
+      expect(player.watchAudioPreferenceFor(video.state.video!)?.trackId, 'it');
+    });
+
+    test(
+        'manifest-only DASH restores explicit Spanish when returning from Listen',
+        () async {
+      final video = await open(
+          advertiseHls: false,
+          manifest: '<MPD type="static"><Period>'
+              '<AdaptationSet contentType="audio" lang="en" label="English"><Role value="main"/></AdaptationSet>'
+              '<AdaptationSet contentType="audio" lang="es" label="Spanish"/>'
+              '</Period></MPD>');
+      expect(video.selectedAudioTrack(), 0);
+      await video.selectAudioTrack(1);
+      expect(player.savedWatchAudioTrackId, 'es');
+      expect(player.savedWatchAudioLabel, 'Spanish');
+      player.switchAudio(true);
+      expect(player.watchAudioPreferenceFor(video.state.video!)?.trackId, 'es');
+      player.rememberWatchAudioTrack(video.state.video!, 'es');
+      player.switchAudio(false);
+      nativeAudioSelections.clear();
+      await video.playVideo(false, startAt: player.state.startAt);
+      await _flush();
+      expect(video.selectedAudioTrack(), 1);
+      expect(nativeAudioSelections, isNotEmpty);
+      expect(nativeAudioSelections, everyElement('Spanish'));
+    });
+
+    test(
+        'unmapped explicit manifest variant wins over older saved choice on return',
+        () async {
+      final video = await open(
+          advertiseHls: false,
+          manifest: '<MPD type="static"><Period>'
+              '<AdaptationSet contentType="audio" lang="en" label="English"/>'
+              '<AdaptationSet contentType="audio" lang="fr" label="French"/>'
+              '<AdaptationSet contentType="audio" lang="fr" label="Commentary"/>'
+              '</Period></MPD>',
+          audioTracks: const [
+            AudioTrack(
+                id: 'en.1', displayName: 'English', audioIsDefault: true),
+            AudioTrack(id: 'fr.1', displayName: 'French'),
+          ]);
+      await video.selectAudioTrack(1);
+      expect(player.savedWatchAudioTrackId, 'fr.1');
+      await video.selectAudioTrack(2);
+      expect(player.savedWatchAudioTrackId, 'fr.1');
+      player.switchAudio(true);
+      expect(
+          player.watchAudioPreferenceFor(video.state.video!)?.trackId, isNull);
+      expect(player.watchManifestFor(video.state.video!)?.label, 'Commentary');
+      player.rememberWatchAudioTrack(video.state.video!, null);
+      player.switchAudio(false);
+      nativeAudioSelections.clear();
+      await video.playVideo(false, startAt: player.state.startAt);
+      await _flush();
+      expect(video.selectedAudioTrack(), 2);
+      expect(nativeAudioSelections, isNotEmpty);
+      expect(nativeAudioSelections, everyElement('Commentary'));
+      expect(player.savedWatchAudioTrackId, 'fr.1');
     });
 
     test('a missing DASH manifest falls through to HLS then progressive',
@@ -1323,6 +2144,7 @@ void main() {
           live: kind == 'live',
           upcoming: kind == 'upcoming',
           listed: kind != 'unlisted',
+          formats: tracks(),
         );
         expect(sources, ['$hls?local=true']);
         expect(requests, isEmpty);
@@ -1423,25 +2245,6 @@ void main() {
               liveNow: liveNow,
               adaptiveFormats: adaptiveFormats));
     }
-
-    AdaptiveFormat adaptive(String url, String itag, {int? height}) =>
-        AdaptiveFormat(
-            '500-999',
-            '100000',
-            '0-499',
-            url,
-            itag,
-            height == null
-                ? 'audio/mp4; codecs="mp4a.40.2"'
-                : 'video/mp4; codecs="avc1.640028"',
-            '1000000',
-            '',
-            'RECTANGULAR',
-            'mp4',
-            null,
-            null,
-            null,
-            size: height == null ? null : '1280x$height');
 
     List<AdaptiveFormat> adaptiveFormats({bool foreignAudio = false}) => [
           adaptive('$nerdVpn/videoplayback?itag=134', '134', height: 360),
@@ -1585,6 +2388,152 @@ void main() {
         expect(events, contains(BetterPlayerEventType.pause));
       });
 
+      for (final host in [origin, '$approved:8443/companion']) {
+        test(
+            'indexed-only Watch uses an inline MPD without fetching a synthetic URL from $host',
+            () async {
+          if (host != origin) {
+            await db.setMediaCompanionOrigin(selected, '$approved:8443',
+                enabled: true);
+          }
+          final video = create(Video(
+              videoId: 'ABCDEFGHIJK',
+              lengthSeconds: 60,
+              isListed: true,
+              adaptiveFormats: [
+                adaptive('$host/videoplayback?itag=134', '134', height: 360),
+                adaptive('$host/videoplayback?itag=140', '140'),
+              ]));
+          addTearDown(video.close);
+          await video.playVideo(false);
+          await _flush();
+          expect(manifestRequests, isEmpty);
+          final source = nativeSources.single;
+          final manifest = source['inlineDashManifest'];
+          expect(manifest, contains('$host/videoplayback?itag=134'));
+          expect(manifest, contains('$host/videoplayback?itag=140'));
+          expect(video.canCheckOtherAudioTracks, isFalse);
+          if (host != origin) {
+            expect(source['mediaCompanions']['origins'], ['$approved:8443']);
+          }
+        });
+      }
+
+      test(
+          'indexed-only Watch rejects restricted, incomplete or ambiguous media',
+          () {
+        final v = adaptive(picture, '134', height: 360);
+        final a = adaptive(audio, '140');
+        final entry = Video(
+            videoId: 'ABCDEFGHIJK',
+            isListed: true,
+            lengthSeconds: 60,
+            adaptiveFormats: [v, a]);
+        final granted = selected.copyWith(mediaCompanionOrigins: [approved]);
+        expect(fallbackWatchDashManifest(entry, granted), isNotNull);
+        var blocked = false;
+        expect(
+            fallbackWatchDashManifest(entry, selected,
+                onBlockedMediaOrigin: () => blocked = true),
+            isNull);
+        expect(blocked, isTrue);
+        for (final invalid in [
+          entry.copyWith(isListed: false),
+          entry.copyWith(isListed: null),
+          entry.copyWith(liveNow: true),
+          entry.copyWith(isUpcoming: true),
+          entry.copyWith(paid: true),
+          entry.copyWith(lengthSeconds: 0),
+          entry.copyWith(dashUrl: '$unapproved/dash.mpd'),
+          entry.copyWith(hlsUrl: '$origin/live.m3u8'),
+          entry.copyWith(formatStreams: _video('startup').formatStreams),
+          entry.copyWith(adaptiveFormats: [v]),
+          entry.copyWith(adaptiveFormats: [a]),
+          entry.copyWith(
+              adaptiveFormats: [v, adaptive(audio, '140')..index = '550-999']),
+          entry.copyWith(adaptiveFormats: [
+            v,
+            adaptive('$approved/api/v1/auth/videoplayback', '140')
+          ]),
+          entry.copyWith(adaptiveFormats: [
+            v,
+            adaptive('$approved:8443/videoplayback', '140')
+          ]),
+          entry.copyWith(adaptiveFormats: [
+            v,
+            a,
+            adaptive('$unapproved/videoplayback?itag=141', '141')
+          ]),
+          entry.copyWith(adaptiveFormats: [
+            v,
+            a,
+            adaptive('$approved/videoplayback?itag=141', '141')
+              ..audioTrack = const AudioTrack(id: 'fr.1', displayName: 'French')
+          ]),
+        ]) {
+          expect(fallbackWatchDashManifest(invalid, granted), isNull);
+        }
+        expect(
+            fallbackWatchDashManifest(
+                entry, granted.copyWith(gatewayEnabled: true)),
+            isNull);
+      });
+
+      for (final (combined, rightPort, watchStatus) in [
+        (false, true, 200),
+        (true, true, 200),
+        (false, false, 200),
+        (true, true, 403),
+        (true, true, 429),
+        (true, true, 503),
+      ]) {
+        test(
+            'missing check with Companion indexes, combined=$combined port=$rightPort status=$watchStatus',
+            () async {
+          const companion = '$approved:8443';
+          const audioUrl = '$companion/companion/videoplayback?itag=140';
+          const videoUrl = '$companion/companion/videoplayback?itag=134';
+          await db.setMediaCompanionOrigin(
+              selected, rightPort ? companion : approved,
+              enabled: true);
+          service.httpClient.close();
+          service = Service(httpClient: MockClient((request) async {
+            probes.add(request);
+            if (request.url.path == dashPath) {
+              return http.Response('No check ID.', 400, request: request);
+            }
+            return http.Response(
+                '<video id="player"><source type="application/dash+xml" '
+                'src="$companion/companion$dashQuery"></video>',
+                watchStatus,
+                headers: {if (watchStatus == 503) 'retry-after': '60'},
+                request: request);
+          }));
+          final video = create(_video('startup', heights: combined ? [360] : [])
+              .copyWith(dashUrl: '$origin$dashPath', adaptiveFormats: [
+            adaptive(videoUrl, '134', height: 360),
+            adaptive(audioUrl, '140'),
+          ]));
+          addTearDown(video.close);
+          await video.playVideo(false);
+          await _flush();
+          expect(probes.map((r) => r.url.path), [dashPath, '/watch']);
+          expect(probes.every((r) => r.url.origin == origin), isTrue);
+          if (rightPort && watchStatus == 200) {
+            final source = nativeSources.single;
+            expect(source['uri'], '$origin$dashQuery');
+            expect(source['mediaCompanions']['origins'], [companion]);
+            final manifest = video
+                .videoController!.betterPlayerDataSource!.inlineDashManifest;
+            expect(manifest, contains(videoUrl));
+            expect(manifest, contains(audioUrl));
+          } else {
+            expect(nativeSources, isEmpty);
+            expect(player.state.mediaEvent.state, MediaState.error);
+          }
+        });
+      }
+
       for (final (grant, hasPicture, hasAudio) in [
         (true, true, true),
         (true, false, true),
@@ -1710,8 +2659,7 @@ void main() {
         final video = await createWatch(entry);
         if (watchAudioTrack != null) {
           player.switchAudio(true);
-          player.rememberWatchAudioTrack(entry, watchAudioTrack,
-              explicit: false);
+          player.rememberWatchAudioTrack(entry, watchAudioTrack);
           player.switchAudio(false);
           expect(
               player.watchAudioPreferenceFor(entry)?.trackId, watchAudioTrack);
@@ -1720,6 +2668,82 @@ void main() {
         await _flush();
         return video;
       }
+
+      const plain =
+          '$origin/videoplayback?id=one&itag=140&sig=x%2By&part=1&part=2';
+      const compressed = '$plain&xtags=drc%3D1';
+
+      for (final first in [true, false]) {
+        test('uses standard audio for a DRC pair (compressed first $first)',
+            () async {
+          final video = await open([
+            adaptive(picture, '134', height: 360),
+            adaptive(first ? compressed : plain, '140'),
+            adaptive(first ? plain : compressed, '140'),
+          ], serverDefault: !first, retry: first, advertiseHls: true);
+
+          expect(manifestRequests, isEmpty);
+          expect(sources, ['$origin$dashQuery']);
+          final body =
+              video.videoController!.betterPlayerDataSource!.inlineDashManifest;
+          expect(body, contains(plain.replaceAll('&', '&amp;')));
+          expect(body, isNot(contains('xtags')));
+          if (first) {
+            expect(
+                nativeSources.single['playbackCache']['networkOnly'], isTrue);
+          }
+        });
+      }
+
+      for (final (reason, variant) in [
+        ('other language', '$plain&xtags=lang%3Dfr'),
+        ('other ID', compressed.replaceFirst('id=one', 'id=two')),
+        ('other itag', compressed.replaceFirst('itag=140', 'itag=139')),
+        ('duplicate hint', '$compressed&xtags=drc%3D1'),
+        ('extra language', '$compressed&language=fr'),
+        ('partial segment', '$compressed&range=5000-5999'),
+        ('invalid encoding', '$compressed&other=%FF'),
+        ('third rendition', compressed),
+        ('declared track', compressed),
+        ('saved language', compressed),
+        ('live', compressed),
+        ('restricted', compressed),
+      ]) {
+        test('keeps published DASH for ambiguous DRC audio ($reason)',
+            () async {
+          await open([
+            adaptive(picture, '134', height: 360),
+            adaptive(plain, '140'),
+            adaptive(variant, '140')
+              ..audioTrack = reason == 'declared track'
+                  ? const AudioTrack(id: 'fr.1', displayName: 'French')
+                  : null,
+            if (reason == 'third rendition')
+              adaptive('$plain&xtags=lang%3Den', '140'),
+          ],
+              watchAudioTrack: reason == 'saved language' ? 'fr.1' : null,
+              live: reason == 'live',
+              listed: reason != 'restricted');
+
+          expect(manifestRequests, [Uri.parse('$origin$dashQuery')]);
+          expect(sources, [signedManifest]);
+        });
+      }
+
+      test('a DRC pair never grants an unapproved picture host', () async {
+        await open([
+          adaptive(picture, '134', height: 360),
+          adaptive(plain, '140'),
+          adaptive(compressed, '140'),
+        ], grant: false);
+
+        expect(manifestRequests, isEmpty);
+        expect(nativeSources, isEmpty);
+        expect(
+            player.state.mediaEvent.value,
+            isA<RecordingPlaybackFailure>().having((failure) => failure.reason,
+                'reason', PlaybackFailureReason.separateMediaHost));
+      });
 
       test('uses byte-indexed metadata on ordinary server-default Watch',
           () async {
@@ -2144,6 +3168,7 @@ void main() {
       'no signed source',
       'access denied',
       'metadata denied',
+      'first complete indexes',
       'playable stream'
     ]) {
       test('Watch DASH recovery handles an alternate backend with $outcome',
@@ -2156,9 +3181,12 @@ void main() {
         await db.upsertServer(server);
         await db.useServer(server);
         final selected = await db.getCurrentlySelectedServer();
+        final firstIndexes = outcome == 'first complete indexes';
         final entry = Video(
           videoId: 'startup',
           dashUrl: '$nerdVpn$dashPath',
+          isListed: firstIndexes ? true : null,
+          lengthSeconds: firstIndexes ? 0 : null,
           formatStreams: [],
           adaptiveFormats: [],
           backendPlayback: BackendPlayback(selected, backendRetries: 1),
@@ -2176,9 +3204,23 @@ void main() {
             if (outcome == 'metadata denied') {
               return http.Response('', 403, request: request);
             }
-            final replacement = outcome == 'playable stream'
-                ? _video('startup', heights: [360], serverUrl: nerdVpn)
-                : entry;
+            final replacement = switch (outcome) {
+              'playable stream' =>
+                _video('startup', heights: [360], serverUrl: nerdVpn),
+              'first complete indexes' => entry.copyWith(
+                    lengthSeconds: 635,
+                    liveNow: false,
+                    adaptiveFormats: [
+                      adaptive(
+                          '$nerdVpn/videoplayback?id=clip&itag=134&sig=b%2Fo',
+                          '134',
+                          height: 360),
+                      adaptive(
+                          '$nerdVpn/videoplayback?id=clip&itag=140&sig=a%2Fb',
+                          '140'),
+                    ]),
+              _ => entry,
+            };
             return http.Response(jsonEncode(replacement.toJson()), 200,
                 request: request,
                 headers: {'content-type': 'application/json'});
@@ -2204,6 +3246,14 @@ void main() {
             '/watch COMPANION_ID=2',
           ],
         ]);
+        if (firstIndexes) {
+          expect(sources, ['$nerdVpn$dashQuery']);
+          final source = video.videoController!.betterPlayerDataSource!;
+          expect(source.inlineDashManifest, contains('indexRange'));
+          expect(source.headers?['Cookie'], 'COMPANION_ID=2');
+          expect(player.state.mediaEvent.state, isNot(MediaState.error));
+          return;
+        }
         if (outcome == 'playable stream') {
           expect(sources, ['$nerdVpn/startup-360.mp4']);
           expect(player.state.mediaEvent.state, isNot(MediaState.error));
@@ -2289,6 +3339,250 @@ void main() {
       });
     }
 
+    test('restores the saved Watch position if NerdVPN returns zero length',
+        () async {
+      await db.saveProgress(
+          Progress(0.35, 'startup', positionSeconds: 21, durationSeconds: 60));
+      const server = Server(url: nerdVpn);
+      await db.upsertServer(server);
+      await db.useServer(server);
+      final entry = Video(
+          videoId: 'startup',
+          lengthSeconds: 0,
+          isListed: true,
+          adaptiveFormats: [],
+          formatStreams: [],
+          dashUrl: '$nerdVpn$dashPath',
+          playbackConnection:
+              BackendPlayback(await db.getCurrentlySelectedServer()));
+      final watch = await createWatch(entry);
+      await watch.playVideo(false);
+      await _flush();
+      expect(nativeSources.single['initialPositionMs'], 21000);
+      expect(player.duration, const Duration(seconds: 60));
+      await player.saveProgress(30);
+      final saved = db.getVideoPlaybackProgress('startup');
+      expect(saved.positionSeconds, 30);
+      expect(saved.durationSeconds, 60);
+    });
+
+    group('NerdVPN indexed startup', () {
+      const dash = '$nerdVpn$dashQuery';
+      const picture = '$nerdVpn/videoplayback?id=clip&itag=134&sig=b%2Fo';
+      const audio = '$nerdVpn/videoplayback?id=clip&itag=140&sig=a%2Fb';
+      Future<_VideoPlayer> open(
+          {bool automatic = false,
+          List<int> heights = const [360],
+          bool selector = false,
+          bool drc = false,
+          bool urlLanguage = false,
+          String videoUrl = picture,
+          bool label = false,
+          bool incomplete = false,
+          bool metadataRetry = false,
+          bool retry = false}) async {
+        final server = selector || retry || metadataRetry
+            ? BackendSelector('COMPANION_ID', const [
+                BackendOption('1', 'First'),
+                BackendOption('2', 'Second')
+              ]).withSelection(const Server(url: nerdVpn), '1')
+            : const Server(url: nerdVpn);
+        await db.upsertServer(server);
+        await db.useServer(server);
+        if (!automatic) await settings.setUseDash(true);
+        final saved = await db.getCurrentlySelectedServer();
+        final initial = BackendPlayback(saved, backendRetries: 1);
+        final route = metadataRetry
+            ? initial.nextAfterMetadataFailure(TimeoutException('video'))!
+            : retry
+                ? initial.next()!
+                : initial;
+        final entry = _video('startup', heights: heights, serverUrl: nerdVpn)
+            .copyWith(
+                isListed: true,
+                liveNow: false,
+                lengthSeconds: 60,
+                dashUrl: '$nerdVpn$dashPath',
+                playbackConnection: route,
+                adaptiveFormats: [
+              adaptive(videoUrl, '134', height: 360)
+                ..index = incomplete ? '700-999' : '500-999',
+              adaptive(audio, '140')
+                ..audioTrack = label
+                    ? const AudioTrack(id: 'fr.1', displayName: 'French')
+                    : null,
+              if (urlLanguage)
+                adaptive(
+                    '$nerdVpn/videoplayback?id=clip&itag=251&xtags=lang%3Dfr',
+                    '251'),
+              if (drc) adaptive('$audio&xtags=drc%3D1', '140')
+            ]);
+        final cubit = await createWatch(entry);
+        await cubit.playVideo(false);
+        await _flush();
+        return cubit;
+      }
+
+      for (final selected in [true, false]) {
+        test(
+            'uses the signed API ranges on an initial tap (selector $selected)',
+            () async {
+          final cubit = await open(selector: selected, drc: selected);
+          expect(sources, [dash]);
+          expect(manifestRequests, isEmpty);
+          final source = cubit.videoController!.betterPlayerDataSource!;
+          expect(source.inlineDashManifest,
+              contains(picture.replaceAll('&', '&amp;')));
+          expect(source.inlineDashManifest,
+              contains(audio.replaceAll('&', '&amp;')));
+          expect(source.inlineDashManifest, isNot(contains('xtags')));
+          if (selected) expect(source.headers?['Cookie'], 'COMPANION_ID=1');
+        });
+      }
+
+      test('starts from the first indexes after a metadata timeout', () async {
+        final cubit = await open(metadataRetry: true);
+        expect(sources, [dash]);
+        expect(manifestRequests, isEmpty);
+        final source = cubit.videoController!.betterPlayerDataSource!;
+        expect(source.inlineDashManifest, contains('indexRange="500-999"'));
+        expect(source.headers?['Cookie'], 'COMPANION_ID=2');
+      });
+
+      test('reserves both DASH slots before advertising progressive qualities',
+          () async {
+        final cubit = await open(
+            automatic: true,
+            heights: const [2160, 1440, 1080, 960, 720, 480, 360, 240, 144]);
+        final streams =
+            cubit.videoController!.betterPlayerDataSource!.resolutions!;
+        expect(streams, hasLength(8));
+        expect(streams.values, contains(sources.single));
+      });
+
+      test('keeps progressive first with no explicit DASH preference',
+          () async {
+        await open(automatic: true, drc: true);
+        expect(sources, ['$nerdVpn/startup-360.mp4']);
+        expect(manifestRequests, isEmpty);
+      });
+
+      for (final kind in [
+        'language',
+        'URL language',
+        'missing index',
+        'retry'
+      ]) {
+        test('keeps the signed manifest for $kind', () async {
+          await open(
+              label: kind == 'language',
+              urlLanguage: kind == 'URL language',
+              incomplete: kind == 'missing index',
+              retry: kind == 'retry');
+          expect(manifestRequests, [Uri.parse(dash)]);
+          expect(sources, [dash]);
+        });
+      }
+
+      for (final url in [
+        picture.replaceFirst('id=clip', 'id=other'),
+        '$nerdVpn/videoplayback/id/other/itag/134',
+        '$nerdVpn/videoplayback/itag/137?id=clip',
+        '$nerdVpn/videoplayback/id/clip/itag/134/range/5000-5999',
+        '$picture&range=5000-5999',
+        picture.replaceFirst('itag=134', 'itag=137')
+      ]) {
+        test('keeps the signed manifest for inconsistent video identity $url',
+            () async {
+          await open(videoUrl: url);
+          expect(manifestRequests, [Uri.parse(dash)]);
+          expect(sources, [dash]);
+        });
+
+        test('skips mixed indexes after a missing signature for $url',
+            () async {
+          service.httpClient.close();
+          service = Service(httpClient: MockClient((request) async {
+            manifestRequests.add(request.url);
+            return request.url.path == '/watch'
+                ? http.Response('<html></html>', 200, request: request)
+                : http.Response('No check ID.', 400, request: request);
+          }));
+          await open(videoUrl: url);
+          expect(manifestRequests.map((uri) => uri.path), [dashPath, '/watch']);
+          expect(sources, ['$nerdVpn/startup-360.mp4']);
+        });
+      }
+
+      for (final height in [360, 720]) {
+        test('indexed DASH keeps the matching fast fallback at ${height}p',
+            () async {
+          await settings.setLastVideoQuality(height);
+          await open();
+          expect(sources, [dash]);
+          expect(manifestRequests, isEmpty);
+          expect(nativeSources.single['fastDashStartupFallback'],
+              height == 360 ? true : null);
+        });
+      }
+
+      test('a failed indexed source preserves the signed manifest route',
+          () async {
+        await db.useServer(const Server(url: nerdVpn));
+        final server = await db.getCurrentlySelectedServer();
+        service.httpClient.close();
+        service = Service(httpClient: MockClient((request) async {
+          final url = request.url;
+          manifestRequests.add(url);
+          if (url.path == '/watch') {
+            final id = url.queryParameters['v']!;
+            return http.Response(
+                '<video id="player"><source type="application/dash+xml" '
+                'src="/api/manifest/dash/id/$id?local=true&amp;check=$id">'
+                '</video>',
+                200,
+                request: request);
+          }
+          return url.queryParameters.containsKey('check')
+              ? http.Response('<MPD type="static"/>', 200, request: request)
+              : http.Response('No check ID.', 400, request: request);
+        }));
+        final earlier = dash.replaceFirst('startup', 'earlier');
+        final previous = await service.dashManifestResolver
+            .resolve(earlier, 'earlier', server);
+        expect(previous, '$earlier&check=earlier');
+        manifestRequests.clear();
+
+        failedSources.add(dash);
+        await open();
+        expect(manifestRequests, [
+          Uri.parse('$nerdVpn/watch?v=startup&quality=dash&local=true'),
+          Uri.parse('$dash&check=startup'),
+        ]);
+        expect(sources, [dash, '$dash&check=startup']);
+      });
+
+      test('keeps the published MPD behind a failed generated source',
+          () async {
+        failedSources.add(dash);
+        await open();
+        expect(manifestRequests, [Uri.parse(dash)]);
+        expect(sources, [dash, dash, '$nerdVpn/startup-360.mp4']);
+        expect(
+            nativeSources.first['inlineDashManifest'], contains('indexRange'));
+      });
+
+      test('a rate limit ends playback before the signed MPD fallback',
+          () async {
+        rateLimitedSources.add(dash);
+        await open();
+        expect(manifestRequests, isEmpty);
+        expect(sources, [dash]);
+        expect(
+            nativeSources.single['inlineDashManifest'], contains('indexRange'));
+      });
+    });
+
     test('onion API tracks provide HD without the protected browser manifest',
         () async {
       const onion = 'http://$nerdVpnOnionHost';
@@ -2351,6 +3645,50 @@ void main() {
             enabled ? [Uri.parse('$onion$dashQuery')] : isEmpty);
         expect(
             sources, [enabled ? '$onion$dashQuery' : '$onion/startup-360.mp4']);
+      });
+    }
+
+    for (final redirect in [false, true]) {
+      test(
+          'closing Watch retires the pending DASH request (redirect: $redirect)',
+          () async {
+        await settings.setUseDash(true);
+        final started = Completer<void>();
+        final release = Completer<void>();
+        service.httpClient.close();
+        service = Service(httpClient: MockClient((request) async {
+          manifestRequests.add(request.url);
+          if (manifestRequests.length == 1) {
+            started.complete();
+            await release.future;
+            return redirect
+                ? http.Response('', 302,
+                    headers: {'location': '/moved.mpd'}, request: request)
+                : http.Response('No check ID.', 400, request: request);
+          }
+          return http.Response('<MPD type="static"/>', 200, request: request);
+        }));
+        final video = await createStartupVideo();
+        final playback = video.playVideo(false);
+        try {
+          await started.future;
+          await video.close();
+          await playback;
+        } finally {
+          release.complete();
+        }
+        await pumpEventQueue();
+        final original = Uri.parse('$nerdVpn$dashQuery');
+        expect(manifestRequests, [original]);
+        expect(sources, isEmpty);
+
+        final next = original.replace(path: '/api/manifest/dash/id/next');
+        final server = await db.getCurrentlySelectedServer();
+        expect(
+            await service.dashManifestResolver
+                .resolve(next.toString(), 'next', server),
+            next.toString());
+        expect(manifestRequests, [original, next]);
       });
     }
 

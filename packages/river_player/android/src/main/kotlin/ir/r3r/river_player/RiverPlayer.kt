@@ -37,6 +37,7 @@ import androidx.work.WorkInfo
 import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
 
 import com.github.dvbeckwitt.videre.proxy.NerdVpnMediaLoadErrorPolicy
+import com.github.dvbeckwitt.videre.proxy.AudioTimestampRenderersFactory
 import com.github.dvbeckwitt.videre.proxy.ProxyDataSource
 import com.github.dvbeckwitt.videre.proxy.MediaOriginFailure
 import com.github.dvbeckwitt.videre.proxy.NadekoMediaRefusal
@@ -61,6 +62,9 @@ import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
 
 //import com.google.android.exoplayer2.source.MediaSource
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 
 //import com.google.android.exoplayer2.source.ClippingMediaSource
 import androidx.media3.exoplayer.source.ClippingMediaSource
@@ -110,8 +114,8 @@ import androidx.media3.common.ColorInfo
 
 //import com.google.android.exoplayer2.ExoPlayer
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 
 //import com.google.android.exoplayer2.LoadControl
 
@@ -128,6 +132,7 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.AudioAttributes
+import androidx.media3.common.Format
 
 //import com.google.android.exoplayer2.drm.DrmSessionManagerProvider
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
@@ -140,6 +145,7 @@ import androidx.media3.common.TrackSelectionParameters
 
 // import com.google.android.exoplayer2.upstream.DataSource
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.PlaceholderDataSource
 
 //import com.google.android.exoplayer2.upstream.DefaultDataSource
 
@@ -147,6 +153,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.common.util.Util
 
 import java.io.File
+import java.io.IOException
 import java.lang.Exception
 import java.lang.IllegalStateException
 import java.util.*
@@ -167,12 +174,15 @@ internal fun TrackSelectionParameters.withDashVideoHeight(
         .build()
 }
 
+internal fun startsAtEnd(startMs: Long?, durationMs: Long) =
+    startMs != null && durationMs > 0L && startMs >= durationMs
+
 internal class RiverPlayer(
     private val context: Context,
     private val eventChannel: EventChannel,
     private val textureEntry: SurfaceTextureEntry,
     customDefaultLoadControl: CustomDefaultLoadControl?,
-    videoOutputEnabled: Boolean,
+    private val videoOutput: VideoOutputVisibility,
     result: MethodChannel.Result
 ) {
     private val exoPlayer: ExoPlayer?
@@ -181,7 +191,13 @@ internal class RiverPlayer(
     private val loadControl: RewindResumeLoadControl
     private var isInitialized = false
     private var podcastAudioPolicy = false
+    @Volatile private var watchVodPcm = false
     private var mixWithOthers = true
+    private var handlesAudioFocus = false
+    private val audioAttributes = AudioAttributes.Builder().setContentType(
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP)
+            C.CONTENT_TYPE_MOVIE else C.CONTENT_TYPE_MUSIC
+    ).build()
     var videoOnly = false
         set(value) {
             if (field == value) return
@@ -194,7 +210,7 @@ internal class RiverPlayer(
     private var hadInitialDashHeight = false
     private var isDashSource = false
     private var surface: Surface? = null
-    private var videoOutputEnabled = false
+    private var attachedSurface: Surface? = null
     private var reverseAllowed = false
     private var reverseOutputClosing = false
     private var disposed = false
@@ -206,7 +222,32 @@ internal class RiverPlayer(
     private val reverseAudio = VideoRewindAudio(captureEnabled = false)
     private val reverseFrameCallback = Choreographer.FrameCallback(::renderReverseFrame)
     private var key: String? = null
-    private var reportInitialPosition = false
+    private var requestedStartMs: Long? = null
+    private var startupPlayRequested = false
+    private val pausedPreviewHandler = Handler(Looper.getMainLooper())
+    private val pausedPreviewTimeout = Runnable { expirePausedPreview("timeout") }
+    private var pausedPreview: PausedPreview? = null
+    private var pausedDashHeightFloor: PausedDashHeightFloor? = null
+    private var restoreAdaptiveAfterPositionMs: Long? = null
+    val isPausedPreview: Boolean get() = pausedPreview != null
+
+    private data class MediaSourcePlan(
+        val create: (DashStartupLoadErrorPolicy?) -> MediaSource,
+        val inlineVideoHeights: List<Int>,
+    )
+
+    private class PausedPreview(
+        val markReady: () -> Boolean,
+        val promote: () -> Boolean,
+        val openMediaSource: () -> MediaSource,
+    ) {
+        val readiness = PausedVideoReadiness()
+        var quality: PausedDashHeightFloor? = null
+        var readyFormat: Format? = null
+        var expired = false
+    }
+
+    private var notificationAfterPlayback: (() -> Unit)? = null
     private var playerNotificationManager: PlayerNotificationManager? = null
     private var refreshHandler: Handler? = null
     private var refreshRunnable: Runnable? = null
@@ -214,8 +255,8 @@ internal class RiverPlayer(
     private var bitmap: Bitmap? = null
     private var mediaSession: MediaSessionCompat? = null
     private var drmSessionManager: DrmSessionManager? = null
-    private val workManager: WorkManager
-    private val workerObserverMap: HashMap<UUID, Observer<WorkInfo?>>
+    private val workManager by lazy { WorkManager.getInstance(context) }
+    private val removeArtworkObservers = HashMap<UUID, () -> Unit>()
     private var lastSendBufferedPosition = 0L
 
     init {
@@ -224,22 +265,26 @@ internal class RiverPlayer(
         // temporary speed boost after the user releases the player surface.
         exoPlayer = ExoPlayer.Builder(
             context,
-            object : DefaultRenderersFactory(context) {
+            object : AudioTimestampRenderersFactory(context) {
                 override fun buildAudioSink(
                     context: Context,
                     enableFloatOutput: Boolean,
                     enableAudioTrackPlaybackParams: Boolean
-                ): AudioSink? = super.buildAudioSink(
-                    context, enableFloatOutput, enableAudioTrackPlaybackParams
-                )?.let(reverseAudio::wrapAudioSink)
+                ): AudioSink {
+                    val sink = DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                        .setAudioTrackProvider(WatchAudioTrackProvider { watchVodPcm })
+                        .build()
+                    return reverseAudio.wrapAudioSink(sink)
+                }
             }.setEnableAudioTrackPlaybackParams(true)
         )
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
+            .setAudioAttributes(audioAttributes, false)
             .build()
-        workManager = WorkManager.getInstance(context)
-        workerObserverMap = HashMap()
-        setupVideoPlayer(eventChannel, textureEntry, videoOutputEnabled, result)
+        setupVideoPlayer(eventChannel, textureEntry, result)
     }
 
     fun setDataSource(
@@ -265,14 +310,43 @@ internal class RiverPlayer(
         playbackCache: Map<*, *>? = null,
         mediaCompanions: Map<*, *>? = null,
         liveStream: Boolean = false,
-        podcast: Boolean = false
+        podcast: Boolean = false,
+        startPlaying: Boolean = false,
+        pausedPlaybackToken: String? = null,
+        onEarlyPlay: (() -> Unit)? = null
     ) {
+        if (isPausedPreview || (pausedPlaybackToken != null &&
+                (this.key != null || !videoOutput.enabled || videoOnly || liveStream ||
+                    podcast || startPlaying || handlesAudioFocus ||
+                    !licenseUrl.isNullOrEmpty() || !clearKey.isNullOrEmpty() ||
+                    initialPositionMs == null ||
+                    (formatHint != FORMAT_OTHER &&
+                        (formatHint != FORMAT_DASH || inlineDashManifest.isNullOrEmpty()))))) {
+            logPausedPreview("failed", details = "reason=sourceMode")
+            result.error("PausedSourceUnavailable", "The paused video source is unavailable.", null)
+            return
+        }
+        restorePausedDashHeightFloor()
+        notificationAfterPlayback = null
+        if (startupPlayRequested) {
+            startupPlayRequested = false
+            exoPlayer?.pause()
+        }
         endReversePlayback(resume = false, settle = false)
         loadControl.cancelRewindResume()
         reverseFrames?.clearHistory()
         reverseAudio.clear()
         val uri = Uri.parse(dataSource)
+        if (pausedPlaybackToken != null && !isHTTP(uri)) {
+            logPausedPreview("failed", details = "reason=scheme")
+            result.error("PausedSourceUnavailable", "The paused video source is unavailable.", null)
+            return
+        }
+        val boundCache = if (pausedPlaybackToken == null) playbackCache else
+            playbackCache.orEmpty() + ("pausedPlaybackToken" to pausedPlaybackToken)
         var dataSourceFactory: DataSource.Factory?
+        var markReady: (() -> Boolean)? = null
+        var promote: (() -> Boolean)? = null
         val userAgent = getUserAgent(headers)
         val localPodcast = uri.scheme == "file" && uri.authority.isNullOrEmpty() &&
                 uri.path?.startsWith('/') == true
@@ -337,8 +411,22 @@ internal class RiverPlayer(
                 return
             }
         } else if (isHTTP(uri)) {
-            dataSourceFactory = ProxyDataSource.factory(userAgent, headers, dataSource, companions)
-            if (companions == null && playbackCache == null && useCache && maxCacheSize > 0 && maxCacheFileSize > 0) {
+            if (pausedPlaybackToken == null) {
+                dataSourceFactory = ProxyDataSource.factory(userAgent, headers, dataSource, companions)
+            } else {
+                try {
+                    dataSourceFactory = ProxyDataSource.playbackFactory(
+                        userAgent, headers, dataSource, companions, pausedPlaybackToken
+                    )
+                    markReady = ProxyDataSource.pausedPlaybackReady(pausedPlaybackToken)
+                    promote = ProxyDataSource.pausedPlaybackPromotion(pausedPlaybackToken)
+                } catch (_: Exception) {
+                    logPausedPreview("failed", details = "reason=grantRejected")
+                    result.error("PausedSourceUnavailable", "The paused video source is unavailable.", null)
+                    return
+                }
+            }
+            if (companions == null && boundCache == null && useCache && maxCacheSize > 0 && maxCacheFileSize > 0) {
                 dataSourceFactory = CacheDataSourceFactory(
                     context,
                     maxCacheSize,
@@ -354,16 +442,20 @@ internal class RiverPlayer(
             DashStartupLoadErrorPolicy(uri)
         } else null
         val createPlaybackSource: (DashStartupLoadErrorPolicy?) -> MediaSource
+        val mediaPlan: MediaSourcePlan
         val playbackSource = try {
-            val createSource = mediaSourceFactory(
-                uri, dataSourceFactory, formatHint, cacheKey, context, inlineDashManifest, playbackCache, companions
+            mediaPlan = mediaSourceFactory(
+                uri, dataSourceFactory, formatHint, cacheKey, context, inlineDashManifest, boundCache, companions
             )
             createPlaybackSource = { startupPolicy ->
-                val source = createSource(startupPolicy)
+                val source = mediaPlan.create(startupPolicy)
                 if (overriddenDuration == 0L) source else ClippingMediaSource(source, 0, overriddenDuration * 1000)
             }
             createPlaybackSource(startupRetry)
         } catch (error: Exception) {
+            if (pausedPlaybackToken != null) {
+                logPausedPreview("failed", details = "reason=manifestRejected")
+            }
             if (inlineDashManifest == null) throw error
             // Parser errors can contain signed media URLs from the manifest.
             result.error(
@@ -377,17 +469,33 @@ internal class RiverPlayer(
         val preserveDashTrack = dashHeight != null && hadInitialDashHeight &&
             retryDashTrackFromLoadId != null && this.key == "load:$retryDashTrackFromLoadId"
         val wasDashSource = isDashSource
+        startupPlayRequested = startPlaying && this.key == null && isHTTP(uri) &&
+            initialPositionMs != null && !podcast && !liveStream && !videoOnly && !handlesAudioFocus &&
+            licenseUrl.isNullOrEmpty() && clearKey.isNullOrEmpty() &&
+            (formatHint == FORMAT_OTHER || (formatHint == FORMAT_DASH && inlineDashManifest != null))
         this.key = key
         isInitialized = false
         isDashSource = formatHint == FORMAT_DASH
+        if (promote != null && markReady != null) {
+            pausedPreview = PausedPreview(
+                markReady,
+                promote,
+            ) { createPlaybackSource(null) }
+            pausedPreview?.readiness?.attachOutput(attachedSurface)
+            loadControl.beginPausedPreview()
+            exoPlayer?.volume = 0f
+            pausedPreviewHandler.postDelayed(pausedPreviewTimeout, PAUSED_PREVIEW_TIMEOUT_MS)
+            logPausedPreview("prepareRequested", details = "expectedHeight=" + dashHeight)
+            attachPausedLoadDiagnostics()
+        }
+        watchVodPcm = !podcast && !liveStream && !videoOnly && drmSessionManager == null
         if (podcastAudioPolicy != podcast) {
-            // Only the dedicated podcast decoder owns native audio focus.
             podcastAudioPolicy = podcast
             exoPlayer?.setHandleAudioBecomingNoisy(podcast)
-            setAudioAttributes(exoPlayer, mixWithOthers && !podcast)
+            updateAudioFocusPolicy()
         }
         dashStartupRetry = startupRetry
-        reportInitialPosition = initialPositionMs != null
+        requestedStartMs = initialPositionMs
         if (!preserveDashTrack) {
             if (dashHeight != null && dashHeight > 0) {
                 setTrackParameters(Int.MAX_VALUE, dashHeight, Int.MAX_VALUE)
@@ -398,19 +506,204 @@ internal class RiverPlayer(
                     .clearOverridesOfType(C.TRACK_TYPE_VIDEO))
             }
         }
+        if (isPausedPreview && dashHeight != null && dashHeight > 0) {
+            // A manual quality caps ordinary adaptive playback. During the
+            // opening, choose the requested height so an initial lower
+            // adaptive estimate cannot make an otherwise valid preview fail.
+            val normalParameters = trackSelector.parameters
+            val floor = PausedDashHeightFloor(normalParameters, dashHeight)
+            pausedPreview?.quality = floor
+            val previewParameters = floor.select(normalParameters, mediaPlan.inlineVideoHeights)
+            if (previewParameters === normalParameters) {
+                logPausedPreview("qualityFallback", details = "reason=manifestHeightUnavailable")
+            } else {
+                pausedDashHeightFloor = floor
+                trackSelector.setParameters(previewParameters)
+            }
+        }
         hadInitialDashHeight = dashHeight != null
         val reverseEligible = !videoOnly && !liveStream && drmSessionManager == null
         val previousDecoder = reverseDecoder
         previousDecoder?.close()
-        reverseDecoder = if (reverseEligible) ReverseWindowDecoder(context) { createPlaybackSource(null) } else null
+        reverseDecoder = if (reverseEligible && !isPausedPreview)
+            ReverseWindowDecoder(context) { createPlaybackSource(null) } else null
         configureReverseOutput(reverseEligible, previousDecoder)
+        applyVideoOutput()
+        ++audioSelectionGeneration
+        trackSelector.setParameters(trackSelector.buildUponParameters()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO))
         if (initialPositionMs != null) {
             exoPlayer?.setMediaSource(playbackSource, initialPositionMs.coerceAtLeast(0L))
         } else {
             exoPlayer?.setMediaSource(playbackSource)
         }
-        exoPlayer?.prepare()
+        if (startupPlayRequested) {
+            exoPlayer?.play()
+            onEarlyPlay?.invoke()
+        }
+        val preview = pausedPreview
+        if (preview != null) {
+            preview.readiness.configureSource()
+            preparePausedPreviewIfOutputReady()
+        } else {
+            exoPlayer?.prepare()
+        }
         result.success(null)
+    }
+
+    private fun preparePausedPreviewIfOutputReady() {
+        val preview = pausedPreview ?: return
+        if (disposed || preview.expired || !videoOutput.enabled ||
+            !preview.readiness.beginPreparation()) return
+        logPausedPreview("prepareDispatched")
+        exoPlayer?.prepare()
+    }
+
+    private fun reportPausedPreviewReady() {
+        val preview = pausedPreview ?: return
+        val player = exoPlayer ?: return
+        if (disposed || preview.expired || isInitialized || !preview.readiness.hasRenderedFrame ||
+            player.playWhenReady || player.playbackState != Player.STATE_READY) return
+        val format = player.videoFormat ?: return
+        if (player.isCurrentMediaItemLive) {
+            expirePausedPreview("live")
+            return
+        }
+        if (preview.quality?.acceptsDecodedHeight(format.height) == false) {
+            expirePausedPreview("heightMismatch")
+            return
+        }
+        loadControl.holdPausedPreview()
+        if (!preview.markReady()) {
+            expirePausedPreview("grantReadyRejected")
+            return
+        }
+        pausedPreviewHandler.removeCallbacks(pausedPreviewTimeout)
+        pausedPreviewHandler.postDelayed(pausedPreviewTimeout, PAUSED_PREVIEW_TIMEOUT_MS)
+        preview.readyFormat = format
+        isInitialized = true
+        logPausedPreview("ready", player)
+        sendInitialized()
+    }
+
+    fun logPausedPreview(
+        phase: String,
+        player: ExoPlayer? = exoPlayer,
+        details: String? = null,
+        frameProven: Boolean? = null,
+    ) {
+        if (!Log.isLoggable(PAUSED_PREVIEW_TAG, Log.DEBUG)) return
+        Log.d(PAUSED_PREVIEW_TAG, "$phase texture=" + textureEntry.id() +
+            " video=" + player?.videoFormat?.id?.toIntOrNull() +
+            " audio=" + player?.audioFormat?.id?.toIntOrNull() +
+            " height=" + player?.videoFormat?.height + " positionMs=" + player?.currentPosition +
+            " state=" + player?.playbackState + " bufferedMs=" + player?.totalBufferedDuration +
+            " surface=" + (attachedSurface != null) +
+            " frame=" + (frameProven ?: (pausedPreview?.readiness?.hasRenderedFrame == true)) +
+            (details?.let { " $it" } ?: ""))
+    }
+
+    /** Numeric Media3 load receipts distinguish valid range headers from completed extractor input. */
+    private fun attachPausedLoadDiagnostics() {
+        if (!Log.isLoggable(PAUSED_PREVIEW_TAG, Log.DEBUG)) return
+        exoPlayer?.addAnalyticsListener(object : AnalyticsListener {
+            override fun onLoadStarted(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) = logPausedLoad("loadStarted", loadEventInfo, mediaLoadData)
+
+            override fun onLoadCompleted(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) = logPausedLoad("loadCompleted", loadEventInfo, mediaLoadData)
+
+            override fun onLoadCanceled(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) = logPausedLoad("loadCanceled", loadEventInfo, mediaLoadData)
+
+            override fun onLoadError(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+                error: IOException,
+                wasCanceled: Boolean,
+            ) = logPausedLoad("loadError", loadEventInfo, mediaLoadData,
+                " error=" + error.javaClass.simpleName.ifEmpty { "unknown" } +
+                    " canceled=" + wasCanceled)
+        })
+    }
+
+    private fun logPausedLoad(
+        phase: String,
+        load: LoadEventInfo,
+        media: MediaLoadData,
+        error: String = "",
+    ) {
+        if (disposed || !isPausedPreview || !Log.isLoggable(PAUSED_PREVIEW_TAG, Log.DEBUG)) return
+        logPausedPreview(phase, details = "task=" + load.loadTaskId +
+            " dataType=" + media.dataType + " trackType=" + media.trackType +
+            " itag=" + media.trackFormat?.id?.toIntOrNull() +
+            " offset=" + load.dataSpec.position + " requested=" + load.dataSpec.length +
+            " bytes=" + load.bytesLoaded + " loadMs=" + load.loadDurationMs + error)
+    }
+
+    private fun expirePausedPreview(reason: String, error: PlaybackException? = null) {
+        val preview = pausedPreview ?: return
+        if (disposed || preview.expired) return
+        preview.expired = true
+        pausedPreviewHandler.removeCallbacks(pausedPreviewTimeout)
+        loadControl.holdPausedPreview()
+        if (Log.isLoggable(PAUSED_PREVIEW_TAG, Log.DEBUG)) {
+            val failure = error?.let {
+                val causes = generateSequence<Throwable>(it) { cause -> cause.cause }
+                    .take(5).joinToString(",") { cause -> cause.javaClass.simpleName }
+                " errorCode=" + it.errorCode + " causes=" + causes
+            }.orEmpty()
+            logPausedPreview("failed", details = "reason=$reason$failure")
+        }
+        exoPlayer?.stop()
+        eventSink.error("PausedSourceUnavailable", "The paused video source is unavailable.", mapOf("key" to key))
+    }
+
+    fun adoptPausedSource(): Boolean {
+        val preview = pausedPreview
+        val player = exoPlayer
+        val rejected = when {
+            disposed || preview == null || player == null -> "unavailable"
+            preview.expired -> "expired"
+            !isInitialized -> "notInitialized"
+            !preview.readiness.hasRenderedFrame -> "frameMissing"
+            !videoOutput.enabled || !preview.readiness.hasOutput -> "noOutput"
+            player.playbackState != Player.STATE_READY -> "notReady"
+            player.playWhenReady -> "playRequested"
+            player.isCurrentMediaItemLive -> "live"
+            player.videoFormat != preview.readyFormat -> "formatChanged"
+            !preview.promote() -> "grantRejected"
+            else -> null
+        }
+        if (rejected != null || player == null || preview == null) {
+            logPausedPreview("adoptRejected", details = "reason=$rejected")
+            return false
+        }
+        pausedPreviewHandler.removeCallbacks(pausedPreviewTimeout)
+        pausedPreview = null
+        if (pausedDashHeightFloor != null) {
+            restoreAdaptiveAfterPositionMs = player.currentPosition
+        }
+        player.volume = 1f
+        if (reverseAllowed) {
+            reverseAudio.captureEnabled = true
+            reverseFrames?.captureEnabled = true
+            reverseDecoder = ReverseWindowDecoder(context, preview.openMediaSource)
+        }
+        updateAudioFocusPolicy()
+        loadControl.finishPausedPreview()
+        logPausedPreview("adopted", player, frameProven = true)
+        return true
     }
 
     fun setupPlayerNotification(
@@ -448,7 +741,7 @@ internal class RiverPlayer(
                 player: Player,
                 callback: BitmapCallback
             ): Bitmap? {
-                if (imageUrl == null) {
+                if (imageUrl.isNullOrBlank()) {
                     return null
                 }
                 if (bitmap != null) {
@@ -479,12 +772,7 @@ internal class RiverPlayer(
                                 }
                             }
                             if (state == WorkInfo.State.SUCCEEDED || state == WorkInfo.State.CANCELLED || state == WorkInfo.State.FAILED) {
-                                val uuid = imageWorkRequest.id
-                                val observer = workerObserverMap.remove(uuid)
-                                if (observer != null) {
-                                    workManager.getWorkInfoByIdLiveData(uuid)
-                                        .removeObserver(observer)
-                                }
+                                removeArtworkObservers.remove(imageWorkRequest.id)?.invoke()
                             }
                         }
                     } catch (exception: Exception) {
@@ -492,9 +780,9 @@ internal class RiverPlayer(
                     }
                 }
                 val workerUuid = imageWorkRequest.id
-                workManager.getWorkInfoByIdLiveData(workerUuid)
-                    .observeForever(workInfoObserver)
-                workerObserverMap[workerUuid] = workInfoObserver
+                val workInfo = workManager.getWorkInfoByIdLiveData(workerUuid)
+                removeArtworkObservers[workerUuid] = { workInfo.removeObserver(workInfoObserver) }
+                workInfo.observeForever(workInfoObserver)
                 return null
             }
         }
@@ -555,17 +843,29 @@ internal class RiverPlayer(
         }
         exoPlayerEventListener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                mediaSession?.setMetadata(
-                    MediaMetadataCompat.Builder()
-                        .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, getDuration())
-                        .build()
-                )
+                updateNotificationDuration()
             }
         }
+        updateNotificationDuration()
         exoPlayerEventListener?.let { exoPlayerEventListener ->
             exoPlayer?.addListener(exoPlayerEventListener)
         }
-        seekForwardPlayer(0)
+    }
+
+    private fun updateNotificationDuration() {
+        mediaSession?.setMetadata(
+            MediaMetadataCompat.Builder()
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, getDuration())
+                .build()
+        )
+    }
+
+    fun requestNotificationAfterPlayback(request: () -> Unit) {
+        if (exoPlayer?.isPlaying == true) {
+            request()
+        } else {
+            notificationAfterPlayback = request
+        }
     }
 
     fun disposeRemoteNotifications() {
@@ -580,6 +880,10 @@ internal class RiverPlayer(
         if (playerNotificationManager != null) {
             playerNotificationManager?.setPlayer(null)
         }
+        playerNotificationManager = null
+        exoPlayerEventListener = null
+        removeArtworkObservers.values.forEach { it() }
+        removeArtworkObservers.clear()
         bitmap = null
     }
 
@@ -592,7 +896,7 @@ internal class RiverPlayer(
         inlineDashManifest: String?,
         playbackCache: Map<*, *>?,
         mediaCompanions: Map<*, *>?
-    ): (DashStartupLoadErrorPolicy?) -> MediaSource {
+    ): MediaSourcePlan {
         val type: Int
         if (formatHint == null) {
             var lastPathSegment = uri.lastPathSegment
@@ -621,7 +925,8 @@ internal class RiverPlayer(
             PlaybackMediaCache.factory(context, mediaDataSourceFactory, uri.toString(), admittedCache, request, mediaCompanions)
         fun manifestFactory(): DataSource.Factory {
             val factory = sourceFactory(PlaybackCacheRequest.BYPASS)
-            return if (mediaCompanions == null) ProxyDataSource.withLocalSources(context, factory) else factory
+            return if (mediaCompanions == null && playbackCache?.get("pausedPlaybackToken") == null)
+                ProxyDataSource.withLocalSources(context, factory) else factory
         }
         val mediaFactory = when (type) {
             C.TYPE_SS -> SsMediaSource.Factory(
@@ -631,7 +936,7 @@ internal class RiverPlayer(
 
             C.TYPE_DASH -> DashMediaSource.Factory(
                 DefaultDashChunkSource.Factory(sourceFactory(PlaybackCacheRequest.ADAPTIVE_MEDIA)),
-                manifestFactory()
+                if (inlineDashManifest == null) manifestFactory() else PlaceholderDataSource.FACTORY
             )
 
             C.TYPE_HLS -> {
@@ -666,20 +971,30 @@ internal class RiverPlayer(
                 DashManifestParser().parse(uri, it)
             }
         }
-        return { startupRetry ->
-            mediaFactory.setLoadErrorHandlingPolicy(startupRetry ?: NerdVpnMediaLoadErrorPolicy())
-            if (manifest != null && mediaFactory is DashMediaSource.Factory) {
-                mediaFactory.createMediaSource(manifest, mediaItem)
-            } else {
-                mediaFactory.createMediaSource(mediaItem)
-            }
-        }
+        val inlineVideoHeights = if (manifest != null && playbackCache?.get("pausedPlaybackToken") != null) {
+            (0 until manifest.periodCount).flatMap { periodIndex ->
+                manifest.getPeriod(periodIndex).adaptationSets
+                    .filter { it.type == C.TRACK_TYPE_VIDEO }
+                    .flatMap { group -> group.representations.map { it.format.height } }
+                    .filter { it > 0 }
+            }.distinct()
+        } else emptyList()
+        return MediaSourcePlan(
+            { startupRetry ->
+                mediaFactory.setLoadErrorHandlingPolicy(startupRetry ?: NerdVpnMediaLoadErrorPolicy())
+                if (manifest != null && mediaFactory is DashMediaSource.Factory) {
+                    mediaFactory.createMediaSource(manifest, mediaItem)
+                } else {
+                    mediaFactory.createMediaSource(mediaItem)
+                }
+            },
+            inlineVideoHeights,
+        )
     }
 
     private fun setupVideoPlayer(
         eventChannel: EventChannel,
         textureEntry: SurfaceTextureEntry,
-        videoOutputEnabled: Boolean,
         result: MethodChannel.Result
     ) {
         eventChannel.setStreamHandler(
@@ -696,9 +1011,14 @@ internal class RiverPlayer(
         exoPlayer?.setVideoFrameMetadataListener { mediaTimeUs, releaseTimeNs, _, _ ->
             reverseFrames?.onVideoFrame(mediaTimeUs, releaseTimeNs)
         }
-        setVideoOutputEnabled(videoOutputEnabled)
-        setAudioAttributes(exoPlayer, true)
         exoPlayer?.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (!isPlaying) return
+                val request = notificationAfterPlayback
+                notificationAfterPlayback = null
+                request?.invoke()
+            }
+
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 val player = exoPlayer ?: return
                 val activeKey = key ?: return
@@ -714,7 +1034,21 @@ internal class RiverPlayer(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (isPausedPreview) {
+                    logPausedPreview("state")
+                    when (playbackState) {
+                        Player.STATE_READY -> reportPausedPreviewReady()
+                        Player.STATE_ENDED -> expirePausedPreview("ended")
+                    }
+                    return
+                }
                 if (playbackState != Player.STATE_BUFFERING) loadControl.cancelRewindResume()
+                if (!isInitialized && (playbackState == Player.STATE_READY ||
+                    playbackState == Player.STATE_ENDED && startsAtEnd(requestedStartMs, getDuration()))) {
+                    dashStartupRetry?.finishStartup()
+                    isInitialized = true
+                    sendInitialized()
+                }
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
                         sendBufferingUpdate(true)
@@ -724,27 +1058,13 @@ internal class RiverPlayer(
                     }
 
                     Player.STATE_READY -> {
-                        if (!isInitialized) {
-                            dashStartupRetry?.finishStartup()
-                            isInitialized = true
-                            sendInitialized()
-                        }
                         val event: MutableMap<String, Any> = HashMap()
                         event["event"] = "bufferingEnd"
                         eventSink.success(event)
                     }
 
                     Player.STATE_ENDED -> {
-                        // A start position at the end can skip STATE_READY.
-                        if (reportInitialPosition && !isInitialized && getDuration() >= 0L) {
-                            dashStartupRetry?.finishStartup()
-                            isInitialized = true
-                            sendInitialized()
-                        }
-                        val event: MutableMap<String, Any?> = HashMap()
-                        event["event"] = "completed"
-                        event["key"] = key
-                        eventSink.success(event)
+                        eventSink.success(mapOf("event" to "completed", "key" to key))
                     }
 
                     Player.STATE_IDLE -> {
@@ -753,7 +1073,25 @@ internal class RiverPlayer(
                 }
             }
 
+            override fun onIsLoadingChanged(isLoading: Boolean) {
+                if (isPausedPreview) {
+                    logPausedPreview("loading", details = "loading=$isLoading")
+                }
+            }
+
+            override fun onRenderedFirstFrame() {
+                val preview = pausedPreview ?: return
+                if (disposed || preview.expired) return
+                preview.readiness.recordRenderedFrame()
+                logPausedPreview("frame")
+                reportPausedPreviewReady()
+            }
+
             override fun onPlayerError(error: PlaybackException) {
+                if (isPausedPreview) {
+                    expirePausedPreview("nativeError", error)
+                    return
+                }
                 val player = exoPlayer
                 val failedPosition = if (isInitialized && reverseRun == null &&
                     player != null && !player.isCurrentMediaItemLive) {
@@ -769,6 +1107,9 @@ internal class RiverPlayer(
                         "key" to key,
                         "positionMs" to failedPosition,
                         "backendRetryable" to retry.backendRetryable,
+                        "httpStatus" to retry.httpStatus,
+                        "refusalStatus" to retry.refusalStatus,
+                        "networkTransportFailure" to retry.networkTransportFailure,
                         "instanceRetryable" to retry.instanceRetryable,
                         "instanceRetryDisallowed" to retry.instanceRetryDisallowed,
                         "nerdVpnRateLimited" to NerdVpnMediaLoadErrorPolicy.isRateLimited(error),
@@ -782,10 +1123,40 @@ internal class RiverPlayer(
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     reverseFrames?.resize(videoSize.width, videoSize.height)
                 }
+                if (isPausedPreview) {
+                    logPausedPreview("videoSize", details = "width=" + videoSize.width +
+                        " outputHeight=" + videoSize.height)
+                    reportPausedPreviewReady()
+                }
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                if (!reverseAllowed) return
+                val preview = pausedPreview
+                if (preview != null && !isInitialized && !preview.expired && pausedDashHeightFloor != null) {
+                    val heights = tracks.groups.filter { group -> group.type == C.TRACK_TYPE_VIDEO }
+                        .flatMap { group ->
+                            (0 until group.length).filter { index -> group.isTrackSupported(index) }.map { index ->
+                                group.getTrackFormat(index).height
+                            }
+                        }.filter { it > 0 }
+                    if (preview.quality?.allowNormalFallback(heights) == true) {
+                        restorePausedDashHeightFloor()
+                        logPausedPreview("qualityFallback", details = "reason=decoderHeightUnsupported")
+                    }
+                }
+                if (isPausedPreview && Log.isLoggable(PAUSED_PREVIEW_TAG, Log.DEBUG)) {
+                    val selected = tracks.groups.flatMap { group ->
+                        (0 until group.length).filter(group::isTrackSelected).map { index ->
+                            val format = group.getTrackFormat(index)
+                            format.id?.toIntOrNull()?.toString() ?: "unknown"
+                        }
+                    }.take(32).joinToString(",")
+                    logPausedPreview("tracks", details = "selected=$selected")
+                }
+                if (!reverseAllowed) {
+                    reportPausedPreviewReady()
+                    return
+                }
                 val hdr = tracks.groups.any { group ->
                     group.type == C.TRACK_TYPE_VIDEO && (0 until group.length).any { index ->
                         group.isTrackSelected(index) && ColorInfo.isTransferHdr(group.getTrackFormat(index).colorInfo)
@@ -799,6 +1170,7 @@ internal class RiverPlayer(
                     reverseDecoder = null
                     configureReverseOutput(false, previousDecoder)
                 }
+                reportPausedPreviewReady()
             }
 
             override fun onPositionDiscontinuity(
@@ -816,27 +1188,42 @@ internal class RiverPlayer(
         result.success(reply)
     }
 
-    fun setVideoOutputEnabled(enabled: Boolean) {
+    fun onVideoOutputChanged(enabled: Boolean) {
         // A Flutter texture may stop consuming frames with the screen off.
         // Keep the existing player and audio running without that output.
         if (!enabled) {
             endReversePlayback(resume = true, settle = true)
             reverseFrames?.clearHistory()
+            expirePausedPreview("screenOff")
         }
-        videoOutputEnabled = enabled
-        applyVideoOutput()
+        if (key != null) applyVideoOutput()
     }
 
     private fun applyVideoOutput() {
-        val output = if (videoOutputEnabled && !reverseOutputClosing) {
+        val output = if (videoOutput.enabled && !reverseOutputClosing) {
             if (reverseFrames != null) bridgeInput else surface
         } else null
+        attachVideoOutput(output)
+    }
+
+    private fun attachVideoOutput(output: Surface?) {
+        if (attachedSurface === output) return
+        attachedSurface = output
+        val preview = pausedPreview
+        preview?.readiness?.attachOutput(output)
         exoPlayer?.setVideoSurface(output)
+        if (preview == null || disposed || preview.expired) return
+        logPausedPreview("surface")
+        if (isInitialized) {
+            expirePausedPreview("surfaceChanged")
+        } else {
+            preparePausedPreviewIfOutputReady()
+        }
     }
 
     private fun configureReverseOutput(enabled: Boolean, retiringDecoder: ReverseWindowDecoder? = reverseDecoder) {
         reverseAllowed = enabled
-        reverseAudio.captureEnabled = enabled
+        reverseAudio.captureEnabled = enabled && !isPausedPreview
         if (reverseOutputClosing) return
         if (!enabled) {
             val previous = reverseFrames
@@ -865,10 +1252,11 @@ internal class RiverPlayer(
         val output = surface ?: return
         if (reverseFrames != null) return
         // Detach the old producer before a new EGL producer connects.
-        exoPlayer?.setVideoSurface(null)
+        attachVideoOutput(null)
         lateinit var bridge: ReverseVideoFrames
         bridge = ReverseVideoFrames(output, textureEntry.surfaceTexture(), onReady = { input ->
             if (reverseFrames === bridge) {
+                if (isPausedPreview) logPausedPreview("bridgeReady")
                 bridgeInput = input
                 val size = exoPlayer?.videoSize
                 if (size != null && size.width > 0 && size.height > 0) {
@@ -878,14 +1266,21 @@ internal class RiverPlayer(
             }
         }, onFailure = {
             if (reverseFrames === bridge) {
+                if (isPausedPreview) logPausedPreview("bridgeFailed")
                 endReversePlayback(resume = true, settle = true)
                 configureReverseOutput(false)
             }
         })
+        bridge.captureEnabled = !isPausedPreview
         reverseFrames = bridge
     }
 
     fun sendBufferingUpdate(isFromBufferingStart: Boolean) {
+        val player = exoPlayer
+        val initialPosition = restoreAdaptiveAfterPositionMs
+        if (initialPosition != null && player?.isPlaying == true && player.currentPosition > initialPosition) {
+            restorePausedDashHeightFloor()
+        }
         val bufferedPosition = exoPlayer?.bufferedPosition ?: 0L
         if (isFromBufferingStart || bufferedPosition != lastSendBufferedPosition) {
             val event: MutableMap<String, Any> = HashMap()
@@ -899,27 +1294,23 @@ internal class RiverPlayer(
     }
 
     @Suppress("DEPRECATION")
-    private fun setAudioAttributes(exoPlayer: ExoPlayer?, mixWithOthers: Boolean) {
-        val audioComponent = exoPlayer?.audioComponent ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            audioComponent.setAudioAttributes(
-                AudioAttributes.Builder().setContentType(C.CONTENT_TYPE_MOVIE).build(),
-                !mixWithOthers
-            )
-        } else {
-            audioComponent.setAudioAttributes(
-                AudioAttributes.Builder().setContentType(C.CONTENT_TYPE_MUSIC).build(),
-                !mixWithOthers
-            )
-        }
+    private fun updateAudioFocusPolicy() {
+        val handleFocus = !isPausedPreview && (!mixWithOthers || podcastAudioPolicy)
+        if (handlesAudioFocus == handleFocus) return
+        handlesAudioFocus = handleFocus
+        exoPlayer?.setAudioAttributes(audioAttributes, handleFocus)
     }
 
     fun play() {
+        if (isPausedPreview) return
+        videoOutput.restore()
         endReversePlayback(resume = true, settle = true)
         exoPlayer?.playWhenReady = true
     }
 
     fun pause() {
+        startupPlayRequested = false
+        notificationAfterPlayback = null
         loadControl.cancelRewindResume()
         endReversePlayback(resume = false, settle = true)
         exoPlayer?.playWhenReady = false
@@ -954,7 +1345,15 @@ internal class RiverPlayer(
         }
     }
 
+    private fun restorePausedDashHeightFloor() {
+        val floor = pausedDashHeightFloor ?: return
+        pausedDashHeightFloor = null
+        restoreAdaptiveAfterPositionMs = null
+        trackSelector.setParameters(floor.restore(trackSelector.parameters))
+    }
+
     fun setTrackParameters(width: Int, height: Int, bitrate: Int) {
+        restorePausedDashHeightFloor()
         val parametersBuilder = trackSelector.buildUponParameters()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
         if (width != 0 && height != 0) {
@@ -988,11 +1387,15 @@ internal class RiverPlayer(
         val parameters = trackSelector.parameters.withDashVideoHeight(
             height, getDashVideoHeights(expectedKey)
         ) ?: return false
-        trackSelector.setParameters(parameters)
+        val floor = pausedDashHeightFloor
+        pausedDashHeightFloor = null
+        restoreAdaptiveAfterPositionMs = null
+        trackSelector.setParameters(floor?.restore(parameters) ?: parameters)
         return true
     }
 
     fun seekTo(location: Int) {
+        restorePausedDashHeightFloor()
         endReversePlayback(resume = false, settle = false)
         seekForwardPlayer(location.toLong())
     }
@@ -1025,9 +1428,10 @@ internal class RiverPlayer(
     }
 
     fun startReversePlayback(rate: Double, playAudio: Boolean): Boolean {
+        if (isPausedPreview) return false
         val player = exoPlayer ?: return false
         val frames = reverseFrames
-        if (reverseRun != null || !videoOutputEnabled || bridgeInput == null ||
+        if (reverseRun != null || !videoOutput.enabled || bridgeInput == null ||
             !rate.isFinite() || rate !in 1.0..4.0 || !player.playWhenReady ||
             player.playbackState !in Player.STATE_BUFFERING..Player.STATE_READY ||
             !player.isCurrentMediaItemSeekable || player.isCurrentMediaItemLive || frames == null) {
@@ -1242,7 +1646,10 @@ internal class RiverPlayer(
             event["event"] = "initialized"
             event["key"] = key
             event["duration"] = getDuration()
-            if (reportInitialPosition) {
+            if (startupPlayRequested && exoPlayer?.playWhenReady == true) {
+                event["startedEarly"] = true
+            }
+            if (requestedStartMs != null) {
                 event["position"] = position
             }
             event["isLiveStream"] = exoPlayer?.isCurrentWindowLive
@@ -1316,64 +1723,102 @@ internal class RiverPlayer(
         mediaSession = null
     }
 
-    fun setAudioTrack(name: String, index: Int) {
-        try {
-            val mappedTrackInfo = trackSelector.currentMappedTrackInfo
-            if (mappedTrackInfo != null) {
-                for (rendererIndex in 0 until mappedTrackInfo.rendererCount) {
-                    if (mappedTrackInfo.getRendererType(rendererIndex) != C.TRACK_TYPE_AUDIO) {
-                        continue
-                    }
-                    val trackGroupArray = mappedTrackInfo.getTrackGroups(rendererIndex)
-                    var hasElementWithoutLabel = false
-                    var hasStrangeAudioTrack = false
-                    for (groupIndex in 0 until trackGroupArray.length) {
-                        val group = trackGroupArray[groupIndex]
-                        for (groupElementIndex in 0 until group.length) {
-                            val format = group.getFormat(groupElementIndex)
-                            if (format.label == null) {
-                                hasElementWithoutLabel = true
-                            }
-                            if (format.id != null && format.id == "1/15") {
-                                hasStrangeAudioTrack = true
-                            }
-                        }
-                    }
-                    for (groupIndex in 0 until trackGroupArray.length) {
-                        val group = trackGroupArray[groupIndex]
-                        for (groupElementIndex in 0 until group.length) {
-                            val label = group.getFormat(groupElementIndex).label
-                            if (name == label && index == groupIndex) {
-                                setAudioTrack(rendererIndex, groupIndex, groupElementIndex)
-                                return
-                            }
+    private var audioSelectionGeneration = 0
+    private val audioSelectionHandler = Handler(Looper.getMainLooper())
 
-                            ///Fallback option
-                            if (!hasStrangeAudioTrack && hasElementWithoutLabel && index == groupIndex) {
-                                setAudioTrack(rendererIndex, groupIndex, groupElementIndex)
-                                return
-                            }
-                            ///Fallback option
-                            if (hasStrangeAudioTrack && name == label) {
-                                setAudioTrack(rendererIndex, groupIndex, groupElementIndex)
-                                return
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (exception: Exception) {
-            Log.e(TAG, "setAudioTrack failed$exception")
-        }
+    fun selectedAudioTrack(): Map<String, Any?>? {
+        val groups = exoPlayer?.currentTracks?.groups
+            ?.filter { it.type == C.TRACK_TYPE_AUDIO } ?: return null
+        val index = groups.indexOfFirst { it.isSelected }
+        if (index < 0) return null
+        val group = groups[index]
+        return mapOf("index" to index, "adaptationSetId" to group.mediaTrackGroup.id)
     }
 
-    private fun setAudioTrack(rendererIndex: Int, groupIndex: Int, groupElementIndex: Int) {
-        val mappedTrackInfo = trackSelector.currentMappedTrackInfo ?: return
-        val group = mappedTrackInfo.getTrackGroups(rendererIndex).get(groupIndex)
-        val parameters = trackSelector.buildUponParameters()
-            .setOverrideForType(TrackSelectionOverride(group, groupElementIndex))
-            .build()
-        trackSelector.setParameters(parameters)
+    fun setAudioTrack(
+        name: String?,
+        index: Int?,
+        adaptationSetId: String?,
+        language: String?,
+        isDash: Boolean,
+        complete: (Boolean) -> Unit
+    ) {
+        val player = exoPlayer
+        if (player == null) {
+            complete(false)
+            return
+        }
+        val generation = ++audioSelectionGeneration
+        val audioGroups = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        val previousOverrides = trackSelector.parameters.overrides.values
+            .filter { it.type == C.TRACK_TYPE_AUDIO }
+
+        fun compatible(group: Tracks.Group): Boolean =
+            (0 until group.length).any { track ->
+                val format = group.getTrackFormat(track)
+                (language == null || format.language == null ||
+                    language.equals(format.language, ignoreCase = true)) &&
+                    (name == null || format.label == null || name == format.label)
+            }
+
+        // DASH adaptation identifiers identify the audio group even when
+        // duplicated labels or representation IDs cannot identify it.
+        val exactGroup = adaptationSetId?.let { id ->
+            audioGroups.singleOrNull { it.mediaTrackGroup.id == id }
+        }
+        val indexedGroup = index?.let { audioGroups.getOrNull(it) }
+            ?.takeIf(::compatible)
+        val labelledGroup = if (isDash) null else audioGroups.singleOrNull { group ->
+            (0 until group.length).any { name != null && group.getTrackFormat(it).label == name }
+        }
+        val group = exactGroup ?: indexedGroup ?: labelledGroup
+        if (index != null && group == null) {
+            complete(false)
+            return
+        }
+
+        val builder = trackSelector.buildUponParameters().clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        if (index != null && group != null) {
+            val supported = (0 until group.length).filter { group.isTrackSupported(it) }
+            if (supported.isEmpty()) {
+                complete(false)
+                return
+            }
+            // Keep adaptive bitrate selection within the chosen soundtrack.
+            builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, supported))
+        }
+        trackSelector.setParameters(builder)
+
+        val mediaItem = player.currentMediaItem
+        val deadline = android.os.SystemClock.elapsedRealtime() + 3000L
+        fun verify() {
+            if (generation != audioSelectionGeneration || player.currentMediaItem != mediaItem) {
+                complete(false)
+                return
+            }
+            val selected = player.currentTracks.groups.filter {
+                it.type == C.TRACK_TYPE_AUDIO && it.isSelected
+            }
+            if (selected.isNotEmpty() && (index == null ||
+                    selected.any { it.mediaTrackGroup == group?.mediaTrackGroup })) {
+                complete(true)
+                return
+            }
+            if (android.os.SystemClock.elapsedRealtime() >= deadline ||
+                player.playerError != null) {
+                val restore = trackSelector.buildUponParameters().clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                previousOverrides.forEach { restore.addOverride(it) }
+                trackSelector.setParameters(restore)
+                complete(false)
+                return
+            }
+            audioSelectionHandler.postDelayed({ verify() }, 50L)
+        }
+        if (index == null) {
+            audioSelectionHandler.postDelayed({ verify() }, 100L)
+        } else {
+            verify()
+        }
     }
 
     private fun sendSeekToEvent(positionMs: Long) {
@@ -1387,12 +1832,15 @@ internal class RiverPlayer(
 
     fun setMixWithOthers(mixWithOthers: Boolean) {
         this.mixWithOthers = mixWithOthers
-        setAudioAttributes(exoPlayer, mixWithOthers && !podcastAudioPolicy)
+        updateAudioFocusPolicy()
     }
 
     fun dispose() {
+        ++audioSelectionGeneration
         if (disposed) return
+        if (isPausedPreview) logPausedPreview("disposed")
         disposed = true
+        pausedPreviewHandler.removeCallbacks(pausedPreviewTimeout)
         endReversePlayback(resume = false, settle = false)
         val previousDecoder = reverseDecoder
         previousDecoder?.close()
@@ -1430,6 +1878,8 @@ internal class RiverPlayer(
     }
 
     companion object {
+        private const val PAUSED_PREVIEW_TAG = "ViderePausedPlayback"
+        private const val PAUSED_PREVIEW_TIMEOUT_MS = 8_000L
         private const val REVERSE_TAG = "VidereReversePlayback"
         private const val FULL_REVERSE_WINDOW_LEAD_MS = 2_000L
         private const val MAX_RECENT_FRAME_AGE_MS = 600L

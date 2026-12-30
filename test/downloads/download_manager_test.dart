@@ -17,6 +17,7 @@ import 'package:clipious/globals.dart';
 import 'package:clipious/music/services/cached_music.dart';
 import 'package:clipious/music/services/music_prefetch_network_policy.dart';
 import 'package:clipious/network/network_proxy.dart';
+import 'package:clipious/downloads/services/download_stop_pending.dart';
 import 'package:clipious/network/connectivity.dart';
 import 'package:clipious/network/gateway_session_bridge.dart';
 import 'package:clipious/network/gateway_http_client.dart';
@@ -50,6 +51,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
+import 'package:downloadsfolder/downloadsfolder_platform_interface.dart';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -70,6 +72,18 @@ class _Player extends Fake implements PlayerCubit {
       playback.add(videos);
 }
 
+class _TestDownloadFolder extends DownloadsfolderPlatform {
+  final Directory directory;
+  _TestDownloadFolder(this.directory);
+
+  @override
+  Future<bool> copyFileIntoDownloadFolder(String filePath, String fileName,
+      {File? file, String? desiredExtension}) async {
+    await File(filePath).copy(p.join(directory.path, fileName));
+    return true;
+  }
+}
+
 class _Settings extends Fake implements SettingsCubit {
   @override
   SettingsState get state => SettingsState.init();
@@ -84,6 +98,28 @@ class _DownloadTestBinding extends AutomatedTestWidgetsFlutterBinding {
 }
 
 class _DirectHttpOverrides extends HttpOverrides {}
+
+class _ArtworkDeadline implements Timer {
+  _ArtworkDeadline(this.remaining, this.onTimeout);
+  Duration remaining;
+  final void Function() onTimeout;
+
+  @override
+  bool isActive = true;
+  @override
+  int tick = 0;
+  @override
+  void cancel() => isActive = false;
+
+  void elapse(Duration elapsed) {
+    if (!isActive) return;
+    remaining -= elapsed;
+    if (remaining > Duration.zero) return;
+    isActive = false;
+    tick++;
+    onTimeout();
+  }
+}
 
 /// Route this test's one public HTTPS media origin to its loopback fixture.
 class _FixtureMediaClient extends GatewayHttpClient {
@@ -271,7 +307,9 @@ void main() {
   });
 
   Future<void> openManager() async {
-    manager = DownloadManagerCubit(const DownloadManagerState(), _Player());
+    // Keep Wi-Fi-only jobs queued even on a connected Android test device.
+    manager = DownloadManagerCubit(const DownloadManagerState(), _Player(),
+        wifiConnected: () async => false);
     await manager.addDownloads([]); // Wait for saved preferences to load.
   }
 
@@ -473,6 +511,7 @@ void main() {
     addTearDown(changes.close);
     final initialRead = Completer<DownloadConnectivity>();
     final policy = MusicPrefetchNetworkPolicy();
+    addTearDown(policy.dispose);
     manager = DownloadManagerCubit(const DownloadManagerState(), _Player(),
         musicPrefetchPolicy: policy,
         readConnectivity: () => initialRead.future,
@@ -480,10 +519,13 @@ void main() {
     const wifi = (wifi: true, online: true);
     const mobile = (wifi: false, online: true);
     expect(policy.value, MusicPrefetchAdmission.unavailable);
+    expect(policy.wifiAvailable.value, isFalse);
     changes.add(wifi);
     expect(policy.value, MusicPrefetchAdmission.allowed);
+    expect(policy.wifiAvailable.value, isTrue);
     changes.add(mobile);
     expect(policy.value, MusicPrefetchAdmission.waitingForWifi);
+    expect(policy.wifiAvailable.value, isFalse);
     // A slow startup read cannot replace a newer native event.
     initialRead.complete(wifi);
     await Future<void>.delayed(Duration.zero);
@@ -494,17 +536,31 @@ void main() {
     changes.add(mobile);
     await manager.setWifiOnly(false);
     expect(policy.value, MusicPrefetchAdmission.allowed);
-    changes.add((wifi: false, online: false));
+    expect(policy.wifiAvailable.value, isFalse);
+    final wifiEvents = <bool>[];
+    policy.wifiAvailable
+        .addListener(() => wifiEvents.add(policy.wifiAvailable.value));
+    changes.add(wifi);
+    expect(policy.value, MusicPrefetchAdmission.allowed);
+    changes.add(mobile);
+    expect(policy.value, MusicPrefetchAdmission.allowed);
+    expect(wifiEvents, [true, false]);
+    changes.add((wifi: true, online: false));
     expect(policy.value, MusicPrefetchAdmission.unavailable);
+    expect(policy.wifiAvailable.value, isFalse);
     changes.add(mobile);
     await manager.setWifiOnly(true);
     expect(policy.value, MusicPrefetchAdmission.waitingForWifi);
 
+    changes.add(wifi);
+    expect(policy.wifiAvailable.value, isTrue);
     final firstProfile = db.profileId;
     final pausing = manager.pauseForProfileSwitch();
     expect(policy.value, MusicPrefetchAdmission.unavailable);
+    expect(policy.wifiAvailable.value, isFalse);
     changes.add(wifi);
     expect(policy.value, MusicPrefetchAdmission.unavailable);
+    expect(policy.wifiAvailable.value, isFalse);
     await pausing;
     final other = await db.createProfile('Another listener');
     await db.useProfile(other.id);
@@ -1118,6 +1174,7 @@ void main() {
             await File(output).writeAsBytes([7, ...bytes]);
           });
       await manager.addDownloads([]);
+      await manager.setWifiOnly(true);
     }
 
     Future<File> completeSong(Video track) async {
@@ -1147,6 +1204,7 @@ void main() {
       expect(await manager.setOfflineDiscovery(profile, [discovered]), isTrue);
       final pinnedFile = await completeSong(pinned);
       final discoveredFile = await completeSong(discovered);
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
       expect(manager.state.videos.map((job) => job.videoId),
           unorderedEquals([video.videoId, pinned.videoId, discovered.videoId]));
 
@@ -1204,24 +1262,27 @@ void main() {
             discoveryOnly,
           ]),
           isTrue);
-      expect(manager.offlineDiscoveryIds(profileId), [
-        discoveryOnly.videoId,
-        playlistFirst.videoId,
-        discoveryFirst.videoId,
-        promoted.videoId,
-        legacy.videoId,
-      ]);
+      expect(manager.offlineDiscoveryIds(profileId), isEmpty);
+      expect(manager.offlineDiscoveryStatus(profileId).refreshing, isTrue);
       final queued = db.getDownloadByVideoId(discoveryOnly.videoId)!;
       expect(manager.state.waitingForWifiFor(queued), isTrue);
       expect(queued.musicPolicy?.quality, MusicOfflineQuality.dataSaver);
       expect(queued.folderUri, isNull);
-      expect(await availableIds(profileId), [legacy.videoId]);
+      expect(await availableIds(profileId), isEmpty);
 
       expect(await manager.setPlaylistKeptOffline(secondPin, true), isTrue);
       final discoveryOnlyFile = await completeSong(discoveryOnly);
       final playlistFirstFile = await completeSong(playlistFirst);
       final discoveryFirstFile = await completeSong(discoveryFirst);
       final promotedFile = await completeSong(promoted);
+      expect(await manager.waitForOfflineDiscovery(profileId), isTrue);
+      expect(await availableIds(profileId), [
+        discoveryOnly.videoId,
+        playlistFirst.videoId,
+        discoveryFirst.videoId,
+        promoted.videoId,
+        legacy.videoId,
+      ]);
       expect(
           await manager.addDownload(promoted.videoId,
               audioOnly: true,
@@ -1252,7 +1313,7 @@ void main() {
     test('applies the byte limit to source transfer and encoded output',
         () async {
       await db.deleteDownload(video);
-      var budget = 16;
+      var budget = 23;
       await reopenDiscoveryManager(budget: () async => budget);
       final fit = song('quota_song1');
       final outputTooLarge = song('quota_song2');
@@ -1260,7 +1321,7 @@ void main() {
       final media = {
         fit.videoId: List.filled(7, 1),
         outputTooLarge.videoId: List.filled(8, 2),
-        inputTooLarge.videoId: List.filled(9, 3),
+        inputTooLarge.videoId: List.filled(16, 3),
       };
       final requests = <String>[];
       mediaServer!.listen((request) async {
@@ -1284,10 +1345,7 @@ void main() {
           isTrue);
       expect(requests, isEmpty);
       await manager.setWifiOnly(false);
-      await waitFor((state) =>
-          state.videos.length == 3 &&
-          state.videos
-              .every((row) => row.downloadComplete || row.downloadFailed));
+      expect(await manager.waitForOfflineDiscovery(db.profileId), isTrue);
 
       expect(requests, [fit.videoId, outputTooLarge.videoId]);
       expect(await availableIds(db.profileId), [fit.videoId]);
@@ -1295,18 +1353,14 @@ void main() {
       expect(completed.completedAt!.isUtc, isTrue);
       expect(await File(await completed.effectivePath).length(), 8);
       for (final track in [outputTooLarge, inputTooLarge]) {
-        final row = db.getDownloadByVideoId(track.videoId)!;
-        expect(row.downloadFailed, isTrue);
-        expect(row.completedAt, isNull);
-        expect(await File(await row.downloadPath).exists(), isFalse);
-        expect(await File('${await row.stagingPath}.audio.part').exists(),
-            isFalse);
+        expect(db.getDownloadByVideoId(track.videoId), isNull);
       }
 
+      await manager.usePrivateFolder(audioOnly: true);
       expect(
           await manager.addDownload(inputTooLarge.videoId,
-              quality: highestAudioDownloadQuality,
               audioOnly: true,
+              quality: highestAudioDownloadQuality,
               video: inputTooLarge),
           isTrue);
       await waitFor((state) => state.videos.any((row) =>
@@ -1314,10 +1368,226 @@ void main() {
 
       budget = 7;
       await manager.reconcileOfflineDiscoveryBudget();
-      expect(await availableIds(db.profileId), [inputTooLarge.videoId]);
+      expect(await availableIds(db.profileId), isEmpty);
       expect(await File(await completed.effectivePath).exists(), isFalse);
-      expect(manager.offlineDiscoveryIds(db.profileId),
-          [fit.videoId, outputTooLarge.videoId, inputTooLarge.videoId]);
+      expect(manager.offlineDiscoveryIds(db.profileId), [fit.videoId]);
+    });
+
+    test('retains the old mix across restart and coalesces competing refreshes',
+        () async {
+      await db.deleteDownload(video);
+      await reopenDiscoveryManager();
+      final profile = db.profileId;
+      final kept = song('retained001');
+      final old = song('retained002');
+      final replacement = song('staging0001');
+      final outstanding = song('staging0002');
+      final duplicate = song('staging0003');
+      final playlist = (await service.createPlayList('Shared', 'local'))!;
+      await service.addVideoToPlaylist(playlist, kept.videoId, video: kept);
+      await manager.usePrivateFolder(audioOnly: true);
+      expect(await manager.setPlaylistKeptOffline(playlist, true), isTrue);
+      expect(await manager.setOfflineDiscovery(profile, [old, kept]), isTrue);
+      final oldFile = await completeSong(old);
+      final keptFile = await completeSong(kept);
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+      final firstRefresh = manager.offlineDiscoveryStatus(profile).lastRefresh;
+      expect(firstRefresh, isNotNull);
+
+      expect(
+          await manager
+              .setOfflineDiscovery(profile, [replacement, outstanding]),
+          isTrue);
+      expect(await manager.setOfflineDiscovery(profile, [duplicate]), isTrue);
+      expect(db.getDownloadByVideoId(duplicate.videoId), isNull);
+      final stagedFile = await completeSong(replacement);
+      expect(await availableIds(profile), [old.videoId, kept.videoId]);
+
+      // Changing engines must recover the journal before any unused-file sweep.
+      await reopenDiscoveryManager();
+      expect(manager.offlineDiscoveryStatus(profile).refreshing, isTrue);
+      expect(manager.offlineDiscoveryStatus(profile).lastRefresh, firstRefresh);
+      expect(await availableIds(profile), [old.videoId, kept.videoId]);
+      expect(await stagedFile.readAsString(), replacement.videoId);
+      final finished = await completeSong(outstanding);
+
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+      expect(await availableIds(profile),
+          [replacement.videoId, outstanding.videoId]);
+      expect(await oldFile.exists(), isFalse);
+      expect(await keptFile.readAsString(), kept.videoId);
+      expect(await finished.readAsString(), outstanding.videoId);
+    });
+
+    test('discards a discovery journal interrupted before admission completed',
+        () async {
+      await db.deleteDownload(video);
+      await reopenDiscoveryManager();
+      final profile = db.profileId;
+      final old = song('old_mix0001');
+      final admitted = song('admit000001');
+      final interrupted = song('admit000002');
+      expect(await manager.setOfflineDiscovery(profile, [old]), isTrue);
+      final retained = await completeSong(old);
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+      final before = manager.offlineDiscoveryStatus(profile).lastRefresh;
+
+      expect(await manager.setOfflineDiscovery(profile, [admitted]), isTrue);
+      await manager.close();
+      final row = db.getDownloadByVideoId(admitted.videoId)!;
+      final staged = File(await row.effectivePath);
+      await staged.writeAsString(admitted.videoId);
+      await db.upsertDownload(row.copyWith(downloadComplete: true));
+      // A kill after writing the plan and one row leaves the other absent.
+      // A file that happened to be readable cannot seal the missing plan.
+      await db.saveSetting(SettingsValue(
+          'music-offline-discovery',
+          jsonEncode({
+            'ids': [old.videoId],
+            'pending': [admitted.videoId, interrupted.videoId],
+            'lastRefresh': before!.toIso8601String(),
+          })));
+      // This opens a new manager after the simulated process death without
+      // allowing the old one to observe or settle the injected journal.
+      manager = DownloadManagerCubit(const DownloadManagerState(), _Player(),
+          storage: _PrivateMusicProbeStorage(),
+          wifiConnected: () async => false);
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+      expect(await availableIds(profile), [old.videoId]);
+      expect(await retained.readAsString(), old.videoId);
+      expect(await staged.exists(), isFalse);
+      expect(db.getDownloadByVideoId(admitted.videoId), isNull);
+      expect(manager.offlineDiscoveryStatus(profile).lastRefresh, before);
+    });
+
+    test('a partial replacement fills its missing slot from the old mix',
+        () async {
+      await db.deleteDownload(video);
+      await reopenDiscoveryManager();
+      final profile = db.profileId;
+      final old = song('last_mix001');
+      final other = song('last_mix002');
+      final usable = song('next_mix001');
+      final failed = song('next_mix002');
+
+      expect(await manager.setOfflineDiscovery(profile, [old, other]), isTrue);
+      final retained = await completeSong(old);
+      final obsolete = await completeSong(other);
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+
+      expect(
+          await manager.setOfflineDiscovery(profile, [usable, failed]), isTrue);
+      final saved = await completeSong(usable);
+      await db.upsertDownload(db
+          .getDownloadByVideoId(failed.videoId)!
+          .copyWith(downloadFailed: true));
+      manager.setVideos();
+
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+      expect(await availableIds(profile), [usable.videoId, old.videoId]);
+      expect(await saved.readAsString(), usable.videoId);
+      expect(await retained.readAsString(), old.videoId);
+      expect(await obsolete.exists(), isFalse);
+      expect(db.getDownloadByVideoId(failed.videoId), isNull);
+    });
+
+    test('discovery cleanup resumes after a crash between commit and deletion',
+        () async {
+      await db.deleteDownload(video);
+      await reopenDiscoveryManager();
+      final profile = db.profileId;
+      final current = song('journal0001');
+      final retired = song('journal0002');
+      expect(await manager.setOfflineDiscovery(profile, [current, retired]),
+          isTrue);
+      await completeSong(current);
+      final released = await completeSong(retired);
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+
+      await db.saveSetting(SettingsValue(
+          'music-offline-discovery',
+          jsonEncode({
+            'ids': [current.videoId],
+            'retired': [retired.videoId],
+            'lastRefresh': DateTime.utc(2026).toIso8601String(),
+          })));
+      await reopenDiscoveryManager();
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+      expect(await availableIds(profile), [current.videoId]);
+      expect(manager.offlineDiscoveryStatus(profile).lastRefresh,
+          DateTime.utc(2026));
+      expect(await released.exists(), isFalse);
+      expect(db.getDownloadByVideoId(retired.videoId), isNull);
+    });
+
+    test('keeps a full shelf and reports required staging space', () async {
+      await db.deleteDownload(video);
+      final kept = song('cap_full001');
+      final replacement = song('cap_full002').copyWith(lengthSeconds: 1);
+      await reopenDiscoveryManager(budget: () async => kept.videoId.length);
+      final profile = db.profileId;
+      expect(await manager.setOfflineDiscovery(profile, [kept]), isTrue);
+      final old = await completeSong(kept);
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+      final before = manager.offlineDiscoveryStatus(profile).lastRefresh;
+
+      expect(await manager.setAutomaticOfflineDiscovery(profile, true), isTrue);
+      expect(await manager.setOfflineDiscovery(profile, [replacement]), isTrue);
+      await manager.setWifiOnly(false);
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+      expect(await availableIds(profile), [kept.videoId]);
+      expect(await old.readAsString(), kept.videoId);
+      expect(db.getDownloadByVideoId(replacement.videoId), isNull);
+      final state = manager.offlineDiscoveryStatus(profile);
+      expect(state.lastRefresh, before);
+      expect(state.spaceNeededBytes, greaterThan(0));
+      expect(state.automatic, isTrue);
+      expect(state.refreshing, isFalse);
+    });
+
+    test('Opting out cancels a scheduled replacement and keeps the shelf',
+        () async {
+      await db.deleteDownload(video);
+      await reopenDiscoveryManager();
+      final profile = db.profileId;
+      final old = song('kept_auto01');
+      final incoming = song('next_auto01');
+      expect(await manager.setOfflineDiscovery(profile, [old]), isTrue);
+      final local = await completeSong(old);
+      expect(await manager.waitForOfflineDiscovery(profile), isTrue);
+      final last = manager.offlineDiscoveryStatus(profile).lastRefresh;
+
+      await manager.close();
+      manager = DownloadManagerCubit(const DownloadManagerState(), _Player(),
+          storage: _PrivateMusicProbeStorage(),
+          wifiConnected: () async => true,
+          discoveryBudgetBytes: () async => 1024 * 1024);
+      final requested = Completer<void>();
+      final response = Completer<Video>();
+      service = _DownloadService((id) {
+        expect(id, incoming.videoId);
+        requested.complete();
+        return response.future;
+      });
+
+      expect(await manager.setAutomaticOfflineDiscovery(profile, true), isTrue);
+      expect(
+          await manager.setOfflineDiscovery(profile, [incoming],
+              automatic: true),
+          isTrue);
+      await requested.future.timeout(const Duration(seconds: 2));
+      expect(await availableIds(profile), [old.videoId]);
+
+      expect(
+          await manager.setAutomaticOfflineDiscovery(profile, false), isTrue);
+      expect(manager.offlineDiscoveryStatus(profile).automatic, isFalse);
+      expect(manager.offlineDiscoveryStatus(profile).refreshing, isFalse);
+      expect(manager.offlineDiscoveryStatus(profile).lastRefresh, last);
+      expect(db.getDownloadByVideoId(incoming.videoId), isNull);
+      expect(await local.readAsString(), old.videoId);
+      await reopenDiscoveryManager();
+      expect(manager.offlineDiscoveryStatus(profile).automatic, isFalse);
+      expect(await availableIds(profile), [old.videoId]);
     });
 
     test('reload scopes selection and readable files to the active profile',
@@ -1328,6 +1598,7 @@ void main() {
       final track = song('discovery06');
       expect(await manager.setOfflineDiscovery(originalId, [track]), isTrue);
       final original = await completeSong(track);
+      expect(await manager.waitForOfflineDiscovery(originalId), isTrue);
       expect(await availableIds(originalId), [track.videoId]);
       await original.delete();
       expect(db.getDownloadByVideoId(track.videoId)?.downloadComplete, isTrue);
@@ -1724,6 +1995,7 @@ void main() {
     final previousDestinations = <String?>[];
     final written = <int>[];
     final removed = <String>[];
+    var checkedPending = false;
     var failWrite = true;
     messenger.setMockMethodCallHandler(storageChannel, (call) async {
       switch (call.method) {
@@ -1736,11 +2008,19 @@ void main() {
           previousDestinations.add(call.arguments['existing'] as String?);
           return row;
         case 'writeDocument':
+          expect(call.arguments['pendingOnly'], isTrue);
           if (failWrite) throw PlatformException(code: 'DOWNLOAD_STORAGE');
           written.addAll(
               await File(call.arguments['source'] as String).readAsBytes());
           return null;
         case 'exportExists':
+          if (written.isEmpty) {
+            checkedPending = true;
+            if (call.arguments['provisional'] != true) {
+              throw PlatformException(code: 'DOWNLOAD_STORAGE');
+            }
+            return false;
+          }
           return true;
         case 'deleteDocument':
           removed.add(call.arguments['uri'] as String);
@@ -1769,6 +2049,7 @@ void main() {
         [true, true]);
     expect(await manager.exportMusic(original), isTrue);
     expect(previousDestinations, [null, row]);
+    expect(checkedPending, isTrue);
     expect(encodings, [MusicDownloadFormat.mp3, MusicDownloadFormat.mp3]);
     expect(written, [0, 9, 8]);
     expect(await file.readAsBytes(), [9, 8]);
@@ -1776,6 +2057,59 @@ void main() {
     await manager.deleteVideo(original);
     expect(removed, isEmpty);
   });
+
+  for (final action in ['retry', 'delete', 'change format']) {
+    test('interrupted export keeps a published song on $action', () async {
+      const shared = 'content://media/external_primary/audio/media';
+      const row = '$shared/41';
+      const next = '$shared/42';
+      final change = action == 'change format';
+      final written = <String>[];
+      final removed = <String>[];
+      messenger.setMockMethodCallHandler(storageChannel, (call) async {
+        switch (call.method) {
+          case 'sharedMusicFolder':
+            return shared;
+          case 'exportExists':
+            expect(call.arguments['uri'], row);
+            return true;
+          case 'deleteDocument':
+            if (call.arguments['pendingOnly'] != true) {
+              removed.add(call.arguments['uri'] as String);
+            }
+            return null;
+          case 'prepareDocument':
+            expect(call.arguments['existing'], isNull);
+            return next;
+          case 'writeDocument':
+            written.add(call.arguments['uri'] as String);
+            return null;
+          default:
+            fail('Unexpected ${call.method}');
+        }
+      });
+      await openAndroidStorageManager();
+      final original = video.copyWith(
+          audioOnly: true,
+          downloadComplete: true,
+          musicFormat: MusicDownloadFormat.mp3,
+          musicMetadata: const MusicMetadata(title: 'Song', artist: 'Artist'),
+          exportedMusic: ExportedMusicCopy(shared, row,
+              change ? MusicDownloadFormat.m4a : MusicDownloadFormat.mp3));
+      await db.upsertDownload(original);
+      await File(await original.effectivePath).writeAsBytes([1, 2]);
+      if (action == 'delete') {
+        expect(await manager.deleteVideo(original), isTrue);
+      } else {
+        expect(await manager.exportMusic(original), isTrue);
+        final copy = db.getDownloadByVideoId(original.videoId)!.exportedMusic!;
+        expect(copy.complete, isTrue);
+        expect(copy.uri, change ? next : row);
+      }
+      expect(written, [if (change) next]);
+      expect(removed, isEmpty);
+    });
+  }
 
   test('export retries only create a copy after confirming it is missing',
       () async {
@@ -2144,6 +2478,39 @@ void main() {
     });
   }
 
+  test('deleting a source can clean up a still pending Android edit', () async {
+    const shared = 'content://media/external_primary/audio/media';
+    const edited = '$shared/13';
+    final removed = <String>[];
+    messenger.setMockMethodCallHandler(storageChannel, (call) async {
+      switch (call.method) {
+        case 'inspectDocument':
+          throw PlatformException(code: 'DOWNLOAD_STORAGE');
+        case 'exportExists':
+          if (call.arguments['provisional'] == true) return false;
+          throw PlatformException(code: 'DOWNLOAD_STORAGE');
+        case 'deleteDocument':
+          removed.add(call.arguments['uri'] as String);
+          return null;
+        default:
+          fail('Unexpected ${call.method}');
+      }
+    });
+    await openAndroidStorageManager();
+    final original = video.copyWith(
+        audioOnly: true,
+        downloadComplete: true,
+        musicFormat: MusicDownloadFormat.mp3,
+        musicMetadata: const MusicMetadata(title: 'Song', artist: 'Artist'),
+        pendingEditedMusicExport: ExportedMusicCopy(
+            shared, edited, MusicDownloadFormat.mp3,
+            editSignature: 'saved-recipe',
+            outputSha256: sha256.convert([1, 2]).toString()));
+    await db.upsertDownload(original);
+    expect(await manager.deleteVideo(original), isTrue);
+    expect(removed, [edited]);
+  });
+
   test('deleting a source preserves an already published provisional edit',
       () async {
     const shared = 'content://media/external_primary/audio/media';
@@ -2151,12 +2518,16 @@ void main() {
     const edited = '$shared/13';
     final removed = <String>[];
     final digest = sha256.convert([1, 2]).toString();
+    var canRead = false;
     messenger.setMockMethodCallHandler(storageChannel, (call) async {
       switch (call.method) {
         case 'inspectDocument':
           expect(call.arguments['uri'], edited);
           expect(call.arguments['folderUri'], shared);
+          if (!canRead) throw PlatformException(code: 'DOWNLOAD_STORAGE');
           return {'byteLength': 2, 'sha256': digest};
+        case 'exportExists':
+          return true;
         case 'deleteDocument':
           removed.add(call.arguments['uri'] as String);
           return null;
@@ -2177,6 +2548,10 @@ void main() {
             editSignature: 'saved-recipe', outputSha256: digest));
     await db.upsertDownload(original);
 
+    await expectLater(
+        manager.deleteVideo(original), throwsA(isA<PlatformException>()));
+    expect(removed, isEmpty);
+    canRead = true;
     expect(await manager.deleteVideo(original), isTrue);
     expect(removed, [source]);
     expect(db.getDownloadByVideoId(original.videoId), isNull);
@@ -3486,6 +3861,126 @@ void main() {
         await File('${await audio.downloadPath}.mux.webm').exists(), isFalse);
   });
 
+  for (final (action, stalledMethod) in [
+    ('pause', 'writeDocument'),
+    ('delete', 'inspectDocument'),
+    ('profile', 'writeDocument'),
+    ('proxy', 'inspectDocument'),
+  ]) {
+    test('a held document operation preserves its owner during $action',
+        () async {
+      final audio = video.copyWith(audioOnly: true, folderUri: folder);
+      await db.upsertDownload(audio);
+      final remote = await audioVideo(audio.videoId);
+      service = _DownloadService((_) async => remote);
+      final started = Completer<void>();
+      final release = Completer<void>();
+      final cancelled = <String>[];
+      String? heldId;
+      var writes = 0;
+      var deletes = 0;
+      messenger.setMockMethodCallHandler(storageChannel, (call) async {
+        if (call.method == 'prepareDocument') return document;
+        if (call.method == 'writeDocument') writes++;
+        if (call.method == 'deleteDocument') deletes++;
+        if (call.method == 'cancelWrite') {
+          cancelled.add(call.arguments['id'] as String);
+        }
+        if (call.method == stalledMethod && !started.isCompleted) {
+          heldId = call.arguments['id'] as String;
+          started.complete();
+          await release.future;
+        }
+        return null;
+      });
+      final owner = db.profileId;
+      final proxy = NetworkProxy.instance;
+      if (action == 'proxy') {
+        await proxy.initialize(saved: '{}', configureNative: false);
+      }
+      try {
+        await manager.setWifiOnly(false);
+        await started.future.timeout(const Duration(seconds: 5));
+        final Future<dynamic> stop = switch (action) {
+          'pause' => manager.pauseDownload(audio),
+          'delete' => manager.deleteVideo(audio),
+          'profile' => manager.pauseForProfileSwitch(),
+          _ => proxy.apply(SocksProxyConfig(enabled: true)),
+        };
+        await expectLater(stop.timeout(const Duration(seconds: 4)),
+            throwsA(isA<DownloadStopPending>()));
+        expect(cancelled, contains(heldId));
+        expect(db.profileId, owner);
+        expect(
+            db.getDownloadByVideoId(audio.videoId)!.downloadComplete, isFalse);
+        expect(writes, 1);
+        expect(deletes, 0);
+        release.complete();
+        await waitFor((state) => state.downloadProgresses.isEmpty);
+        expect(manager.state.pausedVideoIds, contains(audio.videoId));
+        expect(manager.state.videos.single.downloadComplete, isFalse);
+        if (action == 'proxy') {
+          await proxy.apply(SocksProxyConfig(enabled: true));
+        }
+        if (action == 'delete') {
+          expect(await manager.deleteVideo(audio), isTrue);
+          expect(deletes, 1);
+        } else {
+          // Retry explicitly after the late native completion. Only this run
+          // may publish the completed record.
+          await manager.retryDownload(audio);
+          await waitFor((state) => state.videos.single.downloadComplete);
+          expect(writes, 2);
+        }
+      } finally {
+        if (!release.isCompleted) release.complete();
+        if (action == 'proxy') {
+          await proxy.initialize(saved: '{}', configureNative: false);
+        }
+      }
+    });
+  }
+
+  test(
+      'a delete queued behind a stalled removal expires before touching its file',
+      () async {
+    final first = video.copyWith(
+        downloadComplete: true, folderUri: folder, storageUri: document);
+    final second = first.copyWith(videoId: 'next', storageUri: '$document-2');
+    await db.upsertDownload(first);
+    await db.upsertDownload(second);
+    final started = Completer<void>();
+    final release = Completer<void>();
+    final deleted = <String>[];
+    messenger.setMockMethodCallHandler(storageChannel, (call) async {
+      if (call.method == 'deleteDocument') {
+        deleted.add(call.arguments['uri'] as String);
+        if (!started.isCompleted) {
+          started.complete();
+          await release.future;
+        }
+      }
+      return null;
+    });
+    try {
+      final firstWait = expectLater(
+          manager.deleteVideo(first), throwsA(isA<DownloadStopPending>()));
+      await started.future;
+      final queuedWait = expectLater(
+          manager.deleteVideo(second), throwsA(isA<DownloadStopPending>()));
+      await Future.wait([firstWait, queuedWait]);
+      expect(deleted, [document]);
+      release.complete();
+      await waitFor(
+          (state) => state.videos.every((row) => row.videoId != first.videoId));
+      expect(db.getDownloadByVideoId(second.videoId), isNotNull);
+      expect(await manager.deleteVideo(second), isTrue);
+      expect(deleted, [document, second.storageUri]);
+    } finally {
+      if (!release.isCompleted) release.complete();
+    }
+  });
+
   test('legacy downloads keep their private path and filenames stay portable',
       () async {
     final legacy = DownloadedVideo.fromJson({
@@ -3533,6 +4028,277 @@ void main() {
     expect(manager.state.waitingForWifi, isTrue);
   });
 
+  test('missing shared media becomes retryable and keeps its document owner',
+      () async {
+    final saved = savedSong.copyWith(folderUri: folder, storageUri: document);
+    await db.upsertDownload(saved);
+    manager.setVideos();
+    messenger.setMockMethodCallHandler(storageChannel, (call) async {
+      expect(call.method, 'isDocumentPlayable');
+      expect(call.arguments, {'uri': document, 'folderUri': folder});
+      return false;
+    });
+
+    expect(await manager.verifyPlaybackFile(saved), isFalse);
+    final failed = manager.state.videos.single;
+    expect(failed.downloadComplete, isFalse);
+    expect(failed.downloadFailed, isTrue);
+    expect(failed.folderUri, folder);
+    expect(failed.storageUri, document);
+    expect(failed.accountId, saved.accountId);
+    await manager.retryDownload(failed);
+    expect(manager.state.videos.single.downloadFailed, isFalse);
+  });
+
+  test('missing public Music files retry in their original collection',
+      () async {
+    const collection = 'content://media/external_primary/audio/media';
+    final song = savedSong.copyWith(storageUri: '$collection/42');
+    await db.upsertDownload(song);
+    manager.setVideos();
+    messenger.setMockMethodCallHandler(storageChannel, (_) async => false);
+    expect(await manager.verifyPlaybackFile(song), isFalse);
+    final retryable = db.getDownloadByVideoId(song.videoId)!;
+    expect(retryable.downloadFailed, isTrue);
+    expect(retryable.folderUri, collection);
+    expect(retryable.storageUri, isNull);
+  });
+
+  test('retry recovers the encoded folder of a legacy shared download',
+      () async {
+    const tree = 'content://storage.provider/tree/primary%3AMusic%2FSaved';
+    const uri = '$tree/document/primary%3AMusic%2FSaved%2Fsong.m4a';
+    final saved = savedSong.copyWith(storageUri: uri);
+    await db.upsertDownload(saved);
+    manager.setVideos();
+    messenger.setMockMethodCallHandler(storageChannel, (call) async {
+      expect(call.method, 'isDocumentPlayable');
+      expect(call.arguments, {'uri': uri, 'folderUri': null});
+      return false;
+    });
+
+    expect(await manager.verifyPlaybackFile(saved), isFalse);
+    final retryable = db.getDownloadByVideoId(saved.videoId)!;
+    expect(retryable.downloadFailed, isTrue);
+    expect(retryable.folderUri, tree);
+    expect(retryable.storageUri, uri);
+    await manager.retryDownload(retryable);
+    expect(manager.state.videos.single.folderUri, tree);
+  });
+
+  test(
+      'unavailable document provider preserves completed media for another try',
+      () async {
+    final saved = savedSong.copyWith(folderUri: folder, storageUri: document);
+    await db.upsertDownload(saved);
+    manager.setVideos();
+    messenger.setMockMethodCallHandler(storageChannel,
+        (_) async => throw PlatformException(code: 'DOWNLOAD_STORAGE'));
+    await expectLater(
+        manager.verifyPlaybackFile(saved), throwsA(isA<PlatformException>()));
+    expect(db.getDownloadByVideoId(saved.videoId)?.toJson(), saved.toJson());
+    messenger.setMockMethodCallHandler(storageChannel, (_) async => true);
+    expect(await manager.verifyPlaybackFile(saved), isTrue);
+  });
+
+  test('late shared-file check cannot invalidate a replacement record',
+      () async {
+    final saved = savedSong.copyWith(folderUri: folder, storageUri: document);
+    await db.upsertDownload(saved);
+    manager.setVideos();
+    final started = Completer<void>();
+    final missing = Completer<bool>();
+    messenger.setMockMethodCallHandler(storageChannel, (_) async {
+      started.complete();
+      return missing.future;
+    });
+    final checking = manager.verifyPlaybackFile(saved);
+    await started.future;
+    final replacement = saved.copyWith(storageUri: '${document}2');
+    await db.upsertDownload(replacement);
+    missing.complete(false);
+    expect(await checking, isFalse);
+    expect(
+        db.getDownloadByVideoId(saved.videoId)?.toJson(), replacement.toJson());
+  });
+
+  for (final interrupted in [false, true]) {
+    test('verify missing files publishes one update (interrupted $interrupted)',
+        () async {
+      final rows = [
+        for (final id in ['lost-one', 'lost-two', 'ready'])
+          video.copyWith(videoId: id, downloadComplete: true),
+      ];
+      for (final row in rows) {
+        await db.upsertDownload(row);
+      }
+      await File(await rows.last.effectivePath).writeAsBytes([1]);
+      manager.setVideos();
+      final updates = <int>[];
+      final listener = manager.stream.listen((state) =>
+          updates.add(state.videos.where((row) => row.downloadFailed).length));
+      addTearDown(listener.cancel);
+
+      Iterable<DownloadedVideo> requested() sync* {
+        yield* rows;
+        if (interrupted) throw StateError('Selection interrupted');
+      }
+
+      var lookups = 0;
+      messenger.setMockMethodCallHandler(pathProvider, (_) async {
+        lookups++;
+        return documentsDirectory.path;
+      });
+      final result = manager.availableForPlayback(requested());
+      if (interrupted) {
+        await expectLater(result, throwsStateError);
+      } else {
+        expect((await result).single.videoId, 'ready');
+      }
+      await Future<void>.delayed(Duration.zero);
+      expect(updates, [2]);
+      expect(lookups, 1);
+      expect(
+          manager.state.videos
+              .singleWhere((row) => row.videoId == 'ready')
+              .downloadComplete,
+          isTrue);
+    });
+  }
+
+  test('Play All continues past an unavailable shared-folder provider',
+      () async {
+    final local = savedSong.copyWith(videoId: 'local-file');
+    await db.upsertDownload(
+        savedSong.copyWith(folderUri: folder, storageUri: document));
+    await db.upsertDownload(local);
+    await File(await local.effectivePath).writeAsBytes([1, 2]);
+    manager.setVideos();
+    messenger.setMockMethodCallHandler(storageChannel,
+        (_) async => throw PlatformException(code: 'DOWNLOAD_STORAGE'));
+    await manager.playAll();
+    expect(
+        (manager.player as _Player)
+            .playback
+            .single
+            .map((item) => item.toJson()),
+        [local.toJson()]);
+    expect(
+        db.getDownloadByVideoId(savedSong.videoId)?.downloadComplete, isTrue);
+  });
+
+  test('exporting a missing private file reports that nothing was copied',
+      () async {
+    await db.upsertDownload(savedSong);
+    manager.setVideos();
+    expect(await manager.copyToDownloadFolder(savedSong), isFalse);
+  });
+
+  test('a legacy Downloads selection follows chapters backfilled by Watch',
+      () async {
+    final saved = video.copyWith(downloadComplete: true);
+    await db.upsertDownload(saved);
+    final file = File(await saved.effectivePath);
+    await file.writeAsBytes([1, 2, 3]);
+    manager.setVideos();
+    final snapshot = manager.state.videos.single;
+    expect(snapshot.chapters, isNull);
+    const chapters = [VideoChapter(title: 'Intro', start: Duration.zero)];
+    await db.backfillDownloadChapters(snapshot, chapters);
+    expect(await manager.verifyPlaybackFile(snapshot), isTrue);
+    final selection = snapshot.copyWith(
+        queueEntryId: 'second-occurrence',
+        explicitMusicDownload: 'selected-rendition');
+    final ready = (await manager.availableForPlayback([selection])).single;
+    expect(ready.queueEntryId, selection.queueEntryId);
+    expect(ready.explicitMusicDownload, selection.explicitMusicDownload);
+    expect(ready.chapters?.single.title, 'Intro');
+    final destination =
+        await Directory(p.join(documentsDirectory.path, 'export')).create();
+    final platform = DownloadsfolderPlatform.instance;
+    DownloadsfolderPlatform.instance = _TestDownloadFolder(destination);
+    addTearDown(() => DownloadsfolderPlatform.instance = platform);
+    expect(await manager.copyToDownloadFolder(snapshot), isTrue);
+    final copy = destination.listSync().whereType<File>().single;
+    expect(await copy.readAsBytes(), [1, 2, 3]);
+    await manager.playAll();
+    final played = (manager.player as _Player).playback.single.single;
+    expect(played.chapters?.single.title, 'Intro');
+    expect(db.getDownloadByVideoId(saved.videoId)?.chapters?.single.title,
+        'Intro');
+
+    // Losing the file must retain the metadata Watch already stored.
+    await file.delete();
+    expect(await manager.verifyPlaybackFile(snapshot), isFalse);
+    final missing = db.getDownloadByVideoId(saved.videoId)!;
+    expect(missing.downloadFailed, isTrue);
+    expect(missing.chapters?.single.title, 'Intro');
+  });
+
+  for (final replace in [false, true]) {
+    test(
+        replace
+            ? 'a missing-file write queued behind a replacement leaves it playable'
+            : 'a missing-file write queued behind Watch keeps the committed chapters',
+        () async {
+      final saved = video.copyWith(
+          downloadComplete: true, folderUri: folder, storageUri: document);
+      await db.upsertDownload(saved);
+      manager.setVideos();
+      final snapshot = manager.state.videos.single;
+      final checking = Completer<void>();
+      final playable = Completer<bool>();
+      messenger.setMockMethodCallHandler(storageChannel, (_) {
+        checking.complete();
+        return playable.future;
+      });
+      final verifying = manager.verifyPlaybackFile(snapshot);
+      await checking.future;
+
+      final holding = Completer<void>();
+      final release = Completer<void>();
+      final lock = (db as SembastSqfDb).db.transaction((_) async {
+        holding.complete();
+        await release.future;
+      });
+      await holding.future;
+      final replacement = saved.copyWith(storageUri: '${document}2');
+      final change = replace
+          ? db.upsertDownload(replacement)
+          : db.backfillDownloadChapters(snapshot,
+              const [VideoChapter(title: 'Intro', start: Duration.zero)]);
+      playable.complete(false);
+      // Let the mocked platform response enqueue the missing-file write.
+      await Future<void>.delayed(Duration.zero);
+      release.complete();
+      await lock;
+      await change;
+      expect(await verifying, isFalse);
+      final current = db.getDownloadByVideoId(saved.videoId)!;
+      if (replace) {
+        expect(current.toJson(), replacement.toJson());
+      } else {
+        expect(current.downloadFailed, isTrue);
+        expect(current.chapters?.single.title, 'Intro');
+      }
+    });
+  }
+
+  test('a conflicting known chapter list is a different Downloads selection',
+      () async {
+    final old = video.copyWith(
+        downloadComplete: true,
+        chapters: const [VideoChapter(title: 'Old', start: Duration.zero)]);
+    await db.upsertDownload(old);
+    await File(await old.effectivePath).writeAsBytes([1]);
+    manager.setVideos();
+    final snapshot = manager.state.videos.single;
+    await db.upsertDownload(old.copyWith(
+        chapters: const [VideoChapter(title: 'New', start: Duration.zero)]));
+    expect(await manager.verifyPlaybackFile(snapshot), isFalse);
+    expect(db.getDownloadByVideoId(old.videoId)?.chapters?.single.title, 'New');
+  });
+
   test('Play all skips missing private media and keeps valid legacy files',
       () async {
     final legacyMp4 =
@@ -3540,6 +4306,11 @@ void main() {
     final song = savedSong.copyWith(videoId: 'saved-song');
     final external = video.copyWith(
         videoId: 'external', downloadComplete: true, storageUri: document);
+    messenger.setMockMethodCallHandler(storageChannel, (call) async {
+      expect(call.method, 'isDocumentPlayable');
+      expect(call.arguments['uri'], document);
+      return true;
+    });
     for (final download in [savedSong, legacyMp4, external]) {
       await db.upsertDownload(download);
     }
@@ -3633,6 +4404,176 @@ void main() {
 
     expect(db.getDownloadByVideoId(video.videoId), isNull);
     expect(manager.state.videos, isEmpty);
+  });
+
+  test('stale pause cannot stall a removed download on re-add', () async {
+    await reopenWifiManager(const Stream.empty());
+    expect(await manager.deleteVideo(video), isTrue);
+    await manager.pauseDownload(video);
+    await reopenWifiManager(const Stream.empty());
+    expect(await manager.addDownload(video.videoId), isTrue);
+    expect(manager.state.pausedVideoIds, isEmpty);
+  });
+
+  test('download controls expire on profile reload', () async {
+    await reopenWifiManager(const Stream.empty());
+    final beforeReload = manager.captureDownloadControl(video);
+    expect(beforeReload(), isTrue);
+    await manager.reloadForProfile();
+    expect(beforeReload(), isFalse);
+    expect(manager.captureDownloadControl(video)(), isTrue);
+  });
+
+  for (final action in ['pause', 'retry']) {
+    test('stale $action cannot change a replacement Music job', () async {
+      await reopenWifiManager(const Stream.empty());
+      final old = video.copyWith(audioOnly: true, notificationTicket: 'old');
+      await db.upsertDownload(old);
+      final replacement = old.copyWith(
+          notificationTicket: 'new', downloadFailed: action == 'retry');
+      await db.upsertDownload(replacement);
+      manager.setVideos();
+      if (action == 'pause') {
+        await manager.pauseDownload(old);
+      } else {
+        await manager.retryDownload(old);
+      }
+      expect(manager.state.pausedVideoIds, isEmpty);
+      expect(db.getDownloadByVideoId(video.videoId), replacement);
+    });
+  }
+
+  group('single download deletion', () {
+    test('account binding preserves new labels and never revives deleted jobs',
+        () async {
+      // This test owns the claim. Keep Android's Wi-Fi worker paused.
+      await reopenWifiManager(const Stream.empty());
+      final updated = video.copyWith(title: 'New title');
+      await db.upsertDownload(updated);
+      final claimed = updated.copyWith(accountId: 'first');
+      expect(await db.bindQueuedDownloadAccount(video, 'first'), claimed);
+      expect(await db.bindQueuedDownloadAccount(video, 'second'), isNull);
+      expect(db.getDownloadByVideoId(video.videoId), claimed);
+      await db.deleteDownload(claimed);
+      expect(await db.bindQueuedDownloadAccount(video, 'first'), isNull);
+      expect(db.getDownloadByVideoId(video.videoId), isNull);
+    });
+
+    test('resuming a legacy job cannot overwrite a completed replacement',
+        () async {
+      final wifi = StreamController<bool>(sync: true);
+      addTearDown(wifi.close);
+      await reopenWifiManager(wifi.stream);
+      await waitFor((s) => s.waitingForWifi);
+      var requests = 0;
+      mediaServer!.listen((request) {
+        requests++;
+        request.response.statusCode = HttpStatus.forbidden;
+        unawaited(request.response.close());
+      });
+      final published = video.copyWith(
+          downloadComplete: true, completedAt: DateTime.utc(2026, 1, 2));
+      // Start account resolution, then queue a newer write before it returns.
+      wifi.add(true);
+      expect(manager.state.downloadProgresses, contains(video.videoId));
+      await db.upsertDownload(published);
+      await waitFor((s) => s.downloadProgresses.isEmpty);
+      expect(requests, 0);
+      expect(db.getDownloadByVideoId(video.videoId), published);
+      expect(manager.state.videos, [published]);
+    });
+
+    test('a menu cannot delete an identical job re-enqueued while open',
+        () async {
+      const catalog = Video(videoId: 'another-video', title: 'Another video');
+      Future<bool> enqueue() =>
+          manager.addDownload(catalog.videoId, video: catalog);
+      expect(await enqueue(), isTrue);
+      final original = db.getDownloadByVideoId(catalog.videoId)!;
+      final remove = manager.captureVideoDeletion(original);
+      final current = manager.captureDownloadControl(original);
+      expect(current(), isTrue);
+      expect(await manager.deleteVideo(original), isTrue);
+      expect(await enqueue(), isTrue);
+      final replacement = db.getDownloadByVideoId(catalog.videoId)!;
+      expect(replacement.toJson(), original.toJson());
+
+      expect(current(), isFalse);
+      expect(manager.captureDownloadControl(replacement)(), isTrue);
+      expect(await remove(), isFalse);
+      expect(db.getDownloadByVideoId(catalog.videoId), replacement);
+      expect(await manager.captureVideoDeletion(replacement)(), isTrue);
+    });
+
+    test('a menu still removes the same job after publication', () async {
+      final queued = video.copyWith(folderUri: folder);
+      await db.upsertDownload(queued);
+      final remove = manager.captureVideoDeletion(queued);
+      final completed = queued.copyWith(
+          title: 'Resolved',
+          downloadComplete: true,
+          completedAt: DateTime.utc(2026, 1, 2),
+          storageUri: document);
+      await db.upsertDownload(completed);
+      manager.setVideos();
+      final removed = <String>[];
+      messenger.setMockMethodCallHandler(storageChannel, (call) async {
+        expect(call.method, 'deleteDocument');
+        removed.add(call.arguments['uri'] as String);
+        return null;
+      });
+
+      expect(await remove(), isTrue);
+      expect(removed, [document]);
+      expect(db.getDownloadByVideoId(video.videoId), isNull);
+    });
+
+    test('a stale completed row cannot remove the replacement document',
+        () async {
+      final first = video.copyWith(
+          downloadComplete: true,
+          completedAt: DateTime.utc(2026, 1, 1),
+          folderUri: folder,
+          storageUri: document);
+      await db.upsertDownload(first);
+      manager.setVideos();
+      final stale = manager.state.videos.single;
+      final remove = manager.captureVideoDeletion(stale);
+      final replacement = first.copyWith(
+          completedAt: DateTime.utc(2026, 1, 2),
+          storageUri: '$document.replacement');
+      await db.upsertDownload(replacement);
+      manager.setVideos();
+      final removed = <String>[];
+      messenger.setMockMethodCallHandler(storageChannel, (call) async {
+        expect(call.method, 'deleteDocument');
+        removed.add(call.arguments['uri'] as String);
+        return null;
+      });
+
+      expect(await remove(), isFalse);
+      expect(await manager.deleteVideo(stale), isFalse);
+      expect(removed, isEmpty);
+      expect(db.getDownloadByVideoId(video.videoId), replacement);
+      expect(manager.state.videos, [replacement]);
+      expect(await manager.deleteVideo(replacement), isTrue);
+      expect(removed, [replacement.storageUri]);
+    });
+
+    test('a stale private download cannot remove new bytes at the same path',
+        () async {
+      final first = video.copyWith(
+          downloadComplete: true, completedAt: DateTime.utc(2026, 1, 1));
+      final replacement = first.copyWith(completedAt: DateTime.utc(2026, 1, 2));
+      await db.upsertDownload(replacement);
+      manager.setVideos();
+      final media = File(await replacement.downloadPath);
+      await media.writeAsBytes([4, 5, 6]);
+
+      expect(await manager.deleteVideo(first), isFalse);
+      expect(await media.readAsBytes(), [4, 5, 6]);
+      expect(db.getDownloadByVideoId(video.videoId), replacement);
+    });
   });
 
   group('deleteDownloadSelection', () {
@@ -7156,16 +8097,20 @@ void main() {
     final audio = video.copyWith(audioOnly: true);
     await db.upsertDownload(audio);
     manager.setVideos();
+    final artworkStarted = Completer<void>();
     final releaseArtwork = Completer<void>();
     addTearDown(() {
       if (!releaseArtwork.isCompleted) releaseArtwork.complete();
     });
     var mediaRequests = 0;
     var metadataRequests = 0;
+    var artworkRequests = 0;
     final remote = await audioVideoWithArtwork(
         onArtwork: (request) async {
+          artworkRequests++;
           request.response.add([10, 11]);
           await request.response.flush();
+          if (!artworkStarted.isCompleted) artworkStarted.complete();
           await releaseArtwork.future;
           await request.response.close();
         },
@@ -7175,13 +8120,46 @@ void main() {
       return remote;
     });
 
-    await manager.setWifiOnly(false);
-    await waitFor((state) => state.videos.single.downloadComplete,
-        timeout: const Duration(seconds: 8));
+    const deadline = Duration(seconds: 5);
+    const watchdog = Duration(seconds: 8);
+    final scheduled = <_ArtworkDeadline>[];
+    final timers = ZoneSpecification(
+        createTimer: (self, delegate, zone, duration, callback) {
+      if (duration != deadline) {
+        return delegate.createTimer(zone, duration, callback);
+      }
+      // This private audio job schedules one five-second timer. Its real
+      // cancellation callback still runs in the download's original zone.
+      final timer = _ArtworkDeadline(duration, zone.bindCallback(callback));
+      scheduled.add(timer);
+      return timer;
+    });
+    Future<void> finishDownload() async {
+      await runZoned(() => manager.setWifiOnly(false),
+          zoneSpecification: timers);
+      await artworkStarted.future;
+      await waitFor((state) =>
+          state.downloadProgresses[audio.videoId]?.phase ==
+          DownloadPhase.finishing);
+      final timer = scheduled.single;
+      timer.elapse(deadline - const Duration(milliseconds: 1));
+      expect(timer.isActive, isTrue);
+      expect(manager.state.videos.single.downloadComplete, isFalse);
+      timer.elapse(const Duration(milliseconds: 1));
+      expect(timer.tick, 1);
+      await waitFor((state) => state.videos.single.downloadComplete,
+          timeout: watchdog);
+    }
+
+    await finishDownload().timeout(watchdog);
 
     expect(metadataRequests, 1);
     expect(mediaRequests, 1);
+    expect(artworkRequests, 1);
+    expect(scheduled, hasLength(1));
     expect(manager.state.videos.single.downloadFailed, isFalse);
+    expect(await File(await audio.downloadPath).readAsBytes(),
+        [0, 1, 2, 3, 4, 5, 6, 7]);
     final path = await audio.thumbnailPath;
     expect(await File(path).exists(), isFalse);
     expect(await File('$path.part').exists(), isFalse);

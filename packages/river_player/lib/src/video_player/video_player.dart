@@ -6,6 +6,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:river_player/src/configuration/better_player_buffering_configuration.dart';
@@ -39,11 +41,14 @@ class VideoPlayerValue {
     this.pitch = 1.0,
     this.errorDescription,
     this.backendRetryable = false,
+    this.networkTransportFailure = false,
     this.instanceRetryable = false,
     this.instanceRetryDisallowed = false,
     this.mediaOriginBlocked = false,
     this.nadekoMediaRefused = false,
     this.nerdVpnRateLimited = false,
+    this.httpStatus,
+    this.refusalStatus,
     this.isPip = false,
     this.isLiveStream = false,
   });
@@ -99,6 +104,9 @@ class VideoPlayerValue {
   /// failure. Unknown errors and unsupported platforms default to false.
   final bool backendRetryable;
 
+  /// Native network transport failure without an HTTP/auth refusal.
+  final bool networkTransportFailure;
+
   /// Whether an eligible alternate instance may provide a working stream.
   final bool instanceRetryable;
 
@@ -113,6 +121,8 @@ class VideoPlayerValue {
 
   /// A NerdVPN media request received an explicit rate-limit response.
   final bool nerdVpnRateLimited;
+  final int? httpStatus;
+  final int? refusalStatus;
 
   /// The [size] of the currently loaded video.
   ///
@@ -159,11 +169,14 @@ class VideoPlayerValue {
     double? volume,
     String? errorDescription,
     bool? backendRetryable,
+    bool? networkTransportFailure,
     bool? instanceRetryable,
     bool? instanceRetryDisallowed,
     bool? mediaOriginBlocked,
     bool? nadekoMediaRefused,
     bool? nerdVpnRateLimited,
+    int? httpStatus,
+    int? refusalStatus,
     double? speed,
     double? pitch,
     bool? isPip,
@@ -183,12 +196,17 @@ class VideoPlayerValue {
       pitch: pitch ?? this.pitch,
       errorDescription: errorDescription ?? this.errorDescription,
       backendRetryable: backendRetryable ?? this.backendRetryable,
+      networkTransportFailure:
+          networkTransportFailure ?? this.networkTransportFailure,
       instanceRetryable: instanceRetryable ?? this.instanceRetryable,
       instanceRetryDisallowed:
           instanceRetryDisallowed ?? this.instanceRetryDisallowed,
       mediaOriginBlocked: mediaOriginBlocked ?? this.mediaOriginBlocked,
       nadekoMediaRefused: nadekoMediaRefused ?? this.nadekoMediaRefused,
       nerdVpnRateLimited: nerdVpnRateLimited ?? this.nerdVpnRateLimited,
+      httpStatus: errorDescription != null ? httpStatus : this.httpStatus,
+      refusalStatus:
+          errorDescription != null ? refusalStatus : this.refusalStatus,
       isPip: isPip ?? this.isPip,
       isLiveStream: isLiveStream ?? this.isLiveStream,
     );
@@ -233,28 +251,40 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
   VideoPlayerController({
     this.bufferingConfiguration = const BetterPlayerBufferingConfiguration(),
     bool autoCreate = true,
+    Future<int?>? preparedTexture,
   }) : super(VideoPlayerValue(duration: null)) {
     if (autoCreate) {
-      _create();
+      _create(preparedTexture);
     }
   }
 
   final StreamController<VideoEvent> videoEventStreamController =
       StreamController.broadcast();
   final Completer<void> _creatingCompleter = Completer<void>();
+  AsyncError? _creationError;
   int? _textureId;
 
   Timer? _timer;
   bool _isDisposed = false;
   double? _temporarySpeed;
+  double? _speedBeforeBoost;
+  Future<void>? _speedOperation;
   int _playPauseGeneration = 0;
   int _sourceGeneration = 0;
+  bool _startupPlayRequested = false;
   int _seekRevision = 0;
   Completer<void>? _initializingCompleter;
   String? _activeSourceKey;
   StreamSubscription<dynamic>? _eventSubscription;
 
-  bool get _created => _creatingCompleter.isCompleted;
+  bool get _created => _textureId != null;
+
+  bool get _android =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  /// A reused native decoder can retain its rate even when Dart resets it.
+  bool get isFirstSource => _sourceGeneration == 1;
+
   Duration? _seekPosition;
 
   /// This is just exposed for testing. It shouldn't be used by anyone depending
@@ -262,15 +292,90 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
   @visibleForTesting
   int? get textureId => _textureId;
 
-  /// Attempts to open the given [dataSource] and load metadata about the video.
-  Future<void> _create() async {
-    _textureId = await _videoPlayerPlatform.create(
-      bufferingConfiguration: bufferingConfiguration,
-    );
-    _creatingCompleter.complete(null);
+  Future<void> _create(Future<int?>? preparedTexture) async {
+    try {
+      if (preparedTexture != null) _textureId = await preparedTexture;
+      if (_isDisposed) return;
+      _textureId ??= await _videoPlayerPlatform.create(
+        bufferingConfiguration: bufferingConfiguration,
+      );
+      if (_textureId == null) throw StateError('Player creation failed');
+    } catch (error, stack) {
+      // Creation can finish before the first source is supplied. Surface the
+      // failure to that source and always unblock disposal.
+      _creationError = AsyncError(error, stack);
+      return;
+    } finally {
+      _creatingCompleter.complete();
+    }
+    if (_isDisposed) return;
 
-    unawaited(_applyLooping());
-    unawaited(_applyVolume());
+    // Fresh Media3 players already have these defaults. Preserve any changes
+    // requested while the native texture was being allocated.
+    if (!_android || value.isLooping) unawaited(_applyLooping());
+    if (!_android || value.volume != 1) unawaited(_applyVolume());
+
+    void errorListener(Object object) {
+      if (_isDisposed) return;
+      final VideoPlayerValue failed;
+      if (object is PlatformException) {
+        final PlatformException e = object;
+        final details = e.details;
+        final sourceKey = details is Map ? details['key'] : null;
+        if (sourceKey != null && sourceKey != _activeSourceKey) return;
+        final positionMs = details is Map ? details['positionMs'] : null;
+        // The failure can arrive before the next position poll. Preserve the
+        // latest playhead from this load without accepting a decoder reset.
+        final position = sourceKey != null &&
+                value.initialized &&
+                !value.isLiveStream &&
+                positionMs is int &&
+                positionMs >= value.position.inMilliseconds
+            ? Duration(milliseconds: positionMs)
+            : null;
+        failed = value.copyWith(
+          position: position,
+          errorDescription: e.message ?? e.code,
+          httpStatus: details is Map && details['httpStatus'] is int
+              ? details['httpStatus'] as int
+              : null,
+          refusalStatus: details is Map && details['refusalStatus'] is int
+              ? details['refusalStatus'] as int
+              : null,
+          backendRetryable:
+              details is Map && details['backendRetryable'] == true,
+          networkTransportFailure:
+              details is Map && details['networkTransportFailure'] == true,
+          instanceRetryable:
+              details is Map && details['instanceRetryable'] == true,
+          instanceRetryDisallowed:
+              details is Map && details['instanceRetryDisallowed'] == true,
+          mediaOriginBlocked:
+              details is Map && details['mediaOriginBlocked'] == true,
+          nadekoMediaRefused:
+              details is Map && details['nadekoMediaRefused'] == true,
+          nerdVpnRateLimited:
+              details is Map && details['nerdVpnRateLimited'] == true,
+        );
+      } else {
+        failed = value.copyWith(
+          errorDescription: object.toString(),
+          backendRetryable: false,
+          networkTransportFailure: false,
+          instanceRetryable: false,
+          instanceRetryDisallowed: false,
+          mediaOriginBlocked: false,
+          nadekoMediaRefused: false,
+          nerdVpnRateLimited: false,
+        );
+      }
+      _timer?.cancel();
+      final initializing = _initializingCompleter;
+      if (initializing != null && !initializing.isCompleted) {
+        initializing.completeError(object);
+      }
+      value = failed;
+    }
 
     void eventListener(VideoEvent event) {
       if (_isDisposed || (event.key != null && event.key != _activeSourceKey)) {
@@ -284,23 +389,47 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
           (initializing == null || initializing.isCompleted)) {
         return;
       }
+      if (event.eventType == VideoEventType.completed &&
+          event.key != null &&
+          !value.initialized) {
+        if (initializing != null && !initializing.isCompleted) {
+          errorListener(PlatformException(
+              code: 'VideoError',
+              message: 'The video ended before it was ready.',
+              details: {'key': event.key}));
+        }
+        return;
+      }
       videoEventStreamController.add(event);
 
       switch (event.eventType) {
         case VideoEventType.initialized:
           debugPrint(
               "Event player controller ${event.duration} ${event.isLiveStream}");
+          final startedEarly =
+              event.key != null && event.startedEarly && _startupPlayRequested;
           value = value.copyWith(
+              isPlaying: startedEarly ? true : null,
               duration: event.duration,
               size: event.size,
               position: event.position,
               isLiveStream: event.isLiveStream);
-          if (!initializing!.isCompleted) initializing.complete();
-          _applyPlayPause();
+          if (_isDisposed || initializing!.isCompleted) return;
+          initializing.complete();
+          // Media3 starts paused. A reused decoder can still be playing the
+          // previous item and must receive the new source's explicit state.
+          if (startedEarly) {
+            _startPositionPolling(fastStart: true);
+          } else if (!_android ||
+              !isFirstSource ||
+              _playPauseGeneration != 0 ||
+              value.isPlaying) {
+            unawaited(_applyPlayPause());
+          }
           break;
         case VideoEventType.completed:
-          value = value.copyWith(isPlaying: false, position: value.duration);
           _timer?.cancel();
+          value = value.copyWith(isPlaying: false, position: value.duration);
           break;
         case VideoEventType.bufferingUpdate:
           value = value.copyWith(buffered: event.buffered);
@@ -321,6 +450,7 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
           pause();
           break;
         case VideoEventType.nativePause:
+          _startupPlayRequested = false;
           // The system already paused this source. Do not send a second
           // transport command or let a pending seek restart playback.
           _playPauseGeneration++;
@@ -338,57 +468,6 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
           break;
         case VideoEventType.unknown:
           break;
-      }
-    }
-
-    void errorListener(Object object) {
-      if (_isDisposed) return;
-      if (object is PlatformException) {
-        final PlatformException e = object;
-        final details = e.details;
-        final sourceKey = details is Map ? details['key'] : null;
-        if (sourceKey != null && sourceKey != _activeSourceKey) return;
-        final positionMs = details is Map ? details['positionMs'] : null;
-        // The failure can arrive before the next position poll. Preserve the
-        // latest playhead from this load without accepting a decoder reset.
-        final position = sourceKey != null &&
-                value.initialized &&
-                !value.isLiveStream &&
-                positionMs is int &&
-                positionMs >= value.position.inMilliseconds
-            ? Duration(milliseconds: positionMs)
-            : null;
-        value = value.copyWith(
-          position: position,
-          errorDescription: e.message,
-          backendRetryable:
-              details is Map && details['backendRetryable'] == true,
-          instanceRetryable:
-              details is Map && details['instanceRetryable'] == true,
-          instanceRetryDisallowed:
-              details is Map && details['instanceRetryDisallowed'] == true,
-          mediaOriginBlocked:
-              details is Map && details['mediaOriginBlocked'] == true,
-          nadekoMediaRefused:
-              details is Map && details['nadekoMediaRefused'] == true,
-          nerdVpnRateLimited:
-              details is Map && details['nerdVpnRateLimited'] == true,
-        );
-      } else {
-        value = value.copyWith(
-          errorDescription: object.toString(),
-          backendRetryable: false,
-          instanceRetryable: false,
-          instanceRetryDisallowed: false,
-          mediaOriginBlocked: false,
-          nadekoMediaRefused: false,
-          nerdVpnRateLimited: false,
-        );
-      }
-      _timer?.cancel();
-      final initializing = _initializingCompleter;
-      if (initializing != null && !initializing.isCompleted) {
-        initializing.completeError(object);
       }
     }
 
@@ -439,9 +518,14 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
   /// the video format detection code.
   /// Set [retryDashTrack] when retrying the same managed DASH load to retain
   /// its current native track constraints.
+  /// [canStartPlayback] admits early playback as a fresh Android VOD is
+  /// dispatched. Supply it only if the caller can withdraw startup on a
+  /// transport or selection change and all initial playback settings are set.
   /// ClearKey DRM only supported on Android.
   Future<void> setNetworkDataSource(
     String dataSource, {
+    VoidCallback? onSourceDispatched,
+    bool Function()? canStartPlayback,
     VideoFormat? formatHint,
     String? inlineDashManifest,
     bool liveStream = false,
@@ -449,6 +533,8 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     int? initialDashHeight,
     bool retryDashTrack = false,
     bool fastDashStartupFallback = false,
+    String? pausedPlaybackToken,
+    bool adoptPaused = false,
     Map<String, String?>? headers,
     bool useCache = false,
     int? maxCacheSize,
@@ -469,41 +555,64 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     String? clearKey,
     String? videoExtension,
   }) {
-    return _setDataSource(
-      DataSource(
-        sourceType: DataSourceType.network,
-        uri: dataSource,
-        formatHint: formatHint,
-        inlineDashManifest: inlineDashManifest,
-        liveStream: liveStream,
-        initialPosition: initialPosition,
-        initialDashHeight: initialDashHeight,
-        retryDashTrackFromLoadId: retryDashTrack && initialDashHeight != null
-            ? _sourceGeneration
-            : null,
-        fastDashStartupFallback: fastDashStartupFallback,
-        loadId: _sourceGeneration + 1,
-        headers: headers,
-        useCache: useCache,
-        maxCacheSize: maxCacheSize,
-        maxCacheFileSize: maxCacheFileSize,
-        cacheKey: cacheKey,
-        playbackCache: playbackCache,
-        mediaCompanions: mediaCompanions,
-        showNotification: showNotification,
-        title: title,
-        author: author,
-        imageUrl: imageUrl,
-        notificationChannelName: notificationChannelName,
-        overriddenDuration: overriddenDuration,
-        licenseUrl: licenseUrl,
-        certificateUrl: certificateUrl,
-        drmHeaders: drmHeaders,
-        activityName: activityName,
-        clearKey: clearKey,
-        videoExtension: videoExtension,
-      ),
+    final expectedGeneration = _sourceGeneration + 1;
+    final transportRevision = _playPauseGeneration;
+    final source = DataSource(
+      sourceType: DataSourceType.network,
+      pausedPlaybackToken: pausedPlaybackToken,
+      adoptPaused: adoptPaused,
+      canStartPlayback: canStartPlayback == null || pausedPlaybackToken != null
+          ? null
+          : () => _startupPlayRequested = _android &&
+              !_isDisposed &&
+              expectedGeneration == 1 &&
+              expectedGeneration == _sourceGeneration &&
+              transportRevision == _playPauseGeneration &&
+              canStartPlayback(),
+      uri: dataSource,
+      formatHint: formatHint,
+      inlineDashManifest: inlineDashManifest,
+      liveStream: liveStream,
+      initialPosition: initialPosition,
+      initialDashHeight: initialDashHeight,
+      retryDashTrackFromLoadId: retryDashTrack && initialDashHeight != null
+          ? _sourceGeneration
+          : null,
+      fastDashStartupFallback: fastDashStartupFallback,
+      loadId: adoptPaused ? _sourceGeneration : expectedGeneration,
+      headers: headers,
+      useCache: useCache,
+      maxCacheSize: maxCacheSize,
+      maxCacheFileSize: maxCacheFileSize,
+      cacheKey: cacheKey,
+      playbackCache: playbackCache,
+      mediaCompanions: mediaCompanions,
+      showNotification: showNotification,
+      title: title,
+      author: author,
+      imageUrl: imageUrl,
+      notificationChannelName: notificationChannelName,
+      overriddenDuration: overriddenDuration,
+      licenseUrl: licenseUrl,
+      certificateUrl: certificateUrl,
+      drmHeaders: drmHeaders,
+      activityName: activityName,
+      clearKey: clearKey,
+      videoExtension: videoExtension,
     );
+    if (adoptPaused) {
+      if (!_android ||
+          _isDisposed ||
+          !_created ||
+          !value.initialized ||
+          value.hasError ||
+          _activeSourceKey != source.key) {
+        throw StateError('The paused video is unavailable');
+      }
+      // Keep the source generation, current position and native texture.
+      return _videoPlayerPlatform.setDataSource(_textureId, source);
+    }
+    return _setDataSource(source, onSourceDispatched: onSourceDispatched);
   }
 
   /// A progressive publisher enclosure, streamed or downloaded, with its
@@ -547,12 +656,16 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     );
   }
 
-  Future<void> _setDataSource(DataSource dataSourceDescription) async {
+  Future<void> _setDataSource(DataSource dataSourceDescription,
+      {VoidCallback? onSourceDispatched}) async {
     if (_isDisposed) {
       return;
     }
 
+    cancelPendingStartupPlay();
     final sourceGeneration = ++_sourceGeneration;
+    _temporarySpeed = null;
+    _speedBeforeBoost = null;
     final previousInitialization = _initializingCompleter;
     if (previousInitialization != null && !previousInitialization.isCompleted) {
       previousInitialization.complete();
@@ -571,15 +684,21 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
 
     if (!_creatingCompleter.isCompleted) await _creatingCompleter.future;
     if (_isDisposed || sourceGeneration != _sourceGeneration) return;
+    final failure = _creationError;
+    if (failure != null) {
+      Error.throwWithStackTrace(failure.error, failure.stackTrace);
+    }
 
     final initializing = Completer<void>();
     _initializingCompleter = initializing;
     try {
-      await Future.wait([
+      final ready = Future.wait([
         VideoPlayerPlatform.instance
             .setDataSource(_textureId, dataSourceDescription),
         initializing.future,
       ], eagerError: true);
+      onSourceDispatched?.call();
+      await ready;
     } finally {
       if (identical(_initializingCompleter, initializing)) {
         _initializingCompleter = null;
@@ -589,21 +708,19 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
 
   @override
   Future<void> dispose() async {
-    await _creatingCompleter.future;
-    if (!_isDisposed) {
-      _isDisposed = true;
-      final initializing = _initializingCompleter;
-      if (initializing != null && !initializing.isCompleted) {
-        initializing.complete();
-      }
-      value = VideoPlayerValue.uninitialized();
-      _timer?.cancel();
-      await _eventSubscription?.cancel();
-      await _videoPlayerPlatform.dispose(_textureId);
-      videoEventStreamController.close();
-      await _nativePositions.close();
-    }
+    if (_isDisposed) return;
     _isDisposed = true;
+    await _creatingCompleter.future;
+    final initializing = _initializingCompleter;
+    if (initializing != null && !initializing.isCompleted) {
+      initializing.complete();
+    }
+    value = VideoPlayerValue.uninitialized();
+    _timer?.cancel();
+    await _eventSubscription?.cancel();
+    if (_created) await _videoPlayerPlatform.dispose(_textureId);
+    videoEventStreamController.close();
+    await _nativePositions.close();
     super.dispose();
   }
 
@@ -614,6 +731,9 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
   /// finished.
   Future<void> play() async {
     _playPauseGeneration++;
+    final alreadyStarted = _startupPlayRequested && value.isPlaying;
+    _startupPlayRequested = false;
+    if (alreadyStarted) return;
     value = value.copyWith(isPlaying: true);
     await _applyPlayPause();
   }
@@ -627,9 +747,15 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
 
   /// Pauses the video.
   Future<void> pause() async {
+    _startupPlayRequested = false;
     _playPauseGeneration++;
     value = value.copyWith(isPlaying: false);
     await _applyPlayPause();
+  }
+
+  /// Withdraw an armed startup while leaving the caller's play intent intact.
+  void cancelPendingStartupPlay() {
+    if (_startupPlayRequested) unawaited(pause());
   }
 
   /// Keeps the forward play intent while the native clock runs backward.
@@ -672,45 +798,69 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     _timer?.cancel();
     if (value.isPlaying) {
       await _videoPlayerPlatform.play(_textureId);
-      if (_isDisposed || !value.isPlaying) return;
-      // A pause/dispose or another play can finish while the platform command
-      // is pending. Keep only one poller for the current playback state.
-      _timer?.cancel();
-      _timer = Timer.periodic(
-        const Duration(milliseconds: 300),
-        (Timer timer) async {
-          if (_isDisposed) {
-            return;
-          }
-          final sourceGeneration = _sourceGeneration;
-          final seekRevision = _seekRevision;
-          final Duration? newPosition = await position;
-          final DateTime? newAbsolutePosition = await absolutePosition;
-          // A sample started before a source change or seek belongs to the
-          // previous position and must not update or release the new target.
-          if (_isDisposed ||
-              !timer.isActive ||
-              value.hasError ||
-              sourceGeneration != _sourceGeneration ||
-              seekRevision != _seekRevision) {
-            return;
-          }
-          _updatePosition(newPosition, absolutePosition: newAbsolutePosition);
-          if (_seekPosition != null && newPosition != null) {
-            final difference =
-                newPosition.inMilliseconds - _seekPosition!.inMilliseconds;
-            if (difference > 0) {
-              _seekPosition = null;
-            }
-          }
-          if (newPosition != null && _seekPosition == null && !_isDisposed) {
-            _nativePositions.add(newPosition);
-          }
-        },
-      );
+      if (_isDisposed || value.hasError || !value.isPlaying) return;
+      _startPositionPolling();
     } else {
       await _videoPlayerPlatform.pause(_textureId);
     }
+  }
+
+  void _startPositionPolling({bool fastStart = false}) {
+    // A pause/dispose or another play can finish while the platform command
+    // is pending. Keep only one poller for the current playback state.
+    _timer?.cancel();
+    final startPosition = value.position;
+    var polling = false;
+    _timer = Timer.periodic(
+      Duration(milliseconds: fastStart ? 50 : 300),
+      (Timer timer) async {
+        if (_isDisposed) return;
+        if (fastStart && timer.tick > 8) {
+          _startPositionPolling();
+          return;
+        }
+        if (polling) return;
+        polling = true;
+        final sourceGeneration = _sourceGeneration;
+        final seekRevision = _seekRevision;
+        final Duration? newPosition;
+        final DateTime? newAbsolutePosition;
+        try {
+          newPosition = await position;
+          newAbsolutePosition = fastStart ? null : await absolutePosition;
+        } finally {
+          polling = false;
+        }
+        // A sample started before a source change or seek belongs to the
+        // previous position and must not update or release the new target.
+        if (_isDisposed ||
+            !timer.isActive ||
+            value.hasError ||
+            sourceGeneration != _sourceGeneration ||
+            seekRevision != _seekRevision) {
+          return;
+        }
+        _updatePosition(newPosition, absolutePosition: newAbsolutePosition);
+        if (_seekPosition != null && newPosition != null) {
+          final difference =
+              newPosition.inMilliseconds - _seekPosition!.inMilliseconds;
+          if (difference > 0) {
+            _seekPosition = null;
+          }
+        }
+        if (newPosition != null && _seekPosition == null && !_isDisposed) {
+          _nativePositions.add(newPosition);
+        }
+        // An armed Android VOD is already playing when Ready arrives. Sample
+        // its playhead promptly, then return to the steady polling cadence.
+        if (fastStart &&
+            timer.isActive &&
+            newPosition != null &&
+            newPosition > startPosition) {
+          _startPositionPolling();
+        }
+      },
+    );
   }
 
   Future<void> _applyVolume() async {
@@ -720,14 +870,21 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     await _videoPlayerPlatform.setVolume(_textureId, value.volume);
   }
 
-  Future<void> _applySpeed() async {
-    if (!_created || _isDisposed) {
-      return;
+  Future<void> _queueSpeedChange(Future<void> Function(int) apply) async {
+    final generation = _sourceGeneration;
+    final previous = _speedOperation;
+    final finished = Completer<void>();
+    _speedOperation = finished.future;
+    try {
+      if (previous != null) await previous;
+      if (!_isDisposed && generation == _sourceGeneration) {
+        await apply(generation);
+      }
+    } finally {
+      // A rejected operation still allows the next speed to reach the decoder.
+      finished.complete();
+      if (identical(_speedOperation, finished.future)) _speedOperation = null;
     }
-    await _videoPlayerPlatform.setSpeed(
-      _textureId,
-      _temporarySpeed ?? value.speed,
-    );
   }
 
   /// The position in the current video.
@@ -780,6 +937,7 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     // A source change or newer seek owns the current position and play intent.
     // The previous native request may finish after either has been replaced.
     if (_isDisposed ||
+        value.hasError ||
         sourceGeneration != _sourceGeneration ||
         seekRevision != _seekRevision) {
       return;
@@ -803,27 +961,56 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     await _applyVolume();
   }
 
-  /// Sets the speed of [this].
-  ///
-  /// [speed] indicates a value between 0.0 and 2.0 on a linear scale.
-  Future<void> setSpeed(double speed) async {
-    final double previousSpeed = value.speed;
-    try {
-      value = value.copyWith(speed: speed);
-      await _applySpeed();
-    } catch (exception) {
-      value = value.copyWith(speed: previousSpeed);
-      rethrow;
+  /// Changes the base rate after the decoder accepts it.
+  Future<void> setSpeed(double speed) {
+    if (!speed.isFinite || speed <= 0 || speed > 10) {
+      throw ArgumentError.value(
+          speed, 'speed', 'Must be positive and at most 10');
     }
+    return _queueSpeedChange((generation) async {
+      if (_created && _temporarySpeed == null) {
+        await _videoPlayerPlatform.setSpeed(_textureId, speed);
+      }
+      if (!_isDisposed && generation == _sourceGeneration) {
+        value = value.copyWith(speed: speed);
+      }
+    });
   }
 
   /// Overrides the decoder rate until cleared without changing [value].
-  Future<void> setTemporarySpeed(double? speed) async {
+  Future<void> setTemporarySpeed(double? speed) {
     if (speed != null && (!speed.isFinite || speed <= 0)) {
       throw ArgumentError.value(speed, 'speed', 'Must be positive and finite');
     }
-    _temporarySpeed = speed;
-    await _applySpeed();
+    return _queueSpeedChange((generation) async {
+      final previousBaseSpeed = _speedBeforeBoost;
+      // Clearing the logical override lets the next ordinary choice reach the
+      // decoder even when restoring the selected base speed fails.
+      if (speed == null) {
+        _temporarySpeed = null;
+        _speedBeforeBoost = null;
+      }
+      try {
+        if (_created) {
+          await _videoPlayerPlatform.setSpeed(_textureId, speed ?? value.speed);
+        }
+      } catch (_) {
+        if (speed == null &&
+            previousBaseSpeed != null &&
+            !_isDisposed &&
+            generation == _sourceGeneration) {
+          await _videoPlayerPlatform.setSpeed(_textureId, previousBaseSpeed);
+          if (!_isDisposed && generation == _sourceGeneration) {
+            value = value.copyWith(speed: previousBaseSpeed);
+          }
+        }
+        rethrow;
+      }
+      if (!_isDisposed && generation == _sourceGeneration && speed != null) {
+        _speedBeforeBoost ??= value.speed;
+        _temporarySpeed = speed;
+      }
+    });
   }
 
   /// Changes audio pitch independently of playback speed. Android supports
@@ -837,7 +1024,7 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     value = value.copyWith(pitch: pitch);
     try {
       await _creatingCompleter.future;
-      if (_isDisposed) return;
+      if (_isDisposed || !_created) return;
       await _videoPlayerPlatform.setPitch(_textureId, pitch);
     } catch (_) {
       if (!_isDisposed && value.pitch == pitch) {
@@ -855,7 +1042,8 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
   Future<void> setTrackParameters(int? width, int? height, int? bitrate) async {
     final sourceGeneration = _sourceGeneration;
     if (!_creatingCompleter.isCompleted) await _creatingCompleter.future;
-    if (_isDisposed || sourceGeneration != _sourceGeneration) return;
+    if (_isDisposed || !_created || sourceGeneration != _sourceGeneration)
+      return;
     await _videoPlayerPlatform.setTrackParameters(
         _textureId, width, height, bitrate);
   }
@@ -893,10 +1081,9 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
   }
 
   void _updatePosition(Duration? position, {DateTime? absolutePosition}) {
-    value = value.copyWith(position: _seekPosition ?? position);
-    if (_seekPosition == null) {
-      value = value.copyWith(absolutePosition: absolutePosition);
-    }
+    value = value.copyWith(
+        position: _seekPosition ?? position,
+        absolutePosition: _seekPosition == null ? absolutePosition : null);
   }
 
   Future<bool?> isPictureInPictureSupported() async {
@@ -910,8 +1097,13 @@ class VideoPlayerController extends ValueNotifier<VideoPlayerValue> {
     value = value.copyWith();
   }
 
-  void setAudioTrack(String? name, int? index) {
-    _videoPlayerPlatform.setAudioTrack(_textureId, name, index);
+  Future<Map<Object?, Object?>?> getSelectedAudioTrack() =>
+      _videoPlayerPlatform.getSelectedAudioTrack(_textureId);
+
+  Future<bool> setAudioTrack(String? name, int? index,
+      {String? adaptationSetId, String? language, bool isDash = false}) {
+    return _videoPlayerPlatform.confirmAudioTrack(_textureId, name, index,
+        adaptationSetId: adaptationSetId, language: language, isDash: isDash);
   }
 
   void setMixWithOthers(bool mixWithOthers) {

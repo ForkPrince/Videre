@@ -17,6 +17,12 @@ import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' show isTv;
+import 'package:clipious/network/gateway_session_bridge.dart';
+import 'package:clipious/network/content_link.dart';
+import 'package:clipious/network/http_request_cancellation.dart';
+import 'package:clipious/network/nerdvpn_access.dart';
+import 'package:clipious/network/network_proxy.dart';
+import 'package:clipious/network/socks_proxy.dart';
 import 'package:clipious/music/models/music_album.dart';
 import 'package:clipious/music/models/music_card_origin.dart';
 import 'package:clipious/music/models/local_music_track.dart';
@@ -26,6 +32,10 @@ import 'package:clipious/music/models/music_artist_identity.dart';
 import 'package:clipious/music/models/music_artist_page.dart';
 import 'package:clipious/music/models/music_catalog_search.dart';
 import 'package:clipious/music/models/music_charts.dart';
+import 'package:clipious/music/models/music_chart_preferences.dart';
+import 'package:clipious/music/services/music_chart_providers.dart';
+import 'package:clipious/music/views/screens/music_discovery.dart';
+import 'package:clipious/music/views/components/music_ranked_chart.dart';
 import 'package:clipious/music/models/on_device_music_entry.dart';
 import 'package:clipious/music/models/music_collection.dart';
 import 'package:clipious/music/models/music_collection_order.dart';
@@ -38,7 +48,10 @@ import 'package:clipious/music/models/music_song_tap_queue_scope.dart';
 import 'package:clipious/music/services/cached_music.dart';
 import 'package:clipious/music/services/invidious_music_catalog_service.dart';
 import 'package:clipious/music/services/music_catalog_service.dart';
+import 'package:clipious/music/models/music_song_selection.dart';
+import 'package:clipious/music/views/components/music_library_search_results.dart';
 import 'package:clipious/music/services/music_library_service.dart';
+import 'package:clipious/music/services/music_visibility.dart';
 import 'package:clipious/music/services/music_listening_history.dart';
 import 'package:clipious/music/services/music_offline_lyrics.dart';
 import 'package:clipious/music/services/music_online_recents.dart';
@@ -51,6 +64,8 @@ import 'package:clipious/music/views/components/music_alternate_upload_button.da
 import 'package:clipious/music/views/components/music_collection_sort_menu.dart';
 import 'package:clipious/player/models/named_music_queue.dart';
 import 'package:clipious/player/models/music_selection_feedback.dart';
+import 'package:clipious/player/models/media_command.dart';
+import 'package:clipious/player/models/media_event.dart';
 import 'package:clipious/player/models/playback_recovery.dart';
 import 'package:clipious/player/models/recording_playback_failure.dart';
 import 'package:clipious/player/states/player.dart';
@@ -62,6 +77,7 @@ import 'package:clipious/player/views/components/player.dart';
 import 'package:clipious/playlists/models/playlist.dart';
 import 'package:clipious/playlists/models/playlist_reference.dart';
 import 'package:clipious/playlists/services/playlist_load_session.dart';
+import 'package:clipious/playlists/services/playlist_progress.dart';
 import 'package:clipious/playlists/views/components/playlist_information.dart';
 import 'package:clipious/router.dart';
 import 'package:clipious/search/models/search_type.dart';
@@ -72,11 +88,13 @@ import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/instance_activity_preferences.dart';
 import 'package:clipious/settings/models/errors/invidious_service_error.dart';
 import 'package:clipious/settings/views/screens/browsing.dart';
+import 'package:clipious/utils/interfaces/db.dart' show IDbClient;
 import 'package:clipious/utils/models/image_object.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/utils/views/components/thumbnail.dart';
 import 'package:clipious/videos/models/adaptive_format.dart';
 import 'package:clipious/videos/models/db/history_video_cache.dart';
+import 'package:clipious/videos/models/db/progress.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/sponsor_segment.dart';
 import 'package:clipious/videos/models/video.dart';
@@ -95,6 +113,32 @@ import 'support/community_filter_fixture.dart';
 
 const artist = MusicArtist(id: 'UCartist', name: 'Artist');
 
+class _HeldLinkApp extends TestAppCubit {
+  _HeldLinkApp(super.initialState);
+  late bool Function() current;
+  final result = Completer<PastedLinkAction>();
+
+  @override
+  Future<PastedLinkAction> submitPastedAppLink(String text,
+      {bool music = false,
+      Future<bool?> Function()? chooseOpen,
+      bool Function()? isCurrent}) {
+    current = isCurrent!;
+    return result.future;
+  }
+}
+
+class _CountedSearchTrack extends MusicTrack {
+  _CountedSearchTrack(int index)
+      : super(videoId: 'counted-$index', title: 'Result $index');
+  int uploaderReads = 0;
+  @override
+  String? get uploaderChannelId {
+    uploaderReads++;
+    return super.uploaderChannelId;
+  }
+}
+
 const first = MusicTrack(
     videoId: 'firstsong01',
     title: 'First song',
@@ -108,6 +152,60 @@ const second = MusicTrack(
     artists: ['Artist'],
     albumId: 'MPREalbum',
     albumTitle: 'Album');
+
+class _HeldStoreChart
+    implements RankedMusicChartGenreProvider, AppleStoreSongChart {
+  final requests = <Completer<List<MusicChartEntry>>>[];
+  final guards = <bool Function()>[];
+  @override
+  MusicChartProvider get provider => MusicChartProvider.appleMusic;
+  @override
+  bool supportsMarket(String market) => market == 'CA';
+  @override
+  Set<String> genresForMarket(String market) => {'pop'};
+  @override
+  String? editionLabel(String countryCode) => null;
+  @override
+  Uri? sourcePage(String market) => null;
+  @override
+  Uri? genreSourcePage(String market, String genre) => null;
+  @override
+  Uri? storeFeed(String market, String genre) =>
+      Uri.https('fixture.example', '/$market/$genre');
+  @override
+  Future<List<MusicChartEntry>> fetch(String market,
+          {int limit = 25, required bool Function() isCurrent}) async =>
+      [];
+  @override
+  Future<List<MusicChartEntry>> fetchGenre(String market, String genre,
+      {int limit = 25, required bool Function() isCurrent}) async {
+    expect((market, genre), ('CA', 'pop'));
+    return const [
+      MusicChartEntry(
+          title: 'Published single', artist: 'Artist', rank: 2, genres: {'pop'})
+    ];
+  }
+
+  @override
+  Future<List<MusicChartEntry>> fetchStoreSongs(String market, String genre,
+      {required bool Function() isCurrent}) {
+    expect((market, genre), ('CA', 'pop'));
+    final reply = Completer<List<MusicChartEntry>>();
+    requests.add(reply);
+    guards.add(isCurrent);
+    return reply.future;
+  }
+}
+
+class _LibraryReads extends Service {
+  int playlists = 0;
+
+  @override
+  List<Playlist> getLocalPlaylists({IDbClient? database}) {
+    playlists++;
+    return super.getLocalPlaylists(database: database);
+  }
+}
 
 class _SavedPlaylistPages extends Service {
   final pages = <int>[];
@@ -180,17 +278,21 @@ class _Catalog extends MusicCatalogService {
     String playlistId,
     List<String> savedIds,
     bool Function() isCurrent,
+    void Function(List<MusicPlaylist>)? onProgress,
   })>[];
   Future<List<MusicPlaylist>>? playlistOverlap;
 
   @override
   Future<List<MusicPlaylist>> findPlaylistsWithSongsInCommon(
       String playlistId, List<String> savedPlaylistIds,
-      {WatchVideoAccount? catalogAccount, required bool Function() isCurrent}) {
+      {WatchVideoAccount? catalogAccount,
+      void Function(List<MusicPlaylist>)? onProgress,
+      required bool Function() isCurrent}) {
     playlistOverlapRequests.add((
       playlistId: playlistId,
       savedIds: List.of(savedPlaylistIds),
       isCurrent: isCurrent,
+      onProgress: onProgress,
     ));
     return playlistOverlap ?? Future.value(const []);
   }
@@ -226,6 +328,7 @@ class _Catalog extends MusicCatalogService {
   final playlistSearches = <String>[];
   final suggestionRequests = <({
     String query,
+    HttpRequestCancellation? transport,
     bool Function()? isCurrent,
     Completer<List<String>> response,
   })>[];
@@ -243,6 +346,36 @@ class _Catalog extends MusicCatalogService {
     bool Function()? isCurrent,
     Completer<MusicCatalogSearchPage> response,
   })>[];
+  final progressivePageRequests = <({
+    bool Function()? isCurrent,
+    HttpRequestCancellation? cancellation,
+    void Function(MusicCatalogSearchPage) onProgress,
+    void Function(MusicCatalogSearchPage, Duration)? onCached,
+  })>[];
+
+  @override
+  Future<MusicCatalogSearchPage> searchPageProgressively(
+      String query, MusicCatalogSearchType type, int page,
+      {bool Function()? isCurrent,
+      Server? backup,
+      bool verifySongs = false,
+      required void Function(MusicCatalogSearchPage) onProgress,
+      void Function(MusicCatalogSearchPage, Duration)? onCached,
+      void Function(List<MusicCatalogArtistHit>)? onArtistPreview}) {
+    progressivePageRequests.add((
+      isCurrent: isCurrent,
+      cancellation: HttpRequestCancellation.current,
+      onProgress: onProgress,
+      onCached: onCached,
+    ));
+    return super.searchPageProgressively(query, type, page,
+        isCurrent: isCurrent,
+        backup: backup,
+        verifySongs: verifySongs,
+        onProgress: onProgress,
+        onCached: onCached,
+        onArtistPreview: onArtistPreview);
+  }
 
   @override
   Future<MusicCatalogSearchPage> searchVerifiedSongsPage(String query, int page,
@@ -303,8 +436,12 @@ class _Catalog extends MusicCatalogService {
   Future<List<String>> searchSuggestions(String query,
       {bool Function()? isCurrent}) {
     final response = Completer<List<String>>();
-    suggestionRequests
-        .add((query: query, isCurrent: isCurrent, response: response));
+    suggestionRequests.add((
+      query: query,
+      isCurrent: isCurrent,
+      response: response,
+      transport: HttpRequestCancellation.current
+    ));
     return response.future;
   }
 
@@ -419,6 +556,7 @@ class _Catalog extends MusicCatalogService {
       {String? continuation,
       Server? expectedServer,
       List<MusicTrack>? topicRecentUploads,
+      String? songArtist,
       bool Function()? isCurrent}) async {
     artistUploadServers.add(expectedServer);
     if (uploadPages.isEmpty) {
@@ -426,6 +564,7 @@ class _Catalog extends MusicCatalogService {
           continuation: continuation,
           expectedServer: expectedServer,
           topicRecentUploads: topicRecentUploads,
+          songArtist: songArtist,
           isCurrent: isCurrent);
     }
     uploadPageRequests.add(continuation);
@@ -494,11 +633,25 @@ class _Player extends TestPlayerCubit {
   })>[];
   _Player(super.initialState, super.settings);
 
+  PlaylistLoadSession? lastPlaylistLoader;
+  bool retainedOwner = false;
+  final playbackGuards = <bool Function()?>[];
+  @override
+  bool get ownsAudioDecoder => retainedOwner || super.ownsAudioDecoder;
+
   MusicCardOrigin? cardOrigin;
+  MusicCardOrigin? playingChartRow;
+
+  @override
+  bool? musicCardPlaying(MusicCardOrigin origin) => origin == playingChartRow
+      ? state.isPlaying
+      : super.musicCardPlaying(origin);
+
   final resultSongs = <String>[];
   final backupActions = <MusicSelectionStatus>[];
   List<Server> instanceChoices = const [];
   final instancePlaylists = <(List<Video>, Server, PlaylistReference, int)>[];
+  MusicMixContinuation? instanceMixContinuation;
 
   @override
   bool canPlayVideoOnInstance(Video video) =>
@@ -514,6 +667,7 @@ class _Player extends TestPlayerCubit {
       required int startIndex,
       required int expectedGeneration,
       PlaylistLoadSession? playlistLoader,
+      MusicMixContinuation? continueMix,
       bool? audio,
       Duration? startAt,
       bool Function()? isCurrent}) async {
@@ -521,6 +675,7 @@ class _Player extends TestPlayerCubit {
     expect(expectedGeneration, playbackInstanceChoiceGeneration);
     expect(audio, isTrue);
     instancePlaylists.add((entries, choice, reference, startIndex));
+    instanceMixContinuation = continueMix;
   }
 
   @override
@@ -535,6 +690,7 @@ class _Player extends TestPlayerCubit {
       MusicCardOrigin? cardOrigin,
       bool Function()? isCurrent}) async {
     if (isCurrent?.call() == false) return;
+    playbackGuards.add(isCurrent);
     resultSongs.add(song.videoId);
     this.cardOrigin = cardOrigin;
     await playVideo([song],
@@ -574,6 +730,14 @@ class _Player extends TestPlayerCubit {
   }
 
   int resumes = 0;
+  int savedSessionReads = 0;
+
+  @override
+  PlaybackSession? get savedSession {
+    savedSessionReads++;
+    return super.savedSession;
+  }
+
   bool? resumedFromMusic;
   int shows = 0;
   bool? sponsorFailureIsAsync;
@@ -587,7 +751,8 @@ class _Player extends TestPlayerCubit {
   final _databaseZone = Zone.current;
 
   @override
-  int get musicSelectionRequestRevision => _selectionRevision;
+  int get musicSelectionRequestRevision =>
+      super.musicSelectionRequestRevision + _selectionRevision;
 
   void commitSelection(List<Video> videos, int index,
       {bool mini = false, Duration? position}) {
@@ -710,9 +875,11 @@ class _Player extends TestPlayerCubit {
       bool shuffleOnce = false,
       bool skipUnavailableOnStart = true,
       PlaylistLoadSession? playlistLoader,
+      MusicMixContinuation? continueMix,
       bool fromMusic = false,
       bool songTap = false,
       bool collectionDetail = false}) async {
+    lastPlaylistLoader = playlistLoader;
     shuffledPlaylist = shuffleOnce;
     calls.add((
       videos: entries,
@@ -724,6 +891,25 @@ class _Player extends TestPlayerCubit {
       collectionDetail: collectionDetail,
     ));
   }
+}
+
+void holdTvPlayerStartup(WidgetTester tester) {
+  isTv = true;
+  tester.view.physicalSize = const Size(1280, 720);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  const audioSession = MethodChannel('com.ryanheise.audio_session');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final audioConfiguration = Completer<void>();
+  messenger.setMockMethodCallHandler(
+      audioSession, (_) => audioConfiguration.future);
+  addTearDown(() {
+    audioConfiguration.complete();
+    messenger.setMockMethodCallHandler(audioSession, null);
+    isTv = false;
+  });
 }
 
 void main() {
@@ -1117,6 +1303,46 @@ void main() {
     final field = find.byKey(const ValueKey('music-search'));
     const screen = MusicScreen(embedded: true);
 
+    testWidgets('editing a hidden search does not refilter its retained songs',
+        (tester) async {
+      await show(tester, screen: screen);
+      await search(tester, 'sample');
+      final tracks = List.generate(300, _CountedSearchTrack.new);
+      catalog.responses.single.complete(tracks);
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'sampl');
+      await tester.pump();
+      for (final track in tracks) {
+        track.uploaderReads = 0;
+      }
+      for (final draft in ['samp', 'sam', 'sa', 's']) {
+        await tester.enterText(field, draft);
+        await tester.pump();
+      }
+      expect(tracks.fold<int>(0, (count, track) => count + track.uploaderReads),
+          0);
+      await tester.enterText(field, 'sample');
+      await tester.pump();
+      expect(find.text('Result 0'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+        'editing, clearing and disposing abort pending suggestion reads',
+        (tester) async {
+      await show(tester, screen: screen);
+      for (final draft in ['first', 'second', '', 'last']) {
+        final prior = catalog.suggestionRequests.lastOrNull;
+        await tester.enterText(field, draft);
+        if (prior != null) expect(prior.transport?.isCancelled, isTrue);
+        await tester.pump(debounce);
+      }
+      final last = catalog.suggestionRequests.last;
+      expect(last.transport?.isCancelled, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(last.transport?.isCancelled, isTrue);
+    });
+
     testWidgets(
         'debounces typing and submits a suggestion to the active filter',
         (tester) async {
@@ -1218,6 +1444,58 @@ void main() {
       expect(find.text('Café live'), findsOneWidget);
     });
 
+    testWidgets(
+        'keyboard dismissal preserves the submitted link for its chooser',
+        (tester) async {
+      addTearDown(tester.view.resetViewInsets);
+      const server = Server(url: 'https://instance.example', inUse: true);
+      await tester.runAsync(() => db.upsertServer(server));
+      app.setServer(server);
+      await show(tester, screen: screen);
+      await search(tester, 'old songs');
+      catalog.responses.single.complete([first]);
+      await tester.pumpAndSettle();
+
+      tester.view.viewInsets = const FakeViewPadding(bottom: 200);
+      await tester.pump();
+      const address = 'https://other.example/watch?v=firstsong01';
+      await search(tester, address);
+      tester.testTextInput.hide();
+      tester.view.resetViewInsets();
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.text, address);
+      await tester.tap(find.text('Search as text'));
+      await tester.pump();
+      expect(catalog.searches, ['old songs', address]);
+      catalog.responses.last.complete([second]);
+      await tester.pumpAndSettle();
+      expect(find.text(second.title), findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    testWidgets('retyping a pasted link does not revive its submitted lookup',
+        (tester) async {
+      final held = _HeldLinkApp(app.state);
+      held.intentDataStreamSubscription =
+          const Stream<void>.empty().listen((_) {});
+      addTearDown(held.close);
+      await show(tester,
+          screen: BlocProvider<AppCubit>.value(value: held, child: screen));
+      await search(tester, 'old songs');
+      catalog.responses.single.complete([first]);
+      await tester.pumpAndSettle();
+      const address = 'https://other.example/watch?v=firstsong01';
+      await search(tester, address);
+      expect(held.current(), isTrue);
+      await tester.enterText(field, 'another draft');
+      expect(held.current(), isFalse);
+      await tester.enterText(field, address);
+      expect(held.current(), isFalse);
+      held.result.complete(PastedLinkAction.searchAsText);
+      await tester.pumpAndSettle();
+      expect(catalog.searches, ['old songs']);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('dismissing suggestions restores the same Online viewport',
         (tester) async {
       addTearDown(tester.view.resetViewInsets);
@@ -1240,6 +1518,14 @@ void main() {
       final offset = scroll.position.pixels;
       expect(offset, greaterThan(180));
 
+      await tester.enterText(field, 'before debounce');
+      await tester.pump();
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(
+          tester.widget<TextField>(field).controller!.text, 'existing results');
+      expect(scroll.position.pixels, closeTo(offset, 1));
+
       tester.view.viewInsets = const FakeViewPadding(bottom: 200);
       await tester.pump();
       await tester.enterText(field, 'music offer');
@@ -1261,6 +1547,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Hidden keyboard result'), findsNothing);
       expect(tester.widget<TextField>(field).focusNode!.hasFocus, isFalse);
+      expect(
+          tester.widget<TextField>(field).controller!.text, 'existing results');
       expect(tester.state<ScrollableState>(scrollable), same(scroll));
       expect(scroll.position.pixels, closeTo(offset, 1));
 
@@ -1272,6 +1560,8 @@ void main() {
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(find.text('Hardware result'), findsNothing);
+      expect(
+          tester.widget<TextField>(field).controller!.text, 'existing results');
       expect(scroll.position.pixels, closeTo(offset, 1));
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
@@ -1289,6 +1579,7 @@ void main() {
       await tester.enterText(field, 'private library draft');
       await tester.pump(debounce);
       expect(oldSource.isCurrent!(), isFalse);
+      expect(oldSource.transport?.isCancelled, isTrue);
       expect(catalog.suggestionRequests, hasLength(1));
       oldSource.response.complete(['old source suggestion']);
       await tester.pump();
@@ -1306,11 +1597,42 @@ void main() {
       app.setGlobalLoading(true);
       await tester.pump();
       expect(oldSession.isCurrent!(), isFalse);
+      expect(oldSession.transport?.isCancelled, isTrue);
       oldSession.response.complete(['old session suggestion']);
       await tester.pump();
       expect(find.text('old session suggestion'), findsNothing);
       expect(tester.widget<TextField>(field).controller!.text, isEmpty);
     });
+
+    for (final fromSuggestion in [false, true]) {
+      testWidgets(
+          'suggestions honor the primary Retry-After from '
+          '${fromSuggestion ? 'suggestions' : 'search'}', (tester) async {
+        catalog.paginate = true;
+        await show(tester, screen: screen);
+        final error = InvidiousServiceError('Busy',
+            statusCode: 429, retryAfter: const Duration(seconds: 10));
+        if (fromSuggestion) {
+          await tester.enterText(field, 'night');
+          await tester.pump(debounce);
+          catalog.suggestionRequests.single.response.completeError(error);
+        } else {
+          await search(tester, 'night');
+          catalog.pageRequests.single.response.completeError(error);
+        }
+        await tester.pump();
+        await tester.enterText(field, 'night jazz');
+        await tester.pump(debounce);
+        expect(catalog.suggestionRequests, hasLength(fromSuggestion ? 1 : 0));
+
+        await tester.pump(const Duration(seconds: 10));
+        await tester.enterText(field, 'night jazz radio');
+        await tester.pump(debounce);
+        expect(catalog.suggestionRequests.last.query, 'night jazz radio');
+        catalog.suggestionRequests.last.response.complete([]);
+        await tester.pump();
+      });
+    }
 
     testWidgets('a suggestion error leaves manual search usable',
         (tester) async {
@@ -1451,6 +1773,27 @@ void main() {
       expect(catalog.searches, isEmpty);
     });
 
+    testWidgets('retyping an edited online draft retires a delayed transcript',
+        (tester) async {
+      final result = Completer<String?>();
+      mockProvider((_) => result.future);
+      await show(tester, screen: const MusicScreen(embedded: true));
+      await tester.pumpAndSettle();
+      await search(tester, 'submitted title');
+      catalog.responses.single.complete([first]);
+      await tester.pumpAndSettle();
+      await tester.enterText(field, 'typed draft');
+      await openConsent(tester);
+      await confirm(tester);
+      expect(field.hitTestable(), findsOneWidget);
+      await tester.enterText(field, 'typed draf');
+      await tester.enterText(field, 'typed draft');
+      result.complete('late transcript');
+      await tester.pumpAndSettle();
+      expect(draft(tester), 'typed draft');
+      expect(catalog.searches, ['submitted title']);
+    });
+
     testWidgets('a delayed transcript cannot replace either source draft',
         (tester) async {
       final result = Completer<String?>();
@@ -1475,6 +1818,38 @@ void main() {
       await tester.pumpAndSettle();
       expect(draft(tester), 'online draft');
       expect(catalog.searches, isEmpty);
+    });
+
+    testWidgets('voice search filters lyrics locally and retires a mode switch',
+        (tester) async {
+      final late = Completer<String?>();
+      mockProvider((_) => late.future);
+      await show(tester, screen: const MusicScreen(embedded: true));
+      await tester
+          .tap(find.byKey(const ValueKey('music-search-source-library')));
+      await tester.pumpAndSettle();
+      final lyrics = find.widgetWithText(ChoiceChip, 'Lyrics');
+      Future<void> changeMode() async {
+        await tester.ensureVisible(lyrics);
+        await tester.tap(lyrics);
+        await tester.pump(const Duration(milliseconds: 300));
+      }
+
+      await changeMode();
+      await openConsent(tester);
+      await confirm(tester);
+      await changeMode();
+      late.complete('retired lyric');
+      await tester.pump();
+      expect(draft(tester), isEmpty);
+      mockProvider((_) async => 'river song');
+      await changeMode();
+      await openConsent(tester);
+      await confirm(tester);
+      expect(draft(tester), 'river song');
+      expect(catalog.searches, isEmpty);
+      expect(catalog.suggestionRequests, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
     });
 
     testWidgets('Library voice input only fills the Library draft',
@@ -1773,6 +2148,72 @@ void main() {
     expect(catalog.artistSearches, [initial, edited]);
   });
 
+  testWidgets('editing an artist lookup prevents a late song credit redirect',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester,
+        screen: const MusicScreen(
+          initialQuery: 'Artist',
+          initialSearchType: MusicCatalogSearchType.artists,
+          artistFromSong: true,
+        ));
+    final request = catalog.pageRequests.single;
+    final field = find.byKey(const ValueKey('music-search'));
+    await tester.enterText(field, 'Edited');
+    request.response.complete(_page(const [MusicCatalogArtistHit(artist)]));
+    await tester.pumpAndSettle();
+    expect(catalog.artistRequests, isEmpty);
+    expect(tester.widget<TextField>(field).controller!.text, 'Edited');
+    expect(find.widgetWithText(ListTile, artist.name), findsNothing);
+  });
+
+  testWidgets('editing a resolved name retires the pending artist overview',
+      (tester) async {
+    final overview = catalog.pendingArtist = Completer<MusicArtistPage>();
+    catalog.artistResults = [artist];
+    await show(tester,
+        screen: const MusicScreen(
+          initialQuery: 'Artist',
+          initialSearchType: MusicCatalogSearchType.artists,
+          artistFromSong: true,
+        ));
+    await tester.pump();
+    expect(catalog.artistRequests, [artist.id]);
+    final field = find.byKey(const ValueKey('music-search'));
+    await tester.enterText(field, 'Another artist');
+    overview.complete(const MusicArtistPage(artist: artist, songs: [second]));
+    await tester.pumpAndSettle();
+    expect(find.text('Second song'), findsNothing);
+    expect(tester.widget<TextField>(field).controller!.text, 'Another artist');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(catalog.artistSearches, ['Artist', 'Another artist']);
+    expect(catalog.artistRequests, [artist.id]);
+  });
+
+  testWidgets('retrying a failed name lookup still opens the exact performer',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester,
+        screen: const MusicScreen(
+          initialQuery: 'Artist',
+          initialSearchType: MusicCatalogSearchType.artists,
+          artistFromSong: true,
+        ));
+    catalog.pageRequests.single.response
+        .completeError(TimeoutException('Offline'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Retry'));
+    await tester.pump();
+    expect(catalog.pageRequests, hasLength(2));
+    catalog.pageRequests.last.response
+        .complete(_page(const [MusicCatalogArtistHit(artist)]));
+    await tester.pumpAndSettle();
+    expect(catalog.artistRequests, [artist.id]);
+    expect(find.text('Second song'), findsOneWidget);
+    expect(find.text('View channel'), findsNothing);
+  });
+
   testWidgets('a seeded artist query clears when its session changes',
       (tester) async {
     catalog.paginate = true;
@@ -1812,6 +2253,24 @@ void main() {
     expect(find.text('Second song'), findsOneWidget);
     expect(find.text('First song'), findsNothing);
   });
+
+  for (final draft in ['', 'another artist']) {
+    testWidgets('editing a submitted artist query to "$draft" retires its rows',
+        (tester) async {
+      await show(tester);
+      await tester.tap(find.text('Artists'));
+      await search(tester, 'artist');
+      await tester.pumpAndSettle();
+      expect(find.text('Artist'), findsOneWidget);
+
+      await tester.enterText(find.byKey(const ValueKey('music-search')), draft);
+      await tester.pumpAndSettle();
+      expect(find.text('Artist'), findsNothing);
+      expect(find.text('Search for a song, album, artist, or public playlist.'),
+          findsOneWidget);
+      expect(catalog.artistSearches, ['artist']);
+    });
+  }
 
   testWidgets('clearing a mounted route removes completed results and query',
       (tester) async {
@@ -1962,6 +2421,47 @@ void main() {
     expect(find.text('No results found.'), findsOneWidget);
   });
 
+  for (final findsAlbum in [true, false]) {
+    testWidgets(
+        'Albums tries one filtered page automatically, match=$findsAlbum',
+        (tester) async {
+      catalog.paginate = true;
+      await show(tester, screen: const MusicScreen(embedded: true));
+      final albums = find.widgetWithText(ChoiceChip, 'Albums');
+      await tester.ensureVisible(albums);
+      await tester.tap(albums);
+      await tester.pump();
+      await search(tester, 'artist');
+      catalog.pageRequests.single.response
+          .complete(_page(const [], rawKeys: ['playlists:first']));
+      await tester.pump();
+      final next = catalog.pageRequests.last;
+      expect(next.type, MusicCatalogSearchType.albums);
+      expect(next.page, 2);
+      const hit = MusicCatalogAlbumHit(
+          MusicAlbum(id: 'OLAK5uy_hit', title: 'Real album'));
+      next.response.complete(findsAlbum
+          ? _page(const [hit])
+          : _page(const [], rawKeys: ['playlists:second']));
+      await tester.pumpAndSettle();
+      expect(catalog.pageRequests, hasLength(2));
+      expect(find.text('No results found.'), findsNothing);
+      if (findsAlbum) {
+        expect(find.text('Real album'), findsOneWidget);
+      } else {
+        expect(find.text('No albums on this page.'), findsOneWidget);
+        final more = find.widgetWithText(TextButton, 'Load more');
+        await tester.ensureVisible(more);
+        await tester.tap(more);
+        await tester.pump();
+        expect(catalog.pageRequests.last.page, 3);
+        catalog.pageRequests.last.response.complete(_page(const []));
+        await tester.pumpAndSettle();
+        expect(find.text('No results found.'), findsOneWidget);
+      }
+    });
+  }
+
   testWidgets('historical song album labels do not offer album navigation',
       (tester) async {
     await show(tester);
@@ -1987,6 +2487,52 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Second song'), findsOneWidget);
     expect(find.text('First song'), findsNothing);
+  });
+
+  testWidgets('moving the caret avoids rescanning the Music library',
+      (tester) async {
+    final reads = _LibraryReads();
+    service = reads;
+    final library = MusicLibraryService.forProfile(db, db.profileId);
+    await tester.runAsync(() => library.save(const MusicLibraryEntry(
+        kind: MusicLibraryKind.song,
+        id: 'firstsong01',
+        title: 'Another demo')));
+    await show(tester, screen: const MusicScreen(embedded: true));
+    await tester.tap(find.byKey(const ValueKey('music-search-source-library')));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('music-search'));
+    await search(tester, 'demo');
+    await tester.pumpAndSettle();
+    expect(find.text('Another demo'), findsOneWidget);
+    final before = reads.playlists;
+    expect(before, greaterThan(0));
+    final input = tester.widget<TextField>(field).controller!;
+    for (var offset = 0; offset < 4; offset++) {
+      input.selection = TextSelection.collapsed(offset: offset);
+      await tester.pump();
+    }
+    expect(reads.playlists, before);
+    await tester
+        .state<MusicScreenState>(find.byType(MusicScreen))
+        .refreshSearch();
+    await tester.pumpAndSettle();
+    final refreshed = reads.playlists;
+    expect(refreshed, greaterThan(before));
+    await search(tester, 'another');
+    await tester.pumpAndSettle();
+    expect(reads.playlists, greaterThan(refreshed));
+    await tester.runAsync(() => library.save(const MusicLibraryEntry(
+        kind: MusicLibraryKind.song,
+        id: 'secondsong2',
+        title: 'Another recording')));
+    await tester.pumpAndSettle();
+    expect(find.text('Another recording'), findsOneWidget);
+    app.setGlobalLoading(true);
+    await tester.pumpAndSettle();
+    expect(input.text, isEmpty);
+    expect(find.text('Another recording'), findsNothing);
+    expect(catalog.searches, isEmpty);
   });
 
   testWidgets('unified search restores each source draft and results viewport',
@@ -2682,6 +3228,389 @@ void main() {
   });
 
   testWidgets(
+      'a repeated submission retains the pending first page and preview',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester,
+        screen: const MusicScreen(embedded: true, initialMusicOnly: true));
+    await search(tester, 'verified tracks');
+    final opening = catalog.progressivePageRequests.single;
+    final page = _page(const [MusicCatalogSongHit(first)]);
+    opening.onProgress(page);
+    await tester.pump();
+    await search(tester, ' verified tracks ');
+    expect(catalog.verifiedPageRequests, hasLength(1));
+    expect(opening.cancellation!.isCancelled, isFalse);
+    expect(opening.isCurrent!(), isTrue);
+    expect(find.text(first.title), findsOneWidget);
+    catalog.verifiedPageRequests.single.response.complete(page);
+    await tester.pumpAndSettle();
+
+    await search(tester, 'verified tracks');
+    expect(catalog.verifiedPageRequests.map((request) => request.page), [1, 1]);
+    catalog.verifiedPageRequests.last.response.complete(page);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('Music only can play its first verified row before completion',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester,
+        screen: const MusicScreen(embedded: true, initialMusicOnly: true));
+    await search(tester, 'verified tracks');
+    final firstPage = catalog.verifiedPageRequests.single;
+    final progress = catalog.progressivePageRequests.single;
+    progress.onProgress(_page(const [MusicCatalogSongHit(first)]));
+    await tester.pump();
+    expect(firstPage.response.isCompleted, isFalse);
+    expect(catalog.verifiedPageRequests, hasLength(1));
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+    await tester.tap(find.text(first.title));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(player.calls.single.videos.single.videoId, first.videoId);
+    expect(firstPage.response.isCompleted, isFalse);
+
+    firstPage.response.completeError(
+        InvidiousServiceError('Temporary error', statusCode: 503));
+    await tester.pumpAndSettle();
+    expect(find.text(first.title), findsOneWidget);
+    expect(
+        find.text('Some songs couldn’t be verified. Retry to check the rest.'),
+        findsOneWidget);
+    final retry = find.widgetWithText(TextButton, 'Retry');
+    await tester.ensureVisible(retry);
+    await tester.tap(retry);
+    await tester.pump();
+    expect(catalog.verifiedPageRequests.map((request) => request.page), [1, 1]);
+    catalog.verifiedPageRequests.last.response.complete(
+        _page(const [MusicCatalogSongHit(first), MusicCatalogSongHit(second)]));
+    await tester.pumpAndSettle();
+    expect(find.text(first.title), findsOneWidget);
+    expect(find.text(second.title), findsOneWidget);
+  });
+
+  testWidgets(
+      'Music only keeps verified songs when the remaining requests time out',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester,
+        screen: const MusicScreen(embedded: true, initialMusicOnly: true));
+    await search(tester, 'second');
+    catalog.progressivePageRequests.single
+        .onProgress(_page(const [MusicCatalogSongHit(second)]));
+    await tester.pump();
+    catalog.verifiedPageRequests.single.response
+        .completeError(TimeoutException('details'));
+    await tester.pumpAndSettle();
+    expect(find.text(second.title), findsOneWidget);
+    expect(
+        find.text('Some songs couldn’t be verified. Retry to check the rest.'),
+        findsOneWidget);
+    expect(find.text('Browse offline music'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, 'Retry'), findsOneWidget);
+    expect(
+        find.text('Could not load music. Check your connection and try again.'),
+        findsNothing);
+  });
+
+  testWidgets('a cached search preview expires and live access loss clears it',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester,
+        screen: const MusicScreen(
+            embedded: true, initialSearchType: MusicCatalogSearchType.all));
+    await search(tester, 'catalog');
+    final request = catalog.progressivePageRequests.single;
+    request.onCached!(
+        _page(const [MusicCatalogSongHit(first)]), const Duration(seconds: 2));
+    await tester.pump();
+    expect(find.text(first.title), findsOneWidget);
+    expect(catalog.pageRequests, hasLength(1));
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text(first.title), findsNothing);
+
+    request.onProgress(_page(const [MusicCatalogSongHit(second)]));
+    await tester.pump();
+    expect(find.text(second.title), findsOneWidget);
+    catalog.pageRequests.single.response.completeError(
+        InvidiousServiceError('Access revoked', statusCode: 403));
+    await tester.pumpAndSettle();
+    expect(find.text(second.title), findsNothing);
+    expect(
+        find.ancestor(
+            of: find.text('Retry'),
+            matching:
+                find.byWidgetPredicate((widget) => widget is FilledButton)),
+        findsOneWidget);
+  });
+
+  testWidgets('All search preserves TV focus when a verified artist inserts',
+      (tester) async {
+    holdTvPlayerStartup(tester);
+    catalog.paginate = true;
+    await show(tester,
+        screen: const MusicScreen(
+            embedded: true, initialSearchType: MusicCatalogSearchType.all));
+    await search(tester, 'catalog');
+    final request = catalog.progressivePageRequests.single;
+    request.onProgress(_page(const [MusicCatalogSongHit(first)]));
+    await tester.pump();
+    final song = find.text(first.title);
+    final focus = Focus.of(tester.element(song));
+    focus.requestFocus();
+    await tester.pump();
+    const hits = [MusicCatalogArtistHit(artist), MusicCatalogSongHit(first)];
+    request.onProgress(_page(hits));
+    await tester.pump();
+    expect(Focus.of(tester.element(song)), same(focus));
+    expect(focus.hasPrimaryFocus, isTrue);
+    expect(tester.getTopLeft(find.byKey(ValueKey(hits.first.key))).dy,
+        lessThan(tester.getTopLeft(song).dy));
+    catalog.pageRequests.single.response.complete(_page(hits));
+    await tester.pumpAndSettle();
+    expect(Focus.of(tester.element(song)), same(focus));
+    expect(focus.hasPrimaryFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(player.musicSelectionFeedback.value?.occurrence.entry?.videoId,
+        first.videoId);
+    final tvPlayer =
+        tester.element(find.byType(Scaffold).last).read<PlayerCubit>();
+    expect(tvPlayer, isNot(same(player)));
+    expect(tvPlayer.state.videos.map((song) => song.videoId), [first.videoId]);
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+  });
+
+  testWidgets(
+      'privacy changes erase cached search rows and edits cancel refresh',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester,
+        screen: const MusicScreen(
+            embedded: true, initialSearchType: MusicCatalogSearchType.all));
+    await search(tester, 'old query');
+    final old = catalog.progressivePageRequests.single;
+    final callback = old.onCached!;
+    final cached = _page(const [MusicCatalogSongHit(first)]);
+    callback(cached, const Duration(minutes: 1));
+    await tester.pump();
+    expect(find.text(first.title), findsOneWidget);
+
+    await tester.runAsync(() => db.setMusicHistoryRecordingPaused(true));
+    await tester.pump();
+    expect(find.text(first.title), findsNothing);
+    await tester.runAsync(() => db.setMusicHistoryRecordingPaused(false));
+    callback(cached, const Duration(minutes: 1));
+    await tester.pump();
+    expect(find.text(first.title), findsNothing);
+
+    await search(tester, 'new query');
+    expect(old.cancellation!.isCancelled, isTrue);
+    expect(old.isCurrent!(), isFalse);
+    old.onProgress(cached);
+    catalog.pageRequests.first.response.complete(cached);
+    catalog.pageRequests.last.response
+        .complete(_page(const [MusicCatalogSongHit(second)]));
+    await tester.pumpAndSettle();
+    expect(find.text(first.title), findsNothing);
+    expect(find.text(second.title), findsOneWidget);
+  });
+
+  testWidgets(
+      'a close spelling keeps the original search and verifies actual songs',
+      (tester) async {
+    catalog.paginate = true;
+    const song = MusicTrack(
+        videoId: 'voguetrack1', title: 'VOGUE', artists: ['Don Toliver']);
+    await show(tester, screen: const MusicScreen(embedded: true));
+    await search(tester, 'vouge don tolivr');
+    catalog.pageRequests.single.response.complete(_page(const []));
+    await tester.pump();
+    final suggestions = catalog.suggestionRequests.single;
+    expect(suggestions.query, 'vouge don tolivr');
+    suggestions.response
+        .complete(['vogue don toliver live', 'vogue don toliver']);
+    await tester.pump();
+    final verify = catalog.verifiedPageRequests.single;
+    expect(verify.query, 'vogue don toliver');
+    expect(verify.page, 1);
+    expect(find.text(song.title), findsNothing);
+    verify.response.complete(_page(const [
+      MusicCatalogSongHit(second),
+      MusicCatalogSongHit(song),
+      MusicCatalogSongHit(song),
+    ]));
+    await tester.pumpAndSettle();
+    expect(find.text(song.title), findsOneWidget);
+    expect(find.textContaining('Close matches for'), findsOneWidget);
+    expect(find.text(second.title), findsNothing);
+    expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('music-search')))
+            .controller!
+            .text,
+        'vouge don tolivr');
+    expect(find.widgetWithText(TextButton, 'Load more'), findsNothing);
+    expect(catalog.pageRequests, hasLength(1));
+    expect(player.calls, isEmpty);
+  });
+
+  testWidgets(
+      'spelling results survive a Music only toggle and accept song by artist',
+      (tester) async {
+    catalog.paginate = true;
+    const song = MusicTrack(
+        videoId: 'voguetrack1', title: 'VOGUE', artists: ['Don Toliver']);
+    await show(tester, screen: const MusicScreen(embedded: true));
+    await search(tester, 'vouge by don tolivr');
+    catalog.pageRequests.single.response.complete(_page(const []));
+    await tester.pump();
+    catalog.suggestionRequests.single.response
+        .complete(['vogue by don toliver']);
+    await tester.pump();
+    catalog.verifiedPageRequests.single.response
+        .complete(_page(const [MusicCatalogSongHit(song)]));
+    await tester.pumpAndSettle();
+    expect(find.text(song.title), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilterChip, 'Music only'));
+    await tester.pump();
+    expect(catalog.verifiedPageRequests.last.query, 'vouge by don tolivr');
+    catalog.verifiedPageRequests.last.response.complete(_page(const []));
+    await tester.pump();
+    expect(catalog.suggestionRequests, hasLength(1));
+    expect(catalog.verifiedPageRequests.map((request) => request.query), [
+      'vogue by don toliver',
+      'vouge by don tolivr',
+      'vogue by don toliver'
+    ]);
+    catalog.verifiedPageRequests.last.response
+        .complete(_page(const [MusicCatalogSongHit(song)]));
+    await tester.pumpAndSettle();
+    expect(find.text(song.title), findsOneWidget);
+    expect(find.textContaining('Close matches for'), findsOneWidget);
+  });
+
+  testWidgets('an obsolete spelling lookup respects a server-wide Retry-After',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester, screen: const MusicScreen(embedded: true));
+    await search(tester, 'vouge');
+    catalog.pageRequests.single.response.complete(_page(const []));
+    await tester.pump();
+    final old = catalog.suggestionRequests.single;
+    await tester.enterText(find.byKey(const ValueKey('music-search')), 'first');
+    await tester.pump();
+    expect(old.isCurrent!(), isFalse);
+    old.response.completeError(InvidiousServiceError('Busy',
+        statusCode: 429, retryAfter: const Duration(seconds: 10)));
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(catalog.suggestionRequests, hasLength(1));
+    expect(catalog.verifiedPageRequests, isEmpty);
+  });
+
+  testWidgets(
+      'an empty Music-only search reuses suggestions and cancels stale spelling results',
+      (tester) async {
+    catalog.paginate = true;
+    const song = MusicTrack(
+        videoId: 'voguetrack1', title: 'VOGUE', artists: ['Don Toliver']);
+    await show(tester,
+        screen: const MusicScreen(embedded: true, initialMusicOnly: true));
+    final field = find.byKey(const ValueKey('music-search'));
+    await tester.enterText(field, 'vouge');
+    await tester.pump(const Duration(milliseconds: 500));
+    catalog.suggestionRequests.single.response.complete(['vogue']);
+    await tester.pump();
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pump();
+    catalog.verifiedPageRequests.single.response.complete(_page(const []));
+    await tester.pump();
+    expect(
+        catalog.verifiedPageRequests.map((p) => p.query), ['vouge', 'vogue']);
+    expect(catalog.suggestionRequests, hasLength(1));
+    final old = catalog.verifiedPageRequests.last;
+    final oldTransport = catalog.progressivePageRequests.last.cancellation;
+    await search(tester, 'first song');
+    expect(old.isCurrent!(), isFalse);
+    expect(oldTransport!.isCancelled, isTrue);
+    old.response.complete(_page(const [MusicCatalogSongHit(song)]));
+    catalog.verifiedPageRequests.last.response
+        .complete(_page(const [MusicCatalogSongHit(first)]));
+    await tester.pumpAndSettle();
+    expect(find.text(first.title), findsOneWidget);
+    expect(find.text(song.title), findsNothing);
+    expect(find.textContaining('Close matches for'), findsNothing);
+  });
+
+  testWidgets(
+      'a typo surfaces close catalog songs after exact titles and keeps other results',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester, screen: const MusicScreen(embedded: true));
+    const song = MusicTrack(
+        videoId: 'voguetrack1', title: 'VOGUE', artists: ['Don Toliver']);
+    const exact =
+        MusicTrack(videoId: 'voguetrack2', title: 'Vouge', artists: ['Artist']);
+    await search(tester, 'vouge');
+    catalog.pageRequests.single.response.complete(_page(const [
+      MusicCatalogSongHit(second),
+      MusicCatalogSongHit(song),
+      MusicCatalogSongHit(exact)
+    ]));
+    await tester.pumpAndSettle();
+    double y(String title) => tester.getTopLeft(find.text(title)).dy;
+    expect(y(exact.title), lessThan(y(song.title)));
+    expect(y(song.title), lessThan(y(second.title)));
+    expect(catalog.suggestionRequests, isEmpty);
+    expect(catalog.verifiedPageRequests, isEmpty);
+    expect(player.calls, isEmpty);
+  });
+
+  testWidgets('no unrelated suggestions or repeat search for filtered results',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester, screen: const MusicScreen(embedded: true));
+    await search(tester, 'vouge');
+    catalog.pageRequests.single.response.complete(_page(const []));
+    await tester.pump();
+    catalog.suggestionRequests.single.response.complete(
+        ['vogue live', 'vogue magazine', 'https://example.org/vogue']);
+    await tester.pumpAndSettle();
+    expect(catalog.verifiedPageRequests, isEmpty);
+    expect(find.textContaining('Close matches for'), findsNothing);
+    await search(tester, 'second');
+    catalog.pageRequests.last.response
+        .complete(_page(const [], rawKeys: ['filtered']));
+    await tester.pumpAndSettle();
+    expect(catalog.suggestionRequests, hasLength(1));
+    expect(catalog.verifiedPageRequests, isEmpty);
+  });
+
+  testWidgets(
+      'an unresponsive spelling suggestion does not strand an empty search',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester, screen: const MusicScreen(embedded: true));
+    await search(tester, 'vouge');
+    catalog.pageRequests.single.response.complete(_page(const []));
+    await tester.pump();
+    final suggestions = catalog.suggestionRequests.single;
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    expect(suggestions.transport!.isCancelled, isTrue);
+    expect(suggestions.isCurrent!(), isFalse);
+    suggestions.response.complete(['vogue']);
+    await tester.pumpAndSettle();
+    expect(catalog.verifiedPageRequests, isEmpty);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
+
+  testWidgets(
       'Music only paginates empty results and can return to broad search',
       (tester) async {
     catalog.paginate = true;
@@ -2878,6 +3807,142 @@ void main() {
     expect(loadMore, findsOneWidget);
   });
 
+  for (final change in ['country', 'proxy']) {
+    testWidgets('Online Search clears retired rows on a $change change',
+        (tester) async {
+      catalog.paginate = true;
+      await show(tester, screen: const MusicScreen(embedded: true));
+      const query = 'retained query';
+      await search(tester, query);
+      catalog.pageRequests.single.response
+          .complete(_page(const [MusicCatalogSongHit(first)]));
+      await tester.pumpAndSettle();
+      expect(find.text(first.title), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Load more'));
+      await tester.pump();
+      final oldPage = catalog.pageRequests.last;
+      expect(oldPage.page, 2);
+
+      if (change == 'country') {
+        await tester.runAsync(() => settings.selectCountry('Germany'));
+      } else {
+        final proxy = NetworkProxy.instance;
+        final previous = proxy.config;
+        const channel = MethodChannel('videre/proxy');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(channel, (_) async => null);
+        addTearDown(() async {
+          try {
+            await proxy.apply(previous);
+          } finally {
+            messenger.setMockMethodCallHandler(channel, null);
+          }
+        });
+        await tester.runAsync(
+            () => proxy.apply(SocksProxyConfig(enabled: true, port: 15432)));
+      }
+      await tester.pump();
+      expect(oldPage.isCurrent!(), isFalse);
+      oldPage.response.complete(_page(const [MusicCatalogSongHit(second)]));
+      await tester.pumpAndSettle();
+      expect(find.text(first.title), findsNothing);
+      expect(find.text(second.title), findsNothing);
+      expect(find.widgetWithText(TextButton, 'Load more'), findsNothing);
+      final field = find.byKey(const ValueKey('music-search'));
+      expect(tester.widget<TextField>(field).controller!.text, query);
+      expect(catalog.pageRequests, hasLength(2));
+
+      await search(tester, query);
+      expect(catalog.pageRequests.map((request) => request.page), [1, 2, 1]);
+      catalog.pageRequests.last.response
+          .complete(_page(const [MusicCatalogSongHit(second)]));
+      await tester.pumpAndSettle();
+      expect(find.text(second.title), findsOneWidget);
+    });
+  }
+
+  testWidgets('Online Search retires a pending first page on country change',
+      (tester) async {
+    catalog.paginate = true;
+    await show(tester, screen: const MusicScreen(embedded: true));
+    await search(tester, 'in flight');
+    final pending = catalog.pageRequests.single;
+    final preview = catalog.progressivePageRequests.single;
+    preview.onProgress(_page(const [MusicCatalogSongHit(first)]));
+    await tester.pump();
+    expect(find.text(first.title), findsOneWidget);
+    await tester.runAsync(() => settings.selectCountry('Germany'));
+    await tester.pump();
+    expect(find.text(first.title), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(pending.isCurrent!(), isFalse);
+    expect(preview.cancellation!.isCancelled, isTrue);
+    preview.onProgress(_page(const [MusicCatalogSongHit(second)]));
+    pending.response.completeError(StateError('retired source'));
+    await tester.pumpAndSettle();
+    expect(find.text(second.title), findsNothing);
+    expect(find.text('Retry'), findsNothing);
+    expect(catalog.pageRequests, hasLength(1));
+  });
+
+  testWidgets('Online Search retains its first page across Music sections',
+      (tester) async {
+    catalog.paginate = true;
+    final key = GlobalKey<MusicScreenState>();
+    final active = ValueNotifier(true);
+    addTearDown(active.dispose);
+    await show(tester,
+        screen: ValueListenableBuilder<bool>(
+            valueListenable: active,
+            child: MusicScreen(key: key, embedded: true),
+            builder: (_, visible, child) => Offstage(
+                offstage: !visible,
+                child: TickerMode(enabled: visible, child: child!))));
+    await search(tester, 'pending');
+    key.currentState!.leaveSearch();
+    active.value = false;
+    await tester.pump();
+    catalog.pageRequests.single.response
+        .complete(_page(const [MusicCatalogSongHit(first)]));
+    await tester.pump();
+    active.value = true;
+    await tester.pumpAndSettle();
+    expect(find.text(first.title), findsOneWidget);
+    expect(catalog.pageRequests, hasLength(1));
+
+    await tester.tap(find.widgetWithText(TextButton, 'Load more'));
+    await tester.pump();
+    final append = catalog.pageRequests.last;
+    expect(append.page, 2);
+    key.currentState!.leaveSearch();
+    active.value = false;
+    await tester.pump();
+    expect(append.isCurrent!(), isFalse);
+    append.response.complete(_page(const [MusicCatalogSongHit(second)]));
+    active.value = true;
+    await tester.pumpAndSettle();
+    expect(find.text(first.title), findsOneWidget);
+    expect(find.text(second.title), findsNothing);
+    expect(catalog.pageRequests, hasLength(2));
+  });
+
+  testWidgets('Online Search stops automatic album paging when leaving',
+      (tester) async {
+    catalog.paginate = true;
+    final key = GlobalKey<MusicScreenState>();
+    await show(tester, screen: MusicScreen(key: key, embedded: true));
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Albums'));
+    await search(tester, 'album');
+    final opening = catalog.pageRequests.single;
+    // The section changed before the pager rebuilt its inherited TickerMode.
+    key.currentState!.leaveSearch();
+    opening.response.complete(_page([], rawKeys: ['playlists:unrelated']));
+    await tester.pump();
+    expect(catalog.pageRequests, hasLength(1));
+    expect(find.widgetWithText(TextButton, 'Load more'), findsOneWidget);
+  });
+
   testWidgets('near-end search bounds filtered pages and retains the queue',
       (tester) async {
     catalog.paginate = true;
@@ -2919,11 +3984,14 @@ void main() {
     await tester.pump();
     final next = catalog.pageRequests.last;
     expect(next.page, 5);
+    final lastRow = find.byKey(ValueKey(songs.last.key));
+    final retainedRow = tester.element(lastRow);
     next.response
         .complete(_page([songs.last, const MusicCatalogSongHit(second)]));
     await tester.pumpAndSettle();
     expect(find.text('Second song'), findsOneWidget);
     expect(find.text('Recording 17'), findsOneWidget);
+    expect(tester.element(lastRow), same(retainedRow));
     expect(tester.state<ScrollableState>(scrollable).position, same(position));
     expect(position.pixels, closeTo(offset, 1));
     expect(player.calls.single.videos.map((video) => video.videoId), queued);
@@ -3063,11 +4131,15 @@ void main() {
       final lookup = catalog.playlistOverlapRequests.single;
       expect(lookup.savedIds, [related.id]);
       expect(lookup.isCurrent(), isTrue);
+      lookup.onProgress!(const [related]);
+      await tester.pump();
+      expect(find.text(related.title), findsOneWidget);
 
       await tester.runAsync(
           () => library.remove(MusicLibraryKind.playlist, related.id));
       await tester.pump();
       expect(lookup.isCurrent(), isFalse);
+      lookup.onProgress!(const [related]);
       pending.complete(const [related]);
       await tester.pumpAndSettle();
       expect(find.text(heading), findsNothing);
@@ -3734,24 +4806,33 @@ void main() {
     expect(navigator.canPop(), isFalse);
   });
 
-  void holdTvPlayerStartup(WidgetTester tester) {
+  test('a new TV Watch owner retires retained Music before opening its decoder',
+      () async {
     isTv = true;
-    tester.view.physicalSize = const Size(1280, 720);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    const audioSession = MethodChannel('com.ryanheise.audio_session');
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    final audioConfiguration = Completer<void>();
-    messenger.setMockMethodCallHandler(
-        audioSession, (_) => audioConfiguration.future);
-    addTearDown(() {
-      audioConfiguration.complete();
-      messenger.setMockMethodCallHandler(audioSession, null);
-      isTv = false;
-    });
-  }
+    addTearDown(() => isTv = false);
+    player.retainedOwner = true;
+    player.commitSelection([first.toVideo()], 0);
+    final stopping = Completer<void>();
+    final stopped = Completer<void>();
+    Future<void> stopDecoder() {
+      stopping.complete();
+      return stopped.future;
+    }
+
+    player.addBeforeProfileSwitch(stopDecoder);
+    final watch = PlayerCubit(
+        PlayerState.init([const Video(videoId: 'watch000001')]), settings);
+    try {
+      await stopping.future.timeout(const Duration(seconds: 3));
+      expect(watch.state.currentlyPlaying, isNull);
+    } finally {
+      final closing = watch.close();
+      stopped.complete();
+      player.removeBeforeProfileSwitch(stopDecoder);
+      await closing;
+    }
+    expect(player.isClosed, isFalse);
+  });
 
   testWidgets('one TV Back from a routed song returns to its original page',
       (tester) async {
@@ -4066,6 +5147,25 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+      'typing a search draft keeps the visible public playlist playable',
+      (tester) async {
+    catalog.collection = const MusicCollection(
+        id: 'PLplaylist', title: 'Playlist', tracks: [first, second]);
+    await show(tester, screen: const MusicScreen(playlistId: 'PLplaylist'));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('music-search'));
+    await tester.showKeyboard(field);
+    await tester.pumpAndSettle();
+    await tester.enterText(field, 'another title');
+    await tester.pump();
+    final row = find.byKey(const ValueKey('music-song-0-firstsong01'));
+    expect(row.hitTestable(), findsOneWidget);
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(player.calls.single.videos.first.videoId, first.videoId);
+  });
+
   testWidgets('public playlist Shuffle sends all occurrences to playback',
       (tester) async {
     catalog.collection = const MusicCollection(
@@ -4082,6 +5182,116 @@ void main() {
     expect(player.calls.single.queueTitle, 'Playlist');
     expect(player.calls.single.videos.map((entry) => entry.videoId),
         [first.videoId, second.videoId, first.videoId]);
+  });
+
+  testWidgets('a published chart opens while its Store supplement is pending',
+      (tester) async {
+    final apple = _HeldStoreChart();
+    const primary = Server(id: 'music', url: 'https://music.example');
+    await tester.runAsync(() async {
+      await db.useServer(primary);
+      await const MusicChartPreferences(
+              provider: MusicChartProvider.appleMusic,
+              markets: {MusicChartProvider.appleMusic: 'CA'},
+              genres: {MusicChartProvider.appleMusic: 'pop'})
+          .save(db.forProfile(db.profileId));
+    });
+    app.setServer(primary);
+    await show(tester,
+        screen: Scaffold(
+            body: MusicHomePage(
+                onSearch: () {},
+                onLibrary: () {},
+                chartProviders: MusicChartProviders(providers: [apple]))));
+    final charts = find.byKey(const ValueKey('music-home-filter-charts'));
+    await tester.ensureVisible(charts);
+    await tester.tap(charts);
+    for (var i = 0; i < 10 && apple.requests.isEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(apple.requests, hasLength(1));
+    final open = find.byKey(const ValueKey('music-home-open-chart'));
+    await tester.ensureVisible(open);
+    await tester.tap(open);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(MusicRankedChartPage), findsOneWidget);
+    expect(find.text('Published single'), findsOneWidget);
+    expect(apple.guards.single(), isTrue);
+    apple.requests.single.complete(const [
+      MusicChartEntry(
+          title: 'Store single',
+          artist: 'Artist',
+          rank: 7,
+          id: '101',
+          genres: {'pop'})
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('music-chart-store-section')),
+        findsOneWidget);
+    expect(find.text('Store single'), findsOneWidget);
+
+    // Keep the previous successful Store rows while refreshing this chart
+    // and if the optional feed subsequently fails.
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    final refresh = find.byKey(const ValueKey('music-home-fresh-refresh'));
+    Future<void> refreshStore(int expected) async {
+      await tester.ensureVisible(refresh);
+      await tester.tap(refresh);
+      for (var i = 0; i < 10 && apple.requests.length < expected; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(apple.requests, hasLength(expected));
+    }
+
+    await refreshStore(2);
+    await tester.ensureVisible(open);
+    await tester.tap(open);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Store single'), findsOneWidget);
+    apple.requests.last.completeError(
+        const MusicChartUnavailable(MusicChartFailure.unavailable));
+    await tester.pumpAndSettle();
+    expect(find.text('Store single'), findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await refreshStore(3);
+    final genres = find.byKey(const ValueKey('music-home-filter-genres'));
+    await tester.ensureVisible(genres);
+    await tester.tap(genres);
+    await tester.pump();
+    expect(apple.guards.last(), isFalse);
+    apple.requests.last.complete(const [
+      MusicChartEntry(
+          title: 'Retired row',
+          artist: 'Artist',
+          id: '102',
+          rank: 1,
+          genres: {'pop'})
+    ]);
+    await tester.pump();
+    expect(find.text('Retired row'), findsNothing);
+    await tester.ensureVisible(charts);
+    await tester.tap(charts);
+    for (var i = 0; i < 10 && apple.requests.length < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(apple.requests, hasLength(4));
+    await tester.ensureVisible(open);
+    await tester.tap(open);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('Store single'), findsOneWidget);
+    expect(find.text('Retired row'), findsNothing);
+    apple.requests.last.complete(const []);
+    await tester.pumpAndSettle();
+    expect(find.text('Store single'), findsNothing);
+    // Let the chart's recording lookups observe disposal and cancel.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 
   testWidgets('a full Top 100 opens with tracks visible on a phone',
@@ -4642,6 +5852,17 @@ void main() {
     expect(find.byType(MusicScreen), findsOneWidget);
     expect(find.text('First song'), findsOneWidget);
     expect(find.text('Artist description'), findsNothing);
+    await tester.tap(find.text('Artist'));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => settings.selectCountry('Germany'));
+    await tester.pumpAndSettle();
+    expect(find.text('Artist description'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('music-search'));
+    expect(tester.widget<TextField>(field).controller!.text, 'song');
+    expect(find.text('First song'), findsNothing);
+    expect(catalog.searches, ['song']);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.text('Origin'), findsOneWidget);
@@ -4810,8 +6031,186 @@ void main() {
     expect(catalog.searches, ['songs']);
   });
 
+  for (final filtered in [false, true]) {
+    testWidgets(
+        'a ${filtered ? 'filtered' : 'pending'} Top row retires the previous playback selection',
+        (tester) async {
+      player.retainedOwner = true;
+      player.holdSelections = true;
+      await show(tester,
+          screen: Scaffold(
+              body: Stack(children: [
+            MusicRankedChartRows(
+              entries: const [
+                MusicChartEntry(
+                    id: 'first',
+                    title: 'First song',
+                    artist: 'Artist',
+                    rank: 1),
+                MusicChartEntry(
+                    id: 'next',
+                    title: 'Unmatched song',
+                    artist: 'Artist',
+                    rank: 2),
+              ],
+              catalogRecordings: {
+                'first': first.toVideo(),
+                if (filtered) 'next': second.toVideo().copyWith(filtered: true)
+              },
+              database: db,
+              profileId: db.profileId,
+              chartId: 'chart',
+              title: 'Top',
+              isCurrent: () => true,
+              scrollable: true,
+            ),
+            const Player(600),
+          ])));
+      await tester.tap(find.text('First song'));
+      await tester.pump();
+      final firstCurrent = player.playbackGuards.single!;
+      await tester.tap(find.descendant(
+          of: find.byType(MusicPlayerOpening),
+          matching: find.byTooltip('Back')));
+      await tester.pump();
+      expect(firstCurrent(), isTrue);
+
+      await tester.tap(find.text('Unmatched song'));
+      await tester.pump();
+      if (!filtered) {
+        expect(
+            catalog.verifiedPageRequests.single.response.isCompleted, isFalse);
+        expect(firstCurrent(), isFalse);
+        catalog.verifiedPageRequests.single.response
+            .completeError(InvidiousServiceError('Denied', statusCode: 403));
+      }
+      await tester.pumpAndSettle();
+      final row = find.byKey(const ValueKey('music-ranked-chart-2'));
+      final panel = find.byKey(const ValueKey('music-chart-recovery-2'));
+      expect(find.descendant(of: row, matching: find.text('Unmatched song')),
+          findsOneWidget);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(panel, findsOneWidget);
+      expect(tester.getRect(panel).top,
+          greaterThanOrEqualTo(tester.getRect(row).bottom));
+      expect(
+          find.descendant(
+              of: panel,
+              matching: find.text(filtered
+                  ? 'No matching recording'
+                  : 'Music instance unavailable')),
+          findsOneWidget);
+      expect(
+          find.descendant(
+              of: panel, matching: find.text('Search Music catalog')),
+          filtered ? findsOneWidget : findsNothing);
+      expect(find.descendant(of: panel, matching: find.text('Instances')),
+          filtered ? findsNothing : findsOneWidget);
+      expect(player.musicSelectionFeedback.value, isNull);
+      expect(player.state.currentQueueId, isNull);
+      await tester
+          .tap(find.descendant(of: panel, matching: find.text('Close')));
+      await tester.pumpAndSettle();
+      expect(panel, findsNothing);
+      expect(firstCurrent(), isFalse);
+      player.pendingSelections.single
+          .completeError(StateError('Retired selection'));
+      await tester.pumpAndSettle();
+    });
+  }
+
+  testWidgets('pausing a Top row retires a different held playback selection',
+      (tester) async {
+    player.retainedOwner = true;
+    player.holdSelections = true;
+    player.playingChartRow = (
+      surface: MusicCardSurface.chart,
+      collectionId: 'chart',
+      entryId: '1:current'
+    );
+    player.commitSelection([first.toVideo()], 0, mini: true);
+    await show(tester,
+        screen: Scaffold(
+            body: MusicRankedChartRows(
+          entries: const [
+            MusicChartEntry(
+                id: 'current',
+                title: 'Playing song',
+                artist: 'Artist',
+                rank: 1),
+            MusicChartEntry(
+                id: 'held', title: 'Held song', artist: 'Artist', rank: 2),
+          ],
+          catalogRecordings: {
+            'current': first.toVideo(),
+            'held': second.toVideo()
+          },
+          database: db,
+          profileId: db.profileId,
+          chartId: 'chart',
+          title: 'Top',
+          isCurrent: () => true,
+          scrollable: true,
+        )));
+    await tester.tap(find.text('Held song'));
+    await tester.pump();
+    final current = player.playbackGuards.single!;
+    player.dismissMusicOpeningPlayer();
+    expect(current(), isTrue);
+
+    await tester.tap(find.text('Playing song'));
+    await tester.pump();
+    expect(player.state.mediaCommand?.type, MediaCommandType.pause);
+    expect(current(), isFalse);
+    player.pendingSelections.single
+        .completeError(StateError('Retired selection'));
+    await tester.pumpAndSettle();
+    expect(player.resultSongs, [second.videoId]);
+    expect(player.musicSelectionFeedback.value, isNull);
+    expect(player.state.currentQueueId, first.videoId);
+  });
+
+  testWidgets('a pending Top lookup cannot show an error over a later song',
+      (tester) async {
+    player.retainedOwner = true;
+    player.holdSelections = true;
+    await show(tester,
+        screen: Scaffold(
+            body: MusicRankedChartRows(
+          entries: const [
+            MusicChartEntry(
+                title: 'Held chart song', artist: 'Artist', rank: 1),
+          ],
+          database: db,
+          profileId: db.profileId,
+          chartId: 'chart',
+          title: 'Top',
+          isCurrent: () => true,
+          scrollable: true,
+        )));
+    await tester.tap(find.text('Held chart song'));
+    await tester.pump();
+    final lookup = catalog.verifiedPageRequests.single.response;
+    unawaited(player.selectMusicOccurrence(
+        MusicSelectionOccurrence(
+            source: 'queue', id: second.videoId, title: second.title),
+        (current) =>
+            player.playMusicResultSong(second.toVideo(), isCurrent: current)));
+    await tester.pump();
+    expect(player.resultSongs, [second.videoId]);
+    expect(find.text('Held chart song').hitTestable(), findsOneWidget);
+
+    player.commitSelection([second.toVideo()], 0);
+    lookup.completeError(InvidiousServiceError('Denied', statusCode: 403));
+    player.pendingSelections.single.complete();
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(player.resultSongs, [second.videoId]);
+    expect(player.state.currentQueueId, second.videoId);
+  });
+
   testWidgets(
-      'search taps open Now playing immediately and Back cancels the pending song',
+      'Back dismisses the pending song and a new tap supersedes its playback',
       (tester) async {
     player.holdSelections = true;
     await show(tester,
@@ -4840,11 +6239,13 @@ void main() {
     await tester.pump();
     expect(opening, findsNothing);
     expect(player.musicSelectionFeedback.value, isNull);
+    expect(player.playbackGuards.single?.call(), isTrue);
     await tester.tap(find.text(second.title));
     await tester.pump();
     expect(player.pendingSelections, hasLength(2));
+    expect(player.playbackGuards.first?.call(), isFalse);
     player.pendingSelections.first
-        .completeError(StateError('Cancelled selection'));
+        .completeError(StateError('Superseded selection'));
     await tester.pump();
     expect(find.descendant(of: opening, matching: find.text(second.title)),
         findsOneWidget);
@@ -4876,6 +6277,130 @@ void main() {
     expect(opening, findsNothing);
     expect(player.state.currentQueueId, isNull);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'TV Back through Now Playing and Library search keeps the submitted saved song',
+      (tester) async {
+    isTv = true;
+    addTearDown(() => isTv = false);
+    player.retainedOwner = true;
+    player.holdSelections = true;
+    await tester.runAsync(() => MusicLibraryService.forProfile(db, db.profileId)
+        .save(MusicLibraryEntry.song(first.toVideo())));
+    await show(tester,
+        screen: Builder(
+            builder: (context) => Scaffold(
+                    body: TextButton(
+                  onPressed: () =>
+                      Navigator.of(context).push(MaterialPageRoute<void>(
+                    builder: (source) => Scaffold(
+                        body: MusicLibrarySearchResults(
+                      query: first.title,
+                      active: true,
+                      songSelection: MusicSongSelection<Object>(),
+                      selectionRevision: 0,
+                      changeSelection: (_) {},
+                      isCurrent: () => source.mounted,
+                    )),
+                  )),
+                  child: const Text('Search library'),
+                ))));
+    await tester.tap(find.text('Search library'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(first.title));
+    await tester.pump();
+    expect(player.resultSongs, [first.videoId]);
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text(first.title).hitTestable(), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Search library').hitTestable(), findsOneWidget);
+    expect(player.playbackGuards.single?.call(), isTrue);
+    player.commitSelection(player.calls.single.videos, 0, mini: true);
+    player.pendingSelections.single.complete();
+    await tester.pumpAndSettle();
+    expect(player.state.currentQueueId, first.videoId);
+    expect(find.text('Search library').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets(
+      'a Discover card keeps its submitted occurrence and browsing page after Back',
+      (tester) async {
+    player.retainedOwner = true;
+    player.holdSelections = true;
+    final card = (
+      surface: MusicCardSurface.discovery,
+      collectionId: 'shelf',
+      entryId: second.videoId
+    );
+    final track = second.toVideo();
+    await show(tester,
+        screen: Scaffold(
+            body: Stack(children: [
+          Builder(
+              builder: (context) => FilledButton(
+                  onPressed: () => MusicScreen.openSongFromRow(context,
+                      queue: [first.toVideo(), track],
+                      queueTitle: 'Discover shelf',
+                      startIndex: 1,
+                      occurrence: MusicSelectionOccurrence(
+                          source: card,
+                          id: track.videoId,
+                          title: second.title,
+                          entry: track),
+                      cardOrigin: card),
+                  child: const Text('Pick a song'))),
+          const Player(600),
+        ])));
+    await tester.tap(find.text('Pick a song'));
+    await tester.pump();
+    expect(player.calls.single.videos.single.videoId, track.videoId);
+    expect(player.cardOrigin, card);
+    expect(player.calls.single.queueTitle, 'Discover shelf');
+    final opening = find.byType(MusicPlayerOpening);
+    await tester
+        .tap(find.descendant(of: opening, matching: find.byTooltip('Back')));
+    await tester.pump();
+    expect(player.playbackGuards.single?.call(), isTrue);
+    expect(find.text('Pick a song').hitTestable(), findsOneWidget);
+    player.commitSelection(player.calls.single.videos, 0, mini: true);
+    player.pendingSelections.single.complete();
+    await tester.pump();
+    expect(opening, findsNothing);
+    expect(player.state.currentQueueId, track.videoId);
+    expect(player.shows, 0);
+  });
+
+  testWidgets(
+      'TV Back returns to search while the engine keeps its submitted song',
+      (tester) async {
+    isTv = true;
+    addTearDown(() => isTv = false);
+    player.retainedOwner = true;
+    player.holdSelections = true;
+    await show(tester, screen: const MusicScreen(initialQuery: 'songs'));
+    catalog.responses.single.complete([first, second]);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(first.title));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(player.resultSongs, [first.videoId]);
+    expect(player.pendingSelections.single.isCompleted, isFalse);
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text(second.title).hitTestable(), findsOneWidget);
+    expect(player.playbackGuards.single?.call(), isTrue);
+    player.commitSelection(player.calls.single.videos, 0, mini: true);
+    player.pendingSelections.single.complete();
+    await tester.pumpAndSettle();
+    expect(player.state.currentQueueId, first.videoId);
+    expect(find.text(second.title).hitTestable(), findsOneWidget);
+    expect(player.shows, 0);
+    expect(player.isClosed, isFalse);
   });
 
   testWidgets('search row and overflow Play both play only the chosen result',
@@ -5032,6 +6557,175 @@ void main() {
     expect(player.calls, isEmpty);
   });
 
+  testWidgets('an unlinked song artist opens artist search without playing',
+      (tester) async {
+    const server = Server(url: 'https://instance.example', inUse: true);
+    await tester.runAsync(() => db.upsertServer(server));
+    app.setServer(server);
+    final router = appRouter = _MusicScreenRouter();
+    addTearDown(router.dispose);
+    await show(tester,
+        appShell: MaterialApp.router(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          routerConfig: router.config(),
+        ));
+    await tester.pumpAndSettle();
+    await search(tester, 'recording');
+    catalog.responses.single.complete(const [
+      MusicTrack(
+          videoId: 'recording01', title: 'Recording', artists: ['Name only']),
+      MusicTrack(
+          videoId: 'recording02',
+          title: 'Duet',
+          artists: ['Artist', 'Guest'],
+          artistLinks: [artist]),
+    ]);
+    await tester.pumpAndSettle();
+    for (final name in ['Name only', 'Guest']) {
+      await tester.tap(find.text(name));
+      await tester.pumpAndSettle();
+      expect(catalog.artistSearches.last, name);
+      expect(
+          tester
+              .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Artists'))
+              .selected,
+          isTrue);
+      expect(player.calls, isEmpty);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Recording'), findsOneWidget);
+    }
+    await tester.longPress(find.text('Duet'), kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Select song'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Name only'));
+    await tester.pumpAndSettle();
+    expect(find.text('2 selected'), findsOneWidget);
+    expect(catalog.artistSearches, ['Name only', 'Guest']);
+    expect(player.calls, isEmpty);
+  });
+
+  for (final ambiguous in [false, true]) {
+    testWidgets(
+        'a name-only song credit resolves its artist inside Music (ambiguous: $ambiguous)',
+        (tester) async {
+      const server = Server(url: 'https://instance.example', inUse: true);
+      await tester.runAsync(() => db.upsertServer(server));
+      app.setServer(server);
+      final router = appRouter = _MusicScreenRouter();
+      addTearDown(router.dispose);
+      const topic =
+          MusicArtist(id: 'UC0123456789012345678901', name: 'Artist - Topic');
+      const other = MusicArtist(id: 'UC1234567890123456789012', name: 'Artist');
+      catalog.artistResults = [topic, if (ambiguous) other];
+      catalog.pendingArtist = Completer()
+        ..complete(const MusicArtistPage(
+            artist: topic,
+            topicRecentUploads: [],
+            loadsUploadsSeparately: true));
+      catalog.uploadPages[null] = const MusicArtistUploads(songs: [second]);
+      await show(tester,
+          appShell: MaterialApp.router(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            routerConfig: router.config(),
+          ));
+      await tester.pumpAndSettle();
+      await search(tester, 'recording');
+      catalog.responses.single.complete(const [
+        MusicTrack(
+            videoId: 'recording01', title: 'Recording', artists: ['Artist']),
+      ]);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Artist'));
+      await tester.pumpAndSettle();
+      expect(catalog.artistSearches, ['Artist']);
+      expect(find.text(topic.name), findsNothing);
+      if (ambiguous) {
+        expect(catalog.artistRequests, isEmpty);
+        expect(find.text(other.id), findsOneWidget);
+        await tester.tap(find.text(topic.id));
+        await tester.pumpAndSettle();
+      }
+      expect(catalog.artistRequests, [topic.id]);
+      expect(find.text('View channel'), findsNothing);
+      expect(find.text('Second song'), findsOneWidget);
+      expect(player.calls, isEmpty);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      if (ambiguous) {
+        expect(find.text(other.id), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('Recording'), findsOneWidget);
+    });
+  }
+
+  testWidgets('a song credit opens music even when only its Topic is available',
+      (tester) async {
+    const topic =
+        MusicArtist(id: 'UC0123456789012345678901', name: 'Artist - Topic');
+    final song = MusicTrack(
+        videoId: 'recording01',
+        title: 'Recording',
+        artistCredits: [MusicArtistCredit(name: 'Artist', id: topic.id)]);
+    catalog.pendingArtist = Completer()
+      ..complete(const MusicArtistPage(
+          artist: topic,
+          description: 'Auto-generated channel',
+          topicRecentUploads: [],
+          loadsUploadsSeparately: true));
+    catalog.uploadPages[null] = const MusicArtistUploads(songs: [second]);
+    catalog.releasePages[null] = const MusicArtistReleases(releases: [
+      MusicCollection(id: 'OLAK5uy_release', title: 'Artist album'),
+    ]);
+    await show(tester);
+    await search(tester, 'recording');
+    catalog.responses.single.complete([song]);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(TextButton, 'Artist'));
+    await tester.pumpAndSettle();
+    expect(find.text(topic.name), findsNothing);
+    expect(find.text('Auto-generated channel'), findsNothing);
+    expect(find.byKey(const ValueKey('music-search')), findsNothing);
+    expect(find.byKey(const ValueKey('music-catalog-artist-search')),
+        findsOneWidget);
+    expect(find.text('View channel'), findsNothing);
+    expect(find.text('Artist'), findsWidgets);
+    expect(find.text('Songs'), findsOneWidget);
+    expect(find.text('Second song'), findsOneWidget);
+    expect(find.text('Artist album'), findsOneWidget);
+    expect(player.calls, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('music-play-artist-songs')));
+    await tester.pumpAndSettle();
+    expect(player.calls.single.queueTitle, 'Artist');
+    expect(player.calls.single.videos.single.videoId, second.videoId);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('music-search')), findsOneWidget);
+    expect(find.text('Recording'), findsOneWidget);
+  });
+
+  testWidgets('a plain song credit can load songs without a channel overview',
+      (tester) async {
+    const id = 'UC0123456789012345678901';
+    catalog.pendingArtist = Completer<MusicArtistPage>();
+    catalog.uploadPages[null] = const MusicArtistUploads(songs: [second]);
+    await show(tester,
+        screen: const MusicScreen(
+            artistId: id, artistName: 'Artist', artistFromSong: true));
+    catalog.pendingArtist!.completeError(InvidiousServiceError('Not found',
+        statusCode: 404, errorCode: 'No such channel'));
+    await tester.pumpAndSettle();
+    expect(catalog.artistOverviewRequests, [(id, 'Artist')]);
+    expect(catalog.releaseArtistIds, [id]);
+    expect(find.text('View channel'), findsNothing);
+    expect(find.text('Second song'), findsOneWidget);
+  });
+
   testWidgets(
       'a saved Music Library playlist reopens fast and refreshes its full queue',
       (tester) async {
@@ -5094,10 +6788,13 @@ void main() {
     expect(api.pages, [1, 2]);
     expect(find.text(opening.title!), findsOneWidget);
     expect(find.text(reprise.title!), findsNothing);
+    final repair = find.byKey(const ValueKey('music-saved-playlist-repair'));
+    expect(repair, findsNothing);
 
     pending.complete(playlist.copyWith(videos: [middle, reprise]));
     await tester.pumpAndSettle();
     expect(find.text(reprise.title!), findsOneWidget);
+    expect(repair, findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
     await openSaved();
@@ -5178,6 +6875,53 @@ void main() {
     await tester.pumpAndSettle();
     expect(player.calls.single.videos.map((v) => v.videoId),
         [first.videoId, second.videoId]);
+  });
+
+  testWidgets('public playlist Find follows aliases by credited artist ID',
+      (tester) async {
+    const artist = 'UC1111111111111111111111';
+    const linked = MusicTrack(
+        videoId: 'aliastrack1',
+        title: 'Northern Glass (2019 Remaster)',
+        artistCredits: [MusicArtistCredit(name: 'Iris', id: artist)]);
+    const other = MusicTrack(
+        videoId: 'aliastrack2',
+        title: 'Night (2019 Remaster)',
+        artistCredits: [
+          MusicArtistCredit(name: 'Iris', id: 'UC2222222222222222222222')
+        ]);
+    catalog.collection = const MusicCollection(
+        id: 'PLpublic', title: 'Public playlist', tracks: [other, linked]);
+    final library = MusicLibraryService.forProfile(db, db.profileId);
+    Future<void> alias(String? name) async {
+      await tester.runAsync(() => library.setArtistAlias(
+          MusicArtistIdentity.catalog(artist), name,
+          isCurrent: () => true));
+      await tester.pumpAndSettle();
+    }
+
+    await show(tester, screen: const MusicScreen(playlistId: 'PLpublic'));
+    await alias('Écho Collective');
+    expect(find.text('Écho Collective'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('music-public-playlist-find')));
+    await tester.pumpAndSettle();
+    final query = find.byKey(const ValueKey('music-public-playlist-query'));
+    await tester.enterText(query, 'echo norhtern glsas');
+    await tester.pumpAndSettle();
+    expect(find.text(linked.title), findsOneWidget);
+    expect(find.text(other.title), findsNothing);
+    await tester.enterText(query, 'echo iris remaster');
+    await tester.pumpAndSettle();
+    expect(find.text(linked.title), findsOneWidget);
+    expect(find.text(other.title), findsNothing);
+    await alias(null);
+    expect(find.text(linked.title), findsNothing);
+    await tester.enterText(query, 'iris remaster');
+    await tester.pumpAndSettle();
+    expect(find.text(other.title), findsOneWidget);
+    expect(find.text(linked.title), findsOneWidget);
+    expect(catalog.searches, isEmpty);
+    expect(catalog.playlistRequests, ['PLpublic']);
   });
 
   testWidgets(
@@ -5367,6 +7111,245 @@ void main() {
     expect(catalog.playlistRequests, ['PLpublic', 'PLpublic']);
     expect(catalog.publicPlaylistRequests, catalog.playlistRequests);
   });
+
+  testWidgets(
+      'Play all starts on the first playable page and ignores a retired catalog',
+      (tester) async {
+    const upcoming = MusicTrack(
+        videoId: 'upcoming001', title: 'Upcoming song', isUpcoming: true);
+    final request = catalog.pendingPlaylist = Completer<MusicCollection>();
+    await show(tester,
+        screen:
+            const MusicScreen(playlistId: 'PLpublic', publicPlaylist: true));
+    await tester.pump();
+    catalog.playlistProgress!(const MusicCollection(
+        id: 'PLpublic',
+        title: 'Public playlist',
+        tracks: [upcoming],
+        loadingComplete: false));
+    await tester.pumpAndSettle();
+    final playAll = find.byKey(const ValueKey('music-play-all'));
+    expect(tester.widget<FilledButton>(playAll).onPressed, isNull);
+
+    catalog.playlistProgress!(const MusicCollection(
+        id: 'PLpublic',
+        title: 'Public playlist',
+        tracks: [upcoming, first],
+        loadingComplete: false));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(playAll);
+    await tester.tap(playAll);
+    await tester.pumpAndSettle();
+    final call = player.calls.single;
+    expect(call.startIndex, 1);
+    expect(call.startAt, Duration.zero);
+    expect(call.songTap, isFalse);
+    final loader = player.lastPlaylistLoader!..retain();
+    addTearDown(loader.release);
+    expect(loader.loading, isTrue);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    musicCatalogService = _Catalog();
+    request.complete(const MusicCollection(
+        id: 'PLpublic',
+        title: 'Public playlist',
+        tracks: [upcoming, first, second]));
+    await tester.pumpAndSettle();
+    expect(loader.error, isA<StateError>());
+    expect(loader.videos.map((video) => video.videoId),
+        [upcoming.videoId, first.videoId]);
+    expect(catalog.playlistRequests, ['PLpublic']);
+  });
+
+  testWidgets('Play all keeps the cached chart separate from a new ranking',
+      (tester) async {
+    final request = catalog.pendingPlaylist = Completer<MusicCollection>();
+    await show(tester,
+        screen:
+            const MusicScreen(playlistId: 'PLpublic', publicPlaylist: true));
+    await tester.pump();
+    catalog.playlistProgress!(const MusicCollection(
+        id: 'PLpublic',
+        title: 'Top 100',
+        tracks: [first],
+        loadingComplete: false,
+        isCachedSnapshot: true));
+    await tester.pumpAndSettle();
+    final playAll = find.byKey(const ValueKey('music-play-all'));
+    await tester.ensureVisible(playAll);
+    await tester.tap(playAll);
+    await tester.pumpAndSettle();
+    expect(player.calls.single.videos.single.videoId, first.videoId);
+    expect(player.lastPlaylistLoader, isNull);
+    request.complete(const MusicCollection(
+        id: 'PLpublic', title: 'Top 100', tracks: [second]));
+    await tester.pumpAndSettle();
+    expect(player.calls.single.videos.single.videoId, first.videoId);
+  });
+
+  testWidgets(
+      'Resume waits for the saved occurrence and keeps loading after exit',
+      (tester) async {
+    final reference = PlaylistReference(
+        kind: PlaylistSourceKind.public,
+        playlistId: 'PLpublic',
+        profileId: db.profileId);
+    final saved = assignPlaylistEntryIds(
+        [first.toVideo(), first.toVideo(), second.toVideo()]);
+    await tester.runAsync(() async {
+      await db.saveProgress(Progress(.42, first.videoId,
+          positionSeconds: 42, durationSeconds: 100));
+      await PlaylistProgressService.forProfile(db, db.profileId)
+          .save(reference, saved[1], entries: saved);
+    });
+    final request = catalog.pendingPlaylist = Completer<MusicCollection>();
+    await show(tester, screen: const MusicScreen(playlistId: 'PLpublic'));
+    await tester.pump();
+    // The old successor now appears before the saved duplicate.
+    catalog.playlistProgress!(const MusicCollection(
+        id: 'PLpublic',
+        title: 'Public playlist',
+        tracks: [first, second],
+        loadingComplete: false));
+    await tester.pumpAndSettle();
+    final resume = find.byKey(const ValueKey('music-playlist-resume'));
+    expect(resume, findsNothing);
+    expect(find.textContaining('no longer available'), findsNothing);
+
+    catalog.playlistProgress!(const MusicCollection(
+        id: 'PLpublic',
+        title: 'Public playlist',
+        tracks: [first, second, first],
+        loadingComplete: false));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(resume);
+    await tester.tap(resume);
+    await tester.pumpAndSettle();
+    final call = player.calls.single;
+    expect(call.startIndex, 2);
+    expect(call.startAt, const Duration(seconds: 42));
+    expect(call.videos, hasLength(3));
+    final loader = player.lastPlaylistLoader!..retain();
+    addTearDown(loader.release);
+    expect(loader.loading, isTrue);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    request.complete(const MusicCollection(
+        id: 'PLpublic',
+        title: 'Public playlist',
+        tracks: [first, second, first, second]));
+    await tester.pumpAndSettle();
+    expect(loader.complete, isTrue);
+    expect(loader.videos.take(3).map(playbackQueueId),
+        call.videos.map(playbackQueueId));
+    expect(loader.videos.map(playbackQueueId).toSet(), hasLength(4));
+    expect(catalog.playlistRequests, ['PLpublic']);
+  });
+
+  testWidgets(
+      'partial playlist playback shares browser retry and keeps loading after exit',
+      (tester) async {
+    final request = catalog.pendingPlaylist = Completer<MusicCollection>();
+    final reference = PlaylistReference(
+        kind: PlaylistSourceKind.public,
+        playlistId: 'PLpublic',
+        profileId: db.profileId);
+    await tester.runAsync(() => MusicVisibility.forProfile(db, db.profileId)
+        .setHiddenInPlaylist(reference, second.videoId, true));
+    final navigator = GlobalKey<NavigatorState>();
+    await show(tester,
+        appShell: MaterialApp(
+            navigatorKey: navigator,
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: const Scaffold(body: Text('Origin'))));
+    unawaited(navigator.currentState!.push<void>(MaterialPageRoute(
+        builder: (_) =>
+            const MusicScreen(playlistId: 'PLpublic', publicPlaylist: true))));
+    await tester.pump();
+    const prefix = MusicCollection(
+        id: 'PLpublic',
+        title: 'Public playlist',
+        tracks: [first],
+        loadingComplete: false);
+    catalog.playlistProgress!(prefix);
+    await tester.pumpAndSettle();
+    final scrollable = find
+        .descendant(
+            of: find.byType(ListView).last, matching: find.byType(Scrollable))
+        .first;
+    await tester.scrollUntilVisible(find.text(first.title), 150,
+        scrollable: scrollable);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(first.title).hitTestable().last);
+    await tester.pumpAndSettle();
+
+    final loader = player.lastPlaylistLoader!;
+    loader.retain();
+    addTearDown(loader.release);
+    expect(player.calls.single.videos.map((video) => video.videoId),
+        [first.videoId]);
+    expect(loader.complete, isFalse);
+    expect(catalog.playlistRequests, ['PLpublic']);
+
+    request.completeError(StateError('Page failed'));
+    await tester.pumpAndSettle();
+    expect(loader.error, isA<StateError>());
+    final retry = catalog.pendingPlaylist = Completer<MusicCollection>();
+    final retryButton = find.text('Retry');
+    await tester.ensureVisible(retryButton);
+    await tester.pumpAndSettle();
+    await tester.tap(retryButton);
+    await tester.pumpAndSettle();
+    expect(loader.loading, isTrue);
+
+    navigator.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(find.text('Origin'), findsOneWidget);
+    retry.complete(const MusicCollection(
+        id: 'PLpublic',
+        title: 'Public playlist',
+        tracks: [first, second, first]));
+    await tester.pumpAndSettle();
+    expect(catalog.playlistRequests, ['PLpublic', 'PLpublic']);
+    expect(loader.complete, isTrue);
+    expect(loader.videos.map((video) => video.videoId),
+        [first.videoId, first.videoId]);
+    expect(
+        loader.videos.map((video) => video.queueEntryId).toSet(), hasLength(2));
+    expect(loader.videos.first.queueEntryId,
+        player.calls.single.videos.single.queueEntryId);
+  });
+
+  for (final (kind, error) in [
+    ('gateway authentication', const GatewayAuthenticationRequired()),
+    ('NerdVPN access', const NerdVpnAccessRequired('signInRequired')),
+    ('HTTP 451', InvidiousServiceError('Unavailable', statusCode: 451)),
+    ('invalid scope', InvidiousServiceError('Invalid scope', statusCode: 400)),
+  ]) {
+    testWidgets('public playlist drops loaded rows after $kind denial',
+        (tester) async {
+      final request = catalog.pendingPlaylist = Completer<MusicCollection>();
+      await show(tester,
+          screen:
+              const MusicScreen(playlistId: 'PLpublic', publicPlaylist: true));
+      await tester.pump();
+      catalog.playlistProgress!(const MusicCollection(
+          id: 'PLpublic',
+          title: 'Public playlist',
+          tracks: [first],
+          loadingComplete: false));
+      await tester.pumpAndSettle();
+      expect(find.text(first.title), findsOneWidget);
+
+      request.completeError(error);
+      await tester.pumpAndSettle();
+      expect(find.text(first.title), findsNothing);
+      expect(find.byKey(const ValueKey('music-play-all')), findsNothing);
+      expect(find.text('Retry'), findsOneWidget);
+      expect(player.calls, isEmpty);
+    });
+  }
 
   List<TextBox> biographyLinkBoxes(
     RenderParagraph paragraph,
@@ -5751,6 +7734,7 @@ void main() {
   testWidgets(
       'unavailable Topic uploads offer song search and preserve the profile on Back',
       (tester) async {
+    catalog.paginate = true;
     const topic = MusicArtist(
         id: 'UCONGElgDdV3FXSX-x7gBN4A', name: 'Daniel Rosenfeld - Topic');
     const release = MusicCollection(id: 'OLAK5uy_release', title: 'A release');
@@ -5794,6 +7778,17 @@ void main() {
     next.response.complete(_page(const [MusicCatalogSongHit(first)]));
     await tester.pumpAndSettle();
     expect(find.text(first.title), findsOneWidget);
+    final broaden = find.text('Search all videos for this artist');
+    await tester.ensureVisible(broaden);
+    await tester.tap(broaden);
+    await tester.pump();
+    final broad = catalog.pageRequests.single;
+    expect((broad.query, broad.page), ('Daniel Rosenfeld', 1));
+    expect(tester.widget<FilterChip>(musicOnly).selected, isFalse);
+    broad.response.complete(_page(const [MusicCatalogSongHit(second)]));
+    await tester.pumpAndSettle();
+    expect(find.text(second.title), findsOneWidget);
+    expect(find.text(first.title), findsNothing);
     await tester.pageBack();
     await tester.pumpAndSettle();
     expect(catalog.artistOverviewRequests, [(topic.id, null)]);
@@ -6022,7 +8017,9 @@ void main() {
       (tester) async {
     const album =
         MusicCollection(id: 'OLAK5uy_release', title: 'First release');
-    const single = MusicCollection(id: 'OLAK5uy_single', title: 'Next release');
+    const single = MusicCollection(
+        id: 'OLAK5uy_single', title: 'Next release', tracks: [first]);
+    catalog.collection = single;
     catalog.releasePages[null] =
         const MusicArtistReleases(releases: [album], continuation: 'next');
     catalog.releasePages['next'] =
@@ -6209,6 +8206,37 @@ void main() {
     expect(player.calls, isEmpty);
   });
 
+  testWidgets('artist search keeps the pending first page on repeated submit',
+      (tester) async {
+    await show(tester, screen: const MusicScreen(artistId: 'UCartist'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('music-catalog-artist-search')));
+    await tester.pumpAndSettle();
+    final query = find.byKey(const ValueKey('music-artist-search-query'));
+    final submit = find.byKey(const ValueKey('music-artist-search-submit'));
+    await tester.enterText(query, 'same');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pump();
+    final pending = catalog.artistSongRequests.single;
+    await tester.tap(submit);
+    await tester.pump();
+    expect(catalog.artistSongRequests, hasLength(1));
+    expect(pending.isCurrent!(), isTrue);
+    pending.response.complete(const MusicArtistSongSearchPage(songs: [first]));
+    await tester.pumpAndSettle();
+    expect(find.text(first.title), findsOneWidget);
+
+    await tester.tap(submit);
+    await tester.pump();
+    expect(catalog.artistSongRequests, hasLength(2));
+    final refresh = catalog.artistSongRequests.last;
+    expect((refresh.query, refresh.page), ('same', 1));
+    refresh.response.complete(const MusicArtistSongSearchPage(songs: [second]));
+    await tester.pumpAndSettle();
+    expect(find.text(first.title), findsNothing);
+    expect(find.text(second.title), findsOneWidget);
+  });
+
   testWidgets('artist search cancels stale drafts and has an offline state',
       (tester) async {
     await show(tester, screen: const MusicScreen(artistId: 'UCartist'));
@@ -6333,64 +8361,89 @@ void main() {
     expect(player.calls.single.audio, isTrue);
   });
 
-  testWidgets(
-      'a Music playlist instance choice verifies only the selected occurrence',
-      (tester) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(800, 1100);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
-    const original = Server(url: 'https://playlist.example');
-    const alternate =
-        Server(url: 'https://alternate.example', name: 'Alternate instance');
-    final provisional = WatchVideoSelection.bindProvisionalPlaylistMember(
-        first.toVideo(), original);
-    final source = provisional.watchSource!;
-    const duplicateTitle = 'Repeated song';
-    catalog.collection =
-        MusicCollection(id: 'PLpublic', title: 'Public playlist', tracks: [
-      MusicTrack(
-          videoId: first.videoId, title: first.title, watchSource: source),
-      MusicTrack(
-          videoId: first.videoId, title: duplicateTitle, watchSource: source),
-    ]);
-    final api = _PlaylistTrackVisibility();
-    service = api;
-    app.setServer(original);
-    player.instanceChoices = [alternate];
+  for (final dynamicMix in [false, true]) {
+    testWidgets(
+        'a Music playlist instance choice verifies only the selected occurrence '
+        '(dynamic mix=$dynamicMix)', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(800, 1100);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      const original = Server(url: 'https://playlist.example');
+      const alternate =
+          Server(url: 'https://alternate.example', name: 'Alternate instance');
+      final provisional = WatchVideoSelection.bindProvisionalPlaylistMember(
+          first.toVideo(), original);
+      final source = provisional.watchSource!;
+      const duplicateTitle = 'Repeated song';
+      final playlistId = dynamicMix ? 'RD${first.videoId}' : 'PLpublic';
+      Future<List<Video>> continueMix(String tail,
+              {required bool Function() isCurrent}) async =>
+          [];
+      if (dynamicMix) {
+        await tester.runAsync(() =>
+            MusicLibraryService.forProfile(db, db.profileId).save(
+                MusicLibraryEntry(
+                    kind: MusicLibraryKind.playlist,
+                    id: playlistId,
+                    title: 'Saved mix',
+                    isListed: true)));
+      }
+      catalog.collection = MusicCollection(
+          id: playlistId,
+          title: 'Public playlist',
+          continueMix: dynamicMix ? continueMix : null,
+          tracks: [
+            MusicTrack(
+                videoId: first.videoId,
+                title: first.title,
+                watchSource: source),
+            MusicTrack(
+                videoId: first.videoId,
+                title: duplicateTitle,
+                watchSource: source),
+          ]);
+      final api = _PlaylistTrackVisibility();
+      service = api;
+      app.setServer(original);
+      player.instanceChoices = [alternate];
 
-    await show(tester, screen: const MusicScreen(playlistId: 'PLpublic'));
-    await tester.pumpAndSettle();
-    expect(api.verified, isEmpty);
-    final row = find
-        .ancestor(
-            of: find.text(duplicateTitle), matching: find.byType(ListTile))
-        .first;
-    await tester.ensureVisible(row);
-    await tester.tap(
-        find.descendant(of: row, matching: find.byTooltip('Music actions')));
-    await tester.pumpAndSettle();
-    expect(api.verified, isEmpty);
-    await tester
-        .tap(find.byKey(const ValueKey('music-song-playback-instance')));
-    await tester.pumpAndSettle();
-    expect(api.verified.single.title, duplicateTitle);
-    expect(player.instancePlaylists, isEmpty);
-    await tester
-        .tap(find.byKey(const ValueKey(('playback-instance-choice', 0))));
-    await tester.pumpAndSettle();
+      await show(tester, screen: MusicScreen(playlistId: playlistId));
+      await tester.pumpAndSettle();
+      expect(api.verified, isEmpty);
+      final row = find
+          .ancestor(
+              of: find.text(duplicateTitle), matching: find.byType(ListTile))
+          .first;
+      await tester.ensureVisible(row);
+      await tester.tap(
+          find.descendant(of: row, matching: find.byTooltip('Music actions')));
+      await tester.pumpAndSettle();
+      expect(api.verified, isEmpty);
+      await tester
+          .tap(find.byKey(const ValueKey('music-song-playback-instance')));
+      await tester.pumpAndSettle();
+      expect(api.verified.single.title, duplicateTitle);
+      expect(player.instancePlaylists, isEmpty);
+      await tester
+          .tap(find.byKey(const ValueKey(('playback-instance-choice', 0))));
+      await tester.pumpAndSettle();
 
-    final (entries, choice, playlist, index) = player.instancePlaylists.single;
-    expect(
-        entries.map((entry) => entry.videoId), [first.videoId, first.videoId]);
-    expect(entries.map((entry) => entry.queueEntryId).toSet(), hasLength(2));
-    expect(entries.first.watchSource, source);
-    expect(entries[index].queueEntryId, api.verified.single.queueEntryId);
-    expect(entries[index].canRoutePublicly, isTrue);
-    expect(choice, alternate);
-    expect(playlist.playlistId, 'PLpublic');
-    expect(index, 1);
-  });
+      final (entries, choice, playlist, index) =
+          player.instancePlaylists.single;
+      expect(entries.map((entry) => entry.videoId),
+          [first.videoId, first.videoId]);
+      expect(entries.map((entry) => entry.queueEntryId).toSet(), hasLength(2));
+      expect(entries.first.watchSource, source);
+      expect(entries[index].queueEntryId, api.verified.single.queueEntryId);
+      expect(entries[index].canRoutePublicly, isTrue);
+      expect(choice, alternate);
+      expect(playlist.playlistId, playlistId);
+      expect(index, 1);
+      expect(player.instanceMixContinuation,
+          dynamicMix ? same(continueMix) : isNull);
+    });
+  }
 
   testWidgets('public playlist display sort preserves duplicate queue entries',
       (tester) async {
@@ -6410,12 +8463,12 @@ void main() {
     final locals =
         AppLocalizations.of(tester.element(find.byType(MusicScreen)))!;
     final sort = find.byTooltip(locals.searchSortBy);
-    final settingName =
-        MusicCollectionSortMenu.playlistSettingName(PlaylistReference(
+    final reference = PlaylistReference(
       kind: PlaylistSourceKind.public,
       playlistId: 'PLpublic',
       profileId: db.profileId,
-    ));
+    );
+    final settingName = MusicCollectionSortMenu.playlistSettingName(reference);
     Future<void> choose(String label, String expected) async {
       await tester.tap(sort);
       await tester.pumpAndSettle();
@@ -6471,6 +8524,19 @@ void main() {
     expect(player.calls.single.videos.map((video) => video.videoId),
         [first.videoId, second.videoId, first.videoId, unrelated.videoId]);
     expect(player.calls.single.startIndex, 2);
+
+    final occurrence = player.calls.single.videos[2].queueEntryId;
+    await tester.runAsync(() => MusicVisibility.forProfile(db, db.profileId)
+        .setHiddenInPlaylist(reference, second.videoId, true));
+    await tester.pumpAndSettle();
+    expect(secondRow, findsNothing);
+    await tester.tap(duplicateRow);
+    await tester.pumpAndSettle();
+    final filtered = player.calls.last;
+    expect(filtered.videos.map((video) => video.videoId),
+        [first.videoId, first.videoId, unrelated.videoId]);
+    expect(filtered.startIndex, 1);
+    expect(filtered.videos[1].queueEntryId, occurrence);
   });
 
   testWidgets('late artist detail cannot replace a newer search',
@@ -6615,6 +8681,60 @@ void main() {
     expect(tester.testTextInput.isVisible, isFalse);
   });
 
+  testWidgets('TV playback recovery fits short screens with large text',
+      (tester) async {
+    isTv = true;
+    addTearDown(() => isTv = false);
+    tester.view.physicalSize = const Size(568, 230);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    player.retainedOwner = true;
+    await player.onProgress(Duration.zero,
+        event: const MediaEvent(
+            state: MediaState.error,
+            value: PlaybackFailureReason.separateMediaHost));
+    await show(tester, screen: const Text('Song'));
+    unawaited(MusicScreen.playResultSong(
+        tester.element(find.text('Song')), first.toVideo()));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.text('Retry').hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    final instances = find.text('Instances');
+    expect(Focus.of(tester.element(instances)).hasPrimaryFocus, isTrue);
+    expect(instances.hitTestable(), findsOneWidget);
+
+    player.musicSelectionFeedback.value = MusicSelectionStatus(
+        MusicSelectionOccurrence(
+            source: player,
+            id: first.videoId,
+            title: first.title,
+            entry: first.toVideo()),
+        failed: true,
+        failure: RecordingPlaybackFailure(
+            error: PlaybackFailureReason.separateMediaHost,
+            instance: app.state.server,
+            reason: PlaybackFailureReason.separateMediaHost,
+            stage: RecordingFailureStage.audio));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final retry = find.text('Retry');
+    expect(Focus.of(tester.element(retry)).hasPrimaryFocus, isTrue);
+    expect(retry.hitTestable(), findsOneWidget);
+    final details = find.text('Details');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(Focus.of(tester.element(details)).hasPrimaryFocus, isTrue);
+    expect(details.hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(find.text('Close'), findsOneWidget);
+  });
+
   testWidgets(
       'TV local resume shows progress, then retries a failed folder scan',
       (tester) async {
@@ -6746,6 +8866,72 @@ void main() {
     expect(player.resumes, 1);
     expect(player.resumedFromMusic, isTrue);
     expect(player.calls, isEmpty);
+  });
+
+  for (final television in [false, true]) {
+    testWidgets(
+        '${television ? 'TV Music' : 'Watch with retained Music Search'} progress skips saved queue reads',
+        (tester) async {
+      if (television) {
+        isTv = true;
+        addTearDown(() => isTv = false);
+        player.retainedOwner = true;
+        player.holdSelections = true;
+        await show(tester, screen: const MusicScreen(initialQuery: 'songs'));
+        catalog.responses.single.complete([first, second]);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(first.title));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        player.commitSelection(player.calls.single.videos, 0);
+        player.pendingSelections.single.complete();
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
+        expect(player.state.currentQueueId, first.videoId);
+        expect(find.text(second.title).hitTestable(), findsNothing);
+      } else {
+        await tester.runAsync(() async {
+          await player.close();
+          const video = Video(videoId: 'watchclip01');
+          player = _Player(
+              PlayerState.init([video]).copyWith(
+                  currentlyPlaying: video, isAudio: false, isHidden: false),
+              settings);
+        });
+        await show(tester,
+            screen: const TickerMode(
+                enabled: false, child: MusicScreen(embedded: true)));
+      }
+      player.savedSessionReads = 0;
+      for (var second = 1; second <= 3; second++) {
+        await player.onProgress(Duration(seconds: second));
+        await tester.pump();
+      }
+      expect(player.state.position, const Duration(seconds: 3));
+      final reads = player.savedSessionReads;
+      if (television) {
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+      }
+      expect(reads, 0);
+    });
+  }
+
+  testWidgets('retained Music Search keeps Now playing across progress updates',
+      (tester) async {
+    player.commitSelection([first.toVideo()], 0, mini: true);
+    await show(tester,
+        screen: const TickerMode(
+            enabled: false, child: MusicScreen(embedded: true)));
+    final action = find.byKey(const ValueKey('music-now-playing'));
+    final buttons = Set<Widget>.identity()..add(tester.widget(action));
+    for (var second = 1; second <= 3; second++) {
+      await player.onProgress(Duration(seconds: second));
+      await tester.pump();
+      buttons.add(tester.widget(action));
+    }
+    expect(player.state.position, const Duration(seconds: 3));
+    expect(buttons, hasLength(1));
   });
 
   testWidgets('active music opens now playing without resetting position',

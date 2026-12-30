@@ -6,6 +6,7 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/playlists/models/playlist.dart';
 import 'package:clipious/playlists/states/playlist_list.dart';
 import 'package:clipious/utils/models/paginated_list.dart';
+import 'package:clipious/utils/states/item_list.dart';
 import 'package:clipious/utils/states/paginated_list_view.dart';
 import 'package:clipious/utils/views/components/paginated_list_view.dart';
 import 'package:clipious/utils/views/tv/components/tv_horizontal_paginated_list.dart';
@@ -139,6 +140,30 @@ void main() {
     await list.getMoreItems();
     expect(requested, [null, null, 'next']);
     expect(list.getHasMore(), isFalse);
+  });
+
+  test(
+      'channel pagination stops repeated cursors after retries and resets on refresh',
+      () async {
+    final requests = <String?>[];
+    var fail = true;
+    final list = ContinuationList<Video>((cursor) async {
+      requests.add(cursor);
+      if (cursor == 'B' && fail) {
+        fail = false;
+        throw StateError('Offline');
+      }
+      return VideosWithContinuation([], cursor == 'A' ? 'B' : 'A');
+    });
+    await list.getItems();
+    await list.getMoreItems();
+    await expectLater(list.getMoreItems(), throwsStateError);
+    expect(list.continuation, 'B');
+    await list.getMoreItems();
+    expect(list.getHasMore(), isFalse);
+    await list.refresh();
+    expect(list.continuation, 'A');
+    expect(requests, [null, 'A', 'B', 'B', null]);
   });
 
   test('playlist pagination appends without mutating prior state', () async {
@@ -404,6 +429,101 @@ void main() {
       expect(items.requests, hasLength(1));
     });
   }
+
+  for (final reverse in [true, false]) {
+    testWidgets(
+        reverse
+            ? 'scrolling away cancels pending pagination across list types'
+            : 'continuous scrolling near the end starts one page without waiting for a stop',
+        (tester) async {
+      final videos = _DeferredList<int>();
+      final items = _DeferredList<int>();
+      final playlists = _DeferredList<Playlist>();
+      final video = ItemListCubit<int>(ItemListState(itemList: videos));
+      final generic = PaginatedListCubit<int>(
+          PaginatedListViewController.init(paginatedList: items));
+      final playlist =
+          PlaylistListCubit(PlaylistListState(paginatedList: playlists));
+      addTearDown(video.close);
+      addTearDown(generic.close);
+      addTearDown(playlist.close);
+      videos.requests.single.complete([1]);
+      items.requests.single.complete([1]);
+      playlists.requests.single.complete([_first]);
+      final controllers = [
+        video.scrollController,
+        generic.scrollController,
+        playlist.scrollController
+      ];
+      await tester.pumpWidget(_scrollViews(controllers));
+      if (reverse) {
+        for (final controller in controllers) {
+          controller.jumpTo(controller.position.maxScrollExtent);
+          controller.jumpTo(0);
+        }
+        await tester.pump(const Duration(milliseconds: 501));
+      } else {
+        for (var step = 0; step < 8; step++) {
+          for (final controller in controllers) {
+            controller.jumpTo(
+                controller.position.maxScrollExtent * (0.92 + step * 0.01));
+          }
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
+      expect([
+        videos.requests.length,
+        items.requests.length,
+        playlists.requests.length
+      ], everyElement(reverse ? 1 : 2));
+    });
+  }
+
+  testWidgets('scrolling after a failed refresh preserves replacement retry',
+      (tester) async {
+    final list = _DeferredList<int>();
+    final cubit = ItemListCubit<int>(ItemListState(itemList: list));
+    addTearDown(cubit.close);
+    list.requests.single.complete([1]);
+    final controller = cubit.scrollController;
+    await tester.pumpWidget(_scrollViews([controller]));
+    final refresh = cubit.refreshItems();
+    await tester.pump();
+    list.requests.last.completeError(StateError('offline'));
+    await refresh;
+    controller.jumpTo(controller.position.maxScrollExtent);
+    await tester.pump(const Duration(milliseconds: 501));
+    expect(list.requests, hasLength(2));
+    expect(cubit.state.error, ItemListErrors.couldNotFetchItems);
+    final retry = cubit.retryItems();
+    list.requests.last.complete([2]);
+    await retry;
+    expect(cubit.state.items, [2]);
+    expect(cubit.state.error, ItemListErrors.none);
+  });
+
+  testWidgets('scrolling after a failed page waits for explicit retry',
+      (tester) async {
+    final list = _DeferredList<int>();
+    final cubit = PaginatedListCubit<int>(
+        PaginatedListViewController.init(paginatedList: list));
+    addTearDown(cubit.close);
+    list.requests.single.complete([1]);
+    final controller = cubit.scrollController;
+    await tester.pumpWidget(_scrollViews([controller]));
+    final more = cubit.getMoreItems();
+    list.requests.last.completeError(StateError('offline'));
+    await more;
+    controller.jumpTo(controller.position.maxScrollExtent);
+    await tester.pump(const Duration(milliseconds: 251));
+    expect(list.requests, hasLength(2));
+    expect(cubit.state.hasError, isTrue);
+    final retry = cubit.retry();
+    list.requests.last.complete([2]);
+    await retry;
+    expect(cubit.state.items, [1, 2]);
+    expect(cubit.state.hasError, isFalse);
+  });
 
   testWidgets('playlist lists independently load after passing 90 percent',
       (tester) async {

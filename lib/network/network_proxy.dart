@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 import 'package:logging/logging.dart';
 
+import '../downloads/services/download_stop_pending.dart';
 import '../globals.dart';
 import '../settings/models/db/settings.dart';
 import 'reloadable_http_client.dart';
@@ -29,14 +30,24 @@ class NetworkProxy {
   final bool _useNative;
   final MethodChannel _channel;
   final _beforeApply = <Future<void> Function()>{};
+  final _changes = ValueNotifier<int>(0);
+  final _stopping = <Future<void> Function(), Future<void>>{};
   SocksProxyConfig _config = SocksProxyConfig();
   bool _changing = false;
   int _revision = 0;
   bool _initialized = false;
+  bool _nativePolicyLoaded = false;
   Object? _blocked;
 
   SocksProxyConfig get config => _config;
-  bool get isChanging => _changing;
+  bool get isChanging => _changing || _blocked is DownloadStopPending;
+  bool get nativePolicyReady =>
+      _nativePolicyLoaded && !_changing && _blocked == null;
+  bool get directConnectionReady =>
+      _initialized &&
+      !_config.enabled &&
+      (_useNative ? nativePolicyReady : !_changing && _blocked == null);
+  ValueListenable<int> get changes => _changes;
 
   /// Advances even when a settings change returns to a previous configuration.
   int get revision => _revision;
@@ -47,6 +58,7 @@ class NetworkProxy {
       _beforeApply.remove(listener);
 
   Future<void> initialize({String? saved, bool configureNative = true}) async {
+    _nativePolicyLoaded = false;
     _revision++;
     try {
       if (configureNative && _useNative) {
@@ -58,6 +70,7 @@ class NetworkProxy {
           throw StateError('Native proxy configuration is unavailable.');
         }
         _config = SocksProxyConfig.fromJson(native);
+        _nativePolicyLoaded = true;
       } else {
         final value =
             saved ?? db.getSettings(networkSocksProxySettingName)?.value;
@@ -108,17 +121,26 @@ class NetworkProxy {
     }
     _changing = true;
     _revision++;
+    _changes.value++;
     var phase = 'stopping playback and downloads';
     ReloadableHttpClient.resetAll();
     try {
       // Start every cancellation before waiting for native teardown. A slow
       // audio disposal must not delay cancellation of an interrupted download.
-      await Future.wait([
-        for (final listener in List.of(_beforeApply)) Future.sync(listener),
-      ]);
+      for (final listener in List.of(_beforeApply)) {
+        _stopping.putIfAbsent(
+            listener,
+            () => Future<void>.sync(listener).whenComplete(() {
+                  _stopping.remove(listener);
+                }));
+      }
+      // A consumer can leave the screen while its native writer is stopping.
+      // Keep joining that writer on retry, even after its listener is removed.
+      await DownloadStopPending.wait(Future.wait(_stopping.values.toList()));
       phase = 'saving the connection policy';
       if (_useNative) {
         await _channel.invokeMethod<void>('configure', config.toJson());
+        _nativePolicyLoaded = true;
       } else {
         // Android's atomic native preferences are authoritative for playback,
         // workers and startup. A second DB write could fail after native policy
@@ -131,6 +153,7 @@ class NetworkProxy {
       _initialized = true;
     } catch (error, stack) {
       _blocked = error;
+      if (error is DownloadStopPending) rethrow;
       // Record the failing phase and stack without URLs, headers or settings.
       Logger('NetworkProxy').severe(
           'Proxy change failed while $phase (${error.runtimeType}).\n$stack');
@@ -138,6 +161,7 @@ class NetworkProxy {
     } finally {
       _changing = false;
       ReloadableHttpClient.resetAll();
+      _changes.value++;
     }
   }
 

@@ -34,9 +34,16 @@ class PlaybackCacheIdentityTest {
         val owner = identity.owner
         val rendition = PlaybackCacheIdentity.digest(checkNotNull(identity.persistentRepresentation(media)))
         val prefix = "p:${owner.profileKey}:${owner.scope(identity.contentId)}"
-        val previous = listOf("$prefix:r4:$rendition", "$prefix:r3:$rendition", "$prefix:r2:$rendition", "$prefix:$rendition")
+        val previous = listOf("$prefix:r5:$rendition", "$prefix:r4:$rendition", "$prefix:r3:$rendition",
+            "$prefix:r2:$rendition", "$prefix:$rendition")
         val selected = values() + mapOf("rendition" to rendition)
         val streamed = checkNotNull(identity.key(media))
+        assertEquals(
+            "p:104c4491498717b382d124bbe81ae4e87648fbab08ecba7e24135ead5fc97554:" +
+                "b801a70ab37bdc511982aba315963283921cefc3511545064d6a1ffba00fa321:r6:" +
+                "46ef0a7290b4f72ab06855b052445154f3c576d08fe6116c7ff84a09191ac080",
+            streamed,
+        )
         assertFalse(streamed in previous)
         assertEquals(listOf(streamed) + previous, CachedMusicSelection.parse(selected).cacheKeys)
         assertEquals(listOf(streamed), CachedMusicSelection.parse(selected + ("currentRangesOnly" to true)).cacheKeys)

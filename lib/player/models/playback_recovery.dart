@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart' show PlayerException;
 
 import '../../l10n/generated/app_localizations.dart';
@@ -5,23 +6,18 @@ import '../../music/models/music_alternate_upload.dart';
 import '../../music/services/cached_music.dart';
 import '../../network/gateway_session_bridge.dart';
 import '../../network/nerdvpn_access.dart';
+import '../../network/origin_scoped_http_client.dart'
+    show InstanceRedirectRefused;
 import '../../settings/models/db/server.dart';
 import '../../settings/models/errors/invidious_service_error.dart';
 import '../../videos/models/video.dart';
 import 'backend_playback.dart';
 import 'local_music_playback.dart';
 import 'media_event.dart';
+import 'music_startup_budget.dart';
 
-/// Invidious also returns 404 for missing endpoints. Only its structured
-/// recording-specific response establishes that this upload is unavailable.
 bool isUnavailableMusicVideo(Object error) =>
-    error is InvidiousServiceError &&
-    (error.statusCode == 404 || error.statusCode == 410) &&
-    error.errorCode == 'Video unavailable' &&
-    !error.responseWasHtml &&
-    !error.isGatewayAccessFailure &&
-    !error.retryAfterIsInvalid &&
-    error.retryAfter == null;
+    error is InvidiousServiceError && error.isUnavailableMusicRecording;
 
 bool isPrivateRecordingPlaceholder(Object? error) =>
     error is PrivateRecordingPlaceholder;
@@ -42,6 +38,16 @@ bool canOfferRecordingBackupFor(Object error) =>
     (error.responseWasHtml ||
         const {null, '', 'not found', '404', '404 not found'}
             .contains(error.errorCode?.trim().toLowerCase()));
+
+bool hasWatchStreams(Video source, {required bool audio}) =>
+    source.formatStreams?.any((stream) => !stream.isLegacyHd720) == true ||
+    (!audio || !kIsWeb && defaultTargetPlatform == TargetPlatform.android) &&
+        (source.dashUrl?.trim().isNotEmpty == true ||
+            source.hlsUrl?.trim().isNotEmpty == true) ||
+    audio &&
+        source.adaptiveFormats?.any((format) =>
+                format.type.trim().toLowerCase().startsWith('audio/')) ==
+            true;
 
 bool isKnownPublicRecording(Video video) =>
     video.canRoutePublicly &&
@@ -73,6 +79,27 @@ bool isMissingMusicPlaybackSource(Object error) =>
         !error.backendRetryable &&
         !error.mediaOriginBlocked &&
         !error.hasInstanceCooldown;
+
+/// A refused or interrupted stream from a recent metadata handoff can
+/// become playable after a fresh lookup of the same ID on the same route.
+/// The refresh creates a new source token, so this path cannot repeat.
+bool shouldRefreshPreparedMusic(Video failed, Object cause) {
+  final route = failed.playbackConnection ?? failed.backendPlayback;
+  return failed.playbackSourceId is PreparedMusicSource &&
+      isKnownPublicRecording(failed) &&
+      failed.musicMetadata != null &&
+      route != null &&
+      !route.isInstanceFallback &&
+      !route.manualSelection &&
+      route.activityRoute?.isPlaybackChoice != true &&
+      cause is PlayerException &&
+      !cause.hasInstanceCooldown &&
+      cause.retryAfter == null &&
+      !cause.mediaOriginBlocked &&
+      !cause.nadekoMediaRefused &&
+      !cause.renditionUnplayable &&
+      (cause.backendRetryable || cause.uploadUnavailable);
+}
 
 bool _canRecoverMissingMusicRendition(Video? video, Object error) {
   if (!isMissingMusicPlaybackSource(error) ||
@@ -167,6 +194,7 @@ String recordingFailureDetails(
   };
   final status = switch (error) {
     InvidiousServiceError(:final statusCode) => statusCode,
+    PlayerException(:final manifestHttpStatus) => manifestHttpStatus,
     PlaybackFailureReason.nadekoMediaRefused => 403,
     _ => null,
   };
@@ -179,7 +207,7 @@ String recordingFailureDetails(
       l10n.playbackFailurePrivatePlaceholder
     else if (error is InvidiousServiceError && error.responseWasHtml)
       l10n.playbackFailureHtmlResponse
-    else if (error != null && isUnavailableMusicVideo(error))
+    else if (error is InvidiousServiceError && error.isUnavailableRecording)
       l10n.playbackFailureUnavailableResponse,
   ].join('\n');
 }
@@ -200,6 +228,7 @@ class PlaybackRecoveryBudget {
 /// ordinary request timeouts and server failures as recoverable.
 bool isPlaybackMetadataRetryable(Object error) =>
     isBackendRetryable(error) ||
+    error is InstanceRedirectRefused && error.videoEndpointUnavailable ||
     (error is InvidiousServiceError &&
         !error.isGatewayAccessFailure &&
         !error.responseWasHtml &&
@@ -208,6 +237,7 @@ bool isPlaybackMetadataRetryable(Object error) =>
         const {408, 500}.contains(error.statusCode));
 
 bool isPlaybackRefreshRetryable(Object error, {required bool hasAlternate}) =>
+    error is! InstanceRedirectRefused &&
     !(hasAlternate &&
         error is InvidiousServiceError &&
         isUnavailableBackend(error)) &&

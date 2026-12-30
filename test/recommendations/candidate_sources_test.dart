@@ -10,17 +10,20 @@ import 'package:clipious/music/services/music_library_service.dart';
 import 'package:clipious/network/network_proxy.dart';
 import 'package:clipious/playlists/models/playlist.dart';
 import 'package:clipious/recommendations/candidate_sources.dart';
+import 'package:clipious/recommendations/recommendation_service.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
 import 'package:clipious/settings/models/db/video_filter.dart';
 import 'package:clipious/settings/models/errors/invidious_service_error.dart';
+import 'package:clipious/utils/interfaces/db.dart';
 import 'package:clipious/utils/models/image_object.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/db/history_video_cache.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/watch_video_selection.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -39,6 +42,18 @@ Future<void> _savePlaylists(List<Playlist> playlists) =>
     db.saveSetting(SettingsValue(localPlaylistsSetting,
         jsonEncode(playlists.map((playlist) => playlist.toJson()).toList())));
 
+class _CountingService extends Service {
+  _CountingService({required super.httpClient});
+
+  int playlistReads = 0;
+
+  @override
+  List<Playlist> getLocalPlaylists({IDbClient? database}) {
+    playlistReads++;
+    return super.getLocalPlaylists(database: database);
+  }
+}
+
 class _MusicCatalog extends MusicCatalogService {
   int calls = 0;
   String? artist;
@@ -48,7 +63,9 @@ class _MusicCatalog extends MusicCatalogService {
   @override
   Future<List<MusicTrack>> getDiscoverySongs(
       {String? artist,
+      int Function(List<MusicTrack>)? gridSlotsNeeded,
       Set<String> excludeVideoIds = const {},
+      bool includePlaybackWindow = false,
       bool Function()? isCurrent,
       void Function(InvidiousServiceError)? onInstanceFailure,
       void Function(List<MusicTrack>)? onPartialResults}) async {
@@ -86,6 +103,137 @@ void main() {
     await db.close();
   });
 
+  test('saved songs round-trip the uploader through metadata updates',
+      () async {
+    const uploader = 'UCaaaaaaaaaaaaaaaaaaaaaa';
+    const track = MusicTrack(
+        videoId: 'bbbbbbbbbbb',
+        title: 'New Song',
+        artists: ['Neon Paper'],
+        uploaderChannelId: uploader,
+        durationSeconds: 150,
+        isListed: true);
+    final library = MusicLibraryService.forProfile(db, db.profileId);
+    final saved = MusicLibraryEntry.song(track.toVideo());
+    await library.save(saved);
+    await library.setSavedSongTitle(saved.id, 'My title',
+        isCurrent: () => true);
+    await library.save(MusicLibraryEntry(
+        kind: MusicLibraryKind.song, id: saved.id, title: saved.title));
+    final restored =
+        MusicLibraryEntry.tryParse(library.savedSong(saved.id)!.toJson())!;
+    expect(restored.displayTitle, 'My title');
+    expect(restored.toVideo().authorId, uploader);
+    expect(
+        MusicLibraryEntry.tryParse({
+          ...restored.toJson(),
+          'uploaderChannelId': 'https://example.com/artist'
+        })!
+            .toVideo()
+            .authorId,
+        isNull);
+
+    final engine = RecommendationService.forTesting(db,
+        bridge: (_) async => throw MissingPluginException());
+    addTearDown(engine.dispose);
+    await engine.dismissMusicRecommendation(
+        track, RecommendationFeedback.block);
+    expect(
+        engine
+            .eligibleMusic(RecommendationCandidates(db, api: api).localMusic()),
+        isEmpty);
+    expect(requests, isEmpty);
+  });
+
+  test('legacy bookmarks use richer exact history without matching names',
+      () async {
+    const uploader = 'UCaaaaaaaaaaaaaaaaaaaaaa';
+    const sameNameUploader = 'UCbbbbbbbbbbbbbbbbbbbbbb';
+    const track = MusicTrack(
+        videoId: 'bbbbbbbbbbb',
+        title: 'New Song',
+        artists: ['Neon Paper'],
+        uploaderChannelId: uploader,
+        durationSeconds: 150);
+    final library = MusicLibraryService.forProfile(db, db.profileId);
+    await library.save(const MusicLibraryEntry(
+        kind: MusicLibraryKind.song,
+        id: 'bbbbbbbbbbb',
+        title: 'Saved song',
+        subtitle: 'Neon Paper'));
+    await db.recordPlaybackHistory(
+        PlaybackHistoryOrigin.music,
+        HistoryVideoCache(track.videoId, track.title, 'Neon Paper', '',
+            authorId: uploader, musicMetadata: track.musicMetadata)
+          ..created = DateTime.utc(2026, 1, 1));
+    final newer = db.beginMusicListening(track.videoId)!;
+    await newer.record(HistoryVideoCache(
+        track.videoId, 'Recent name', 'Neon Paper', '',
+        musicMetadata: track.musicMetadata)
+      ..created = DateTime.utc(2026, 2, 1));
+    await library.save(const MusicLibraryEntry(
+        kind: MusicLibraryKind.song,
+        id: 'ccccccccccc',
+        title: 'Unidentified song',
+        subtitle: 'Neon Paper'));
+    await library.save(const MusicLibraryEntry(
+        kind: MusicLibraryKind.song,
+        id: 'ddddddddddd',
+        title: 'Same name',
+        subtitle: 'Neon Paper',
+        uploaderChannelId: sameNameUploader));
+    final candidates = RecommendationCandidates(db, api: api);
+    expect(candidates.localMusic(ids: {track.videoId}).single.uploaderChannelId,
+        uploader);
+    expect(candidates.listeningHistory().single.uploaderChannelId, uploader);
+
+    final engine = RecommendationService.forTesting(db,
+        bridge: (_) async => throw MissingPluginException());
+    addTearDown(engine.dispose);
+    await engine.dismissMusicRecommendation(
+        track, RecommendationFeedback.block);
+    expect(
+        engine
+            .eligibleMusic(candidates.localMusic())
+            .map((song) => song.videoId),
+        ['ddddddddddd', 'ccccccccccc']);
+    expect(requests, isEmpty);
+  });
+
+  test('playlist uploader URLs take precedence over exact listening history',
+      () async {
+    const heard = 'UCaaaaaaaaaaaaaaaaaaaaaa';
+    const listed = 'UCbbbbbbbbbbbbbbbbbbbbbb';
+    for (final i in [1, 2]) {
+      await db.recordPlaybackHistory(
+          PlaybackHistoryOrigin.music,
+          HistoryVideoCache(_id(i), 'Blocked listen', 'Artist', '',
+              authorId: '/channel/$heard'));
+    }
+    await db.saveFilter(VideoFilter(value: 'Blocked')..hideFromFeed = true);
+    await _savePlaylists([
+      Playlist(
+          title: 'Music',
+          playlistId: 'local:music',
+          author: '',
+          videoCount: 2,
+          videos: [
+            Video(
+                videoId: _id(1),
+                title: 'Song',
+                authorId: 'invalid',
+                authorUrl: 'https://www.youtube.com/channel/$listed'),
+            Video(videoId: _id(2), title: 'Other', authorId: ''),
+          ]),
+    ]);
+    await MusicLibraryService.forProfile(db, db.profileId)
+        .markLocalPlaylist('local:music');
+    final tracks = RecommendationCandidates(db, api: api)
+        .localMusic(ids: {_id(1), _id(2)});
+    expect(tracks.map((track) => track.uploaderChannelId), [listed, heard]);
+    expect(requests, isEmpty);
+  });
+
   test('local pools keep music separate and never fetch playback metadata',
       () async {
     await db.recordPlaybackHistory(
@@ -110,6 +258,37 @@ void main() {
         candidates.localMusic().map((item) => item.videoId), [_id(3), _id(2)]);
     expect(candidates.localMusic().every((item) => item.playbackVideo == null),
         isTrue);
+    expect(requests, isEmpty);
+  });
+
+  test('empty local selections do not decode playlists', () {
+    final source = _CountingService(httpClient: client);
+    final candidates = RecommendationCandidates(db, api: source);
+    expect(candidates.localMusic(ids: {}), isEmpty);
+    expect(candidates.localVideos(ids: {}), isEmpty);
+    expect(source.playlistReads, 0);
+  });
+
+  test('admitted local songs and videos satisfy limits before playlist reads',
+      () async {
+    final source = _CountingService(httpClient: client);
+    final candidates = RecommendationCandidates(db, api: source);
+    final library = MusicLibraryService.forProfile(db, db.profileId);
+    await library.save(MusicLibraryEntry(
+        kind: MusicLibraryKind.song, id: _id(1), title: 'Saved'));
+    await library.save(MusicLibraryEntry(
+        kind: MusicLibraryKind.song, id: _id(2), title: 'Blocked'));
+    await db.saveFilter(VideoFilter(value: 'Blocked')..hideFromFeed = true);
+    await db.recordPlaybackHistory(PlaybackHistoryOrigin.music,
+        HistoryVideoCache(_id(3), 'Listen', 'Artist', ''));
+    await db.recordPlaybackHistory(PlaybackHistoryOrigin.video,
+        HistoryVideoCache(_id(4), 'Watch', 'Uploader', ''));
+
+    expect(candidates.localMusic(limit: 1).single.videoId, _id(1));
+    expect(candidates.localMusic(ids: {_id(3)}).single.videoId, _id(3));
+    expect(candidates.localVideos(limit: 1).single.videoId, _id(4));
+    expect(candidates.localVideos(ids: {_id(4)}).single.videoId, _id(4));
+    expect(source.playlistReads, 0);
     expect(requests, isEmpty);
   });
 
@@ -247,7 +426,8 @@ void main() {
     ]);
     await MusicLibraryService.forProfile(db, db.profileId)
         .markLocalPlaylist('local:music');
-    final candidates = RecommendationCandidates(db, api: api);
+    final source = _CountingService(httpClient: client);
+    final candidates = RecommendationCandidates(db, api: source);
 
     final videos = candidates.localVideos(limit: 1000);
     expect(videos, hasLength(80));
@@ -258,6 +438,130 @@ void main() {
     expect(
         music.take(3).map((item) => item.videoId), [_id(1), _id(2), _id(110)]);
     expect(music.map((item) => item.videoId).toSet(), hasLength(80));
+    expect(
+        candidates
+            .localVideos(limit: 1, admit: (v) => v.videoId != _id(3))
+            .single
+            .videoId,
+        _id(10));
+    expect(candidates.localMusic(ids: {_id(209), _id(210)}).single.videoId,
+        _id(209));
+    expect(source.playlistReads, 1);
+
+    await _savePlaylists([]);
+    expect(candidates.localVideos(ids: {_id(10)}), isEmpty);
+    expect(candidates.localMusic(ids: {_id(209)}), isEmpty);
+    expect(source.playlistReads, 2);
+    expect(requests, isEmpty);
+  });
+
+  test('Watch sources follow Watch Later membership and Music changes',
+      () async {
+    final candidates = RecommendationCandidates(db, api: api);
+    final account =
+        WatchVideoAccount.fromServer(await db.getCurrentlySelectedServer());
+    final row = Video(videoId: _id(1), title: 'Listed', isListed: true);
+    Video bound() => candidates.bindWatchSources([row]).single;
+
+    expect(bound().canRoutePublicly, isTrue);
+    await api.appendLocalPlaylistEntries(localWatchLaterId, [
+      row.copyWith(isListed: false, watchSource: account),
+      Video(videoId: _id(2), title: 'Unrelated'),
+    ]);
+    expect(bound().watchSource, account);
+    expect(bound().canRoutePublicly, isFalse);
+    expect(db.getLocalHistory(), isEmpty);
+
+    await MusicLibraryService.forProfile(db, db.profileId)
+        .markLocalPlaylist(localWatchLaterId);
+    expect(bound().canRoutePublicly, isTrue);
+    await db.deleteSetting(musicLibrarySettingName);
+    expect(bound().watchSource, account);
+
+    final saved = api.getLocalPlaylists().single.videos.first;
+    expect(
+        await api.removeLocalPlaylistEntry(localWatchLaterId, saved), isTrue);
+    expect(bound().canRoutePublicly, isTrue);
+    expect(requests, isEmpty);
+  });
+
+  test('sparse Watch history keeps fresh ranking metadata', () async {
+    final account =
+        WatchVideoAccount.fromServer(await db.getCurrentlySelectedServer());
+    final row = Video(
+        videoId: _id(1),
+        title: 'Listed',
+        isListed: true,
+        authorId: 'UCaaaaaaaaaaaaaaaaaaaaaa',
+        lengthSeconds: 180,
+        keywords: ['astronomy']);
+    await db.recordPlaybackHistory(
+        PlaybackHistoryOrigin.video,
+        HistoryVideoCache(row.videoId, 'Account title', 'Creator', '')
+          ..rememberPlaybackSource(
+              row.copyWith(isListed: false, watchSource: account),
+              profileId: db.profileId));
+    final bound =
+        RecommendationCandidates(db, api: api).bindWatchSources([row]).single;
+    expect(bound.watchSource, account);
+    expect(bound.title, 'Account title');
+    expect(bound.authorId, row.authorId);
+    expect(bound.lengthSeconds, row.lengthSeconds);
+    expect(bound.keywords, row.keywords);
+    expect(requests, isEmpty);
+  });
+
+  test('private Watch placeholders suppress matching public previews',
+      () async {
+    final row = Video(videoId: _id(1), title: 'Listed', isListed: true);
+    await db.recordPlaybackHistory(PlaybackHistoryOrigin.video,
+        HistoryVideoCache(row.videoId, Video.privatePlaceholderTitle, '', ''));
+    final candidates = RecommendationCandidates(db, api: api);
+    expect(candidates.bindWatchSources([row]), isEmpty);
+    expect(requests, isEmpty);
+  });
+
+  test('a bound Watch event takes precedence over an older saved account',
+      () async {
+    final server = await db.getCurrentlySelectedServer();
+    final account = WatchVideoAccount.fromServer(server);
+    final former =
+        WatchVideoAccount.fromServer(server.copyWith(id: 'previous'));
+    final row = Video(videoId: _id(1), title: 'Public copy', isListed: true);
+    await api.appendLocalPlaylistEntries(localWatchLaterId, [
+      row.copyWith(title: 'Saved', isListed: false, watchSource: former),
+    ]);
+    await db.recordPlaybackHistory(
+        PlaybackHistoryOrigin.video,
+        HistoryVideoCache(row.videoId, 'Watched', 'Channel', '')
+          ..rememberPlaybackSource(
+              row.copyWith(isListed: false, watchSource: account),
+              profileId: db.profileId));
+    final candidates = RecommendationCandidates(db, api: api);
+    for (final item in [
+      candidates.localVideos(ids: {row.videoId}).single,
+      candidates.bindWatchSources([row]).single,
+    ]) {
+      expect(item.watchSource, account);
+      expect(item.title, 'Watched');
+      expect(item.canRoutePublicly, isFalse);
+    }
+    expect(requests, isEmpty);
+  });
+
+  test('private duplicates cannot become local seeds or consume the limit',
+      () async {
+    final hidden = Video(videoId: _id(1), title: 'Listed', isListed: true);
+    final available = Video(videoId: _id(2), title: 'Still available');
+    await api
+        .appendLocalPlaylistEntries(localWatchLaterId, [hidden, available]);
+    await db.recordPlaybackHistory(
+        PlaybackHistoryOrigin.video,
+        HistoryVideoCache(
+            hidden.videoId, Video.privatePlaceholderTitle, '', ''));
+    final candidates = RecommendationCandidates(db, api: api);
+    expect(candidates.localVideos(limit: 1).single.videoId, available.videoId);
+    expect(candidates.localVideos(ids: {hidden.videoId}), isEmpty);
     expect(requests, isEmpty);
   });
 
@@ -398,6 +702,18 @@ void main() {
     expect(requests, isEmpty);
   });
 
+  test('explicit video searches skip the local seed lookup', () async {
+    final source = _CountingService(httpClient: client);
+    final candidates = RecommendationCandidates(db, api: source);
+    await candidates.discoverVideos(query: 'astronomy');
+    expect(requests.single.url.queryParameters['q'], 'astronomy');
+    expect(source.playlistReads, 0);
+
+    await candidates.discoverVideos();
+    expect(source.playlistReads, 1);
+    expect(requests, hasLength(1));
+  });
+
   test('video search makes one bounded unenriched selected-instance request',
       () async {
     respond = (request) async => http.Response(
@@ -440,12 +756,15 @@ void main() {
         }),
         200,
         request: request);
-    final videos = await RecommendationCandidates(db, api: api)
-        .discoverVideos(seed: Video(videoId: _id(1), title: 'Seed'));
+    late Map<String, VideoDiscoverySubject> subjects;
+    final videos = await RecommendationCandidates(db, api: api).discoverVideos(
+        seed: Video(videoId: _id(1), title: 'Seed'),
+        onSubjects: (value) => subjects = value);
 
     expect(requests, hasLength(1));
     expect(requests.single.url.path, '/api/v1/videos/${_id(1)}');
     expect(videos.map((item) => item.videoId), [_id(2)]);
+    expect(subjects, {_id(2): (query: null, relatedSeedId: _id(1))});
     expect(videos.single.dashUrl, isNull);
     expect(videos.single.hlsUrl, isNull);
     expect(videos.single.likeCount, 12);
@@ -583,6 +902,26 @@ void main() {
         ['1', '1', '2', '3', '1']);
   });
 
+  test('topic prefetch preserves the restored For You search page', () async {
+    respond = (request) async {
+      final page = int.parse(request.url.queryParameters['page']!);
+      return http.Response(jsonEncode([_video(page)]), 200, request: request);
+    };
+    final source = RecommendationCandidates(db, api: api);
+    final chip = await source.discoverVideos(queries: ['animation']);
+    expect(chip.single.videoId, _id(1));
+
+    final pages = {'animation': 2};
+    final fresh = await source.discoverVideos(
+        queries: ['animation'],
+        forceRefresh: true,
+        restoredPage: (query) => pages[query],
+        onNextPage: (query, page) => pages[query] = page);
+    expect(fresh.single.videoId, _id(2));
+    expect(pages, {'animation': 3});
+    expect(requests.map((r) => r.url.queryParameters['page']), ['1', '2']);
+  });
+
   test('late topic preparation cannot rewind a refreshed search', () async {
     final started = Completer<void>();
     final slowPage = Completer<void>();
@@ -652,6 +991,103 @@ void main() {
     await provider
         .discoverVideos(queries: ['first interest', 'second interest']);
     expect(requests, hasLength(3), reason: 'reuse in-connection query results');
+  });
+
+  test('visible searches publish independently at most two at a time',
+      () async {
+    final started = <String, Completer<void>>{
+      for (final query in ['first', 'second', 'third']) query: Completer<void>()
+    };
+    final replies = {
+      for (final query in started.keys) query: Completer<void>()
+    };
+    var active = 0;
+    var peak = 0;
+    respond = (request) async {
+      final query = request.url.queryParameters['q']!;
+      active++;
+      if (active > peak) peak = active;
+      started[query]!.complete();
+      await replies[query]!.future;
+      active--;
+      return http.Response(
+          jsonEncode([_video(started.keys.toList().indexOf(query) + 1)]), 200,
+          request: request);
+    };
+    final snapshots = <List<String>>[];
+    final result = RecommendationCandidates(db, api: api).discoverVideos(
+        queries: started.keys.toList(),
+        onPartialResults: (videos) =>
+            snapshots.add(videos.map((video) => video.videoId).toList()));
+    await started['second']!.future;
+    expect(started['third']!.isCompleted, isFalse);
+    replies['second']!.complete();
+    await started['third']!.future;
+    expect(snapshots, [
+      [_id(2)]
+    ]);
+    replies['third']!.complete();
+    replies['first']!.complete();
+    expect(
+        (await result).map((video) => video.videoId), [_id(1), _id(2), _id(3)]);
+    expect(peak, 2);
+  });
+
+  test('overlapping pages fill from unique tails without extra requests',
+      () async {
+    const queries = ['astronomy', 'spaceflight', 'telescopes'];
+    respond = (request) async {
+      final source = queries.indexOf(request.url.queryParameters['q']!);
+      expect(source, isNonNegative);
+      return http.Response(
+          jsonEncode([
+            for (var i = 0; i < 14; i++) _video(i),
+            for (var i = 0; i < 6; i++) _video(14 + 6 * source + i),
+          ]),
+          200,
+          request: request);
+    };
+    final provider = RecommendationCandidates(db, api: api);
+    late Map<String, VideoDiscoverySubject> subjects;
+    final snapshots = <List<String>>[];
+    final result = await provider.discoverVideos(
+        queries: queries,
+        onPartialResults: (videos) =>
+            snapshots.add(videos.map((video) => video.videoId).toList()),
+        onSubjects: (value) => subjects = value);
+    expect(requests.map((r) => r.url.queryParameters['q']),
+        unorderedEquals(queries));
+    expect(requests.every((r) => r.url.queryParameters['page'] == '1'), isTrue);
+    final ids = result.map((v) => v.videoId).toList();
+    expect(ids, unorderedEquals(List.generate(32, _id)));
+    expect(snapshots.map((p) => p.length), [20, 26, 32]);
+    expect(snapshots.every((p) => p.toSet().length == p.length), isTrue);
+    expect(subjects[_id(0)]?.query, queries.first);
+    for (var source = 0; source < queries.length; source++) {
+      expect(subjects[_id(14 + 6 * source)]?.query, queries[source]);
+    }
+    final cached = await provider.discoverVideos(
+        queries: queries, admit: (video) => video.videoId != _id(0));
+    expect(cached.map((v) => v.videoId), ids.where((id) => id != _id(0)));
+    expect(requests, hasLength(3));
+  });
+
+  test('thin pages lend slots to admitted candidates beyond a fixed share',
+      () async {
+    respond = (request) async {
+      final page = switch (request.url.queryParameters['q']) {
+        'long' => [for (var i = 0; i < 60; i++) _video(i)],
+        'short' => [_video(99)],
+        _ => <Map<String, Object?>>[],
+      };
+      return http.Response(jsonEncode(page), 200, request: request);
+    };
+    final videos = await RecommendationCandidates(db, api: api).discoverVideos(
+        queries: ['long', 'short', 'empty'], admit: (v) => v.videoId != _id(0));
+    expect(videos, hasLength(40));
+    expect(videos.map((v) => v.videoId),
+        [_id(1), _id(99), for (var i = 2; i <= 39; i++) _id(i)]);
+    expect(requests, hasLength(3));
   });
 
   test('invalidating discovery prevents pending 429 retry and next query',

@@ -68,6 +68,63 @@ void main() {
     }
   });
 
+  for (final state in [ProcessingState.ready, ProcessingState.buffering]) {
+    test('Music startup uses continuous native evidence in $state', () {
+      final detector = AudioStallDetector();
+      final threshold = state == ProcessingState.ready ? 20000 : 60000;
+      for (var at = 0; at <= threshold + 4000; at += 2000) {
+        final sample = _sample(at,
+            position: 0,
+            processing: state,
+            isPlaying: state == ProcessingState.ready);
+        expect(detector.observe(sample, eligible: true, watchStartup: true),
+            at == threshold);
+        expect(detector.confirmsPlayback(sample), isFalse);
+      }
+    });
+  }
+
+  test('slow initial buffering, focus loss and sampling gaps reset evidence',
+      () {
+    final detector = AudioStallDetector();
+    bool observe(int at, int buffer, {int suppression = 0}) => detector.observe(
+        _sample(at,
+            position: 0,
+            buffer: buffer,
+            suppression: suppression,
+            processing: ProcessingState.buffering,
+            isPlaying: false),
+        eligible: true,
+        watchStartup: true);
+    for (var at = 0; at <= 90000; at += 2000) {
+      expect(observe(at, at ~/ 20), isFalse);
+    }
+    for (var at = 92000; at <= 145000; at += 2000) {
+      expect(observe(at, 4500), isFalse);
+    }
+    expect(observe(146000, 4500, suppression: 1), isFalse);
+    for (var at = 148000; at <= 198000; at += 2000) {
+      expect(observe(at, 4500), isFalse);
+    }
+    for (var at = 210000; at <= 270000; at += 2000) {
+      expect(observe(at, 4500), at == 270000);
+    }
+  });
+
+  test(
+      'READY with a thin initial buffer recovers only after buffer growth stops',
+      () {
+    final detector = AudioStallDetector();
+    for (var at = 0; at <= 144000; at += 2000) {
+      expect(
+          detector.observe(
+              _sample(at, position: 0, buffer: at >= 84000 ? 840 : at ~/ 100),
+              eligible: true,
+              watchStartup: true),
+          at == 144000);
+    }
+  });
+
   test('requires 250 milliseconds of cumulative native progress', () {
     final detector = AudioStallDetector();
     for (var index = 0; index < 5; index++) {
@@ -123,6 +180,56 @@ void main() {
                   processing: ProcessingState.buffering, isPlaying: false),
               eligible: true),
           at == 64000);
+    }
+  });
+
+  test('an established Music stall tolerates negligible buffer movements', () {
+    final detector = AudioStallDetector();
+    _arm(detector);
+    for (var at = 4000; at <= 26000; at += 2000) {
+      expect(
+          detector.observe(
+              _sample(at,
+                  buffer: 15000 + at ~/ 200,
+                  processing: ProcessingState.buffering,
+                  isPlaying: false),
+              eligible: true,
+              watchMusic: true,
+              fastMusicRecovery: true),
+          at == 24000);
+    }
+  });
+
+  test('material Music buffer gains preserve slow streaming', () {
+    final detector = AudioStallDetector();
+    _arm(detector);
+    for (var at = 4000; at <= 80000; at += 2000) {
+      expect(
+          detector.observe(
+              _sample(at,
+                  buffer: 15000 + at ~/ 50,
+                  processing: ProcessingState.buffering,
+                  isPlaying: false),
+              eligible: true,
+              watchMusic: true,
+              fastMusicRecovery: true),
+          isFalse);
+    }
+  });
+
+  test('the faster Music window requires established playback', () {
+    final detector = AudioStallDetector();
+    for (var at = 0; at <= 62000; at += 2000) {
+      expect(
+          detector.observe(
+              _sample(at,
+                  position: 0,
+                  processing: ProcessingState.buffering,
+                  isPlaying: false),
+              eligible: true,
+              watchMusic: true,
+              fastMusicRecovery: true),
+          at == 60000);
     }
   });
 
@@ -194,6 +301,50 @@ void main() {
                   processing: ProcessingState.buffering,
                   isPlaying: false),
               eligible: true),
+          isFalse);
+    }
+  });
+
+  for (final (name, position, buffer, duration, processing, isPlaying) in [
+    ('thin buffer', 10250, 11000, 120000, ProcessingState.ready, true),
+    ('decoder waiting', 10250, 15000, 120000, ProcessingState.ready, false),
+    ('last seconds', 10250, 12200, 12250, ProcessingState.buffering, false),
+  ]) {
+    test('detects an established Music stall with $name', () {
+      final detector = AudioStallDetector();
+      _arm(detector);
+      for (var at = 4000; at <= 68000; at += 2000) {
+        expect(
+            detector.observe(
+                _sample(at,
+                    position: position,
+                    buffer: buffer,
+                    duration: duration,
+                    processing: processing,
+                    isPlaying: isPlaying),
+                eligible: true,
+                watchMusic: true),
+            at == 64000);
+      }
+    });
+  }
+
+  test('normal Music completion wins in the last seconds', () {
+    final detector = AudioStallDetector();
+    _arm(detector);
+    for (var at = 4000; at <= 84000; at += 2000) {
+      expect(
+          detector.observe(
+              _sample(at,
+                  position: at < 60000 ? 10250 : 12250,
+                  buffer: 12250,
+                  duration: 12250,
+                  processing: at < 60000
+                      ? ProcessingState.buffering
+                      : ProcessingState.completed,
+                  isPlaying: false),
+              eligible: true,
+              watchMusic: true),
           isFalse);
     }
   });

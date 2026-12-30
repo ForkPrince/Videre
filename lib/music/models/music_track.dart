@@ -1,4 +1,5 @@
 import 'package:clipious/music/models/music_artist.dart';
+import 'package:clipious/music/models/music_version_origin.dart';
 import 'package:clipious/music/models/song_artwork.dart';
 import 'package:clipious/utils/models/image_object.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
@@ -32,8 +33,30 @@ class MusicTrack {
   final List<ImageObject> thumbnails;
   final List<ImageObject> videoThumbnails;
   final bool isArtTrack;
+
+  /// Chart-only evidence from a verified publisher and live details.
+  final bool verifiedRecordingPublisher;
+
+  /// Full details advertised an admitted audio source for this chart lookup.
+  /// This is not evidence that the player has opened it.
+  final bool hasChartAudioSource;
+
+  /// Current genre metadata from a validated playlist or a full recording
+  /// with an admitted audio source. Confers no playback or portability proof.
+  final bool isGenreListing;
+
+  /// A public Discover listing, without independent recording details.
+  final bool discoveryPreview;
   final bool? isListed;
+  final bool? isUpcoming;
+  final int? premiereTimestamp;
+  final bool? liveNow;
+  final bool? paid;
+  final bool? premium;
+  final bool filtered;
+  final bool filterHide;
   final WatchVideoAccount? watchSource;
+  final MusicVersionOrigin? versionOrigin;
 
   List<ImageObject> get displayThumbnails =>
       displaySongThumbnails(videoId, thumbnails, videoThumbnails,
@@ -44,6 +67,7 @@ class MusicTrack {
         artists.isEmpty ? artistLinks.map((artist) => artist.name) : artists;
     return MusicMetadata(
       title: title,
+      versionOrigin: versionOrigin,
       artist: names.join(', '),
       artistCredits: artistCredits,
       album: albumTitle,
@@ -76,8 +100,20 @@ class MusicTrack {
     this.thumbnails = const [],
     this.videoThumbnails = const [],
     this.isArtTrack = false,
+    this.verifiedRecordingPublisher = false,
+    this.hasChartAudioSource = false,
+    this.isGenreListing = false,
+    this.discoveryPreview = false,
     this.isListed,
+    this.isUpcoming,
+    this.premiereTimestamp,
+    this.liveNow,
+    this.paid,
+    this.premium,
+    this.filtered = false,
+    this.filterHide = false,
     this.watchSource,
+    this.versionOrigin,
     this.playbackVideo,
   })  : albumId = albumPlaylistId ?? albumId,
         _artists = artists,
@@ -92,6 +128,13 @@ class MusicTrack {
         authorUrl: uploaderChannelUrl,
         lengthSeconds: durationSeconds,
         isListed: isListed,
+        isUpcoming: isUpcoming,
+        premiereTimestamp: premiereTimestamp,
+        liveNow: liveNow,
+        paid: paid,
+        premium: premium,
+        filtered: filtered,
+        filterHide: filterHide,
         watchSource: watchSource,
         index: playlistIndex,
         indexId: playlistIndexId,

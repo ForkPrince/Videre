@@ -13,6 +13,7 @@ import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/errors/invidious_service_error.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
+import 'package:clipious/utils/states/item_list.dart';
 import 'package:clipious/videos/models/db/history_video_cache.dart';
 import 'package:clipious/videos/models/db/progress.dart';
 import 'package:clipious/videos/models/user_feed.dart';
@@ -24,17 +25,19 @@ import 'package:flutter_test/flutter_test.dart';
 import '../test_app_cubit.dart';
 import '../test_player_cubit.dart';
 import '../test_settings_cubit.dart';
+import 'regional_feeds.dart';
 
 class _Feeds extends Service {
   final historyPages = <int>[];
   int syncs = 0;
   @override
-  Future<List<Video>> getPopular() async => [
+  Future<List<Video>> getPopular({bool enrichResults = true}) async => [
         const Video(
             videoId: 'popular0001', title: 'Popular today', author: 'A'),
       ];
   @override
-  Future<List<Video>> getTrending({String? type}) => getPopular();
+  Future<List<Video>> getTrending({String? type, bool enrichResults = true}) =>
+      getPopular();
   @override
   Future<List<String>> getPlaybackHistoryPage(
       PlaybackHistoryOrigin origin, int page, int maxResults) {
@@ -53,7 +56,7 @@ class _RecoveringPublicFeeds extends Service {
   int trendingRequests = 0;
 
   @override
-  Future<List<Video>> getPopular() async {
+  Future<List<Video>> getPopular({bool enrichResults = true}) async {
     popularRequests++;
     if (popularRequests == 1) {
       const reason = 'Administrator has disabled this endpoint.';
@@ -66,7 +69,8 @@ class _RecoveringPublicFeeds extends Service {
   }
 
   @override
-  Future<List<Video>> getTrending({String? type}) async {
+  Future<List<Video>> getTrending(
+      {String? type, bool enrichResults = true}) async {
     trendingRequests++;
     if (trendingRequests == 2) {
       throw InvidiousServiceError('Busy', statusCode: 503);
@@ -82,7 +86,7 @@ class _SubscriptionFeed extends Service {
   int popularRequests = 0;
 
   @override
-  Future<List<Video>> getPopular() async {
+  Future<List<Video>> getPopular({bool enrichResults = true}) async {
     popularRequests++;
     return List.generate(
         10,
@@ -97,6 +101,7 @@ class _SubscriptionFeed extends Service {
     int? maxResults,
     int? page,
     bool saveLastSeen = true,
+    bool enrichResults = true,
     Server? serverOverride,
     Future<void> Function(Server)? beforeRequest,
   }) async {
@@ -119,12 +124,16 @@ Future<void> _pumpConfiguredHome(
     WidgetTester tester, Service feeds, HomeLayout layout,
     {Server? server,
     bool continueWatching = false,
+    List<HistoryVideoCache> history = const [],
     Size viewport = const Size(360, 480)}) async {
   late TestAppCubit app;
   late TestSettingsCubit settings;
   late TestPlayerCubit player;
   await tester.runAsync(() async {
     db = await SembastSqfDb.createInMemory();
+    for (final entry in history) {
+      await db.recordPlaybackHistory(PlaybackHistoryOrigin.video, entry);
+    }
     if (server != null) await db.upsertServer(server);
     service = feeds;
     await db.upsertHomeLayout(layout);
@@ -183,6 +192,56 @@ void main() {
         layout.smallSources, [HomeDataSource.popular, HomeDataSource.history]);
     layout.dbSmallSources = [];
     expect(layout.smallSources, isEmpty);
+  });
+
+  testWidgets('Your feeds updates Trending and keeps Popular on country change',
+      (tester) async {
+    final feeds = RegionalFeeds();
+    await _pumpConfiguredHome(tester, feeds, HomeLayout(),
+        viewport: const Size(390, 800));
+    expect(find.text('Trending in US'), findsOneWidget);
+    final settings =
+        tester.element(find.byType(HomeView)).read<SettingsCubit>();
+    await tester.runAsync(() => settings.selectCountry('Germany'));
+    await tester.pumpAndSettle();
+    expect(find.text('Trending in DE'), findsOneWidget);
+    expect(find.text('Trending in US'), findsNothing);
+    expect(feeds.popularRequests, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('compact History replaces removed videos and keeps Popular',
+      (tester) async {
+    final feeds = RegionalFeeds();
+    final layout = HomeLayout()
+      ..showBigSource = false
+      ..smallSources = [HomeDataSource.history, HomeDataSource.popular];
+    final first =
+        HistoryVideoCache('history0001', 'Previously watched', 'A', '');
+    final next = HistoryVideoCache('history0002', 'Just watched', 'B', '');
+    await _pumpConfiguredHome(tester, feeds, layout,
+        history: [first], viewport: const Size(390, 800));
+    expect(find.text(first.title), findsOneWidget);
+    final history =
+        tester.element(find.text(first.title)).read<ItemListCubit<Video>>();
+    final initial = history.state;
+    await tester.runAsync(() async {
+      await db.saveProgress(Progress(0.4, first.videoId));
+    });
+    await tester.pumpAndSettle();
+    expect(history.state, same(initial));
+
+    await tester.runAsync(() async {
+      await db.deletePlaybackHistory(
+          PlaybackHistoryOrigin.video, first.videoId);
+      await db.recordPlaybackHistory(PlaybackHistoryOrigin.video, next);
+      playbackHistoryRevision.value++;
+    });
+    await tester.pumpAndSettle();
+    expect(find.text(next.title), findsOneWidget);
+    expect(find.text(first.title), findsNothing);
+    expect(feeds.popularRequests, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('Popular recovers independently of Trending on Your feeds',

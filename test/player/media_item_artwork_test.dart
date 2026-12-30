@@ -3,10 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
-// ignore: depend_on_referenced_packages
 import 'package:audio_service_platform_interface/audio_service_platform_interface.dart';
-// ignore: depend_on_referenced_packages
-import 'package:audio_service_platform_interface/method_channel_audio_service.dart';
 import 'package:clipious/app/states/app.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/downloads/services/download_playback_source.dart';
@@ -14,8 +11,10 @@ import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/media_handler.dart';
 import 'package:clipious/music/models/device_music_artwork_preferences.dart';
+import 'package:clipious/music/models/music_alternate_upload.dart';
 import 'package:clipious/music/models/music_library_entry.dart';
 import 'package:clipious/music/services/local_music_library.dart';
+import 'package:clipious/player/android_audio_service.dart';
 import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/notification_artwork_cache.dart';
 import 'package:clipious/player/models/local_music_playback.dart';
@@ -189,6 +188,44 @@ void main() {
     final withoutCover = await controller.getMediaItem(0);
     expect(withoutCover?.title, 'Song');
     expect(withoutCover?.artUri, isNull);
+  });
+
+  test('media session publishes the hydrated duration of the playing import',
+      () async {
+    const entry = MusicLibraryEntry(
+        kind: MusicLibraryKind.song,
+        id: 'abcdefghijk',
+        title: 'Imported',
+        subtitle: 'Artist');
+    final queued = entry.toVideo();
+    final controller =
+        createPlayer(queued, playing: queued.copyWith(lengthSeconds: 180));
+    expect((await controller.getMediaItem(0))!.duration,
+        const Duration(minutes: 3));
+  });
+
+  test('media session credits the audible version and retains its queue ID',
+      () async {
+    const original = Video(
+        videoId: 'wanted',
+        musicMetadata: MusicMetadata(title: 'Song', artist: 'Original Artist'));
+    const version = Video(
+        videoId: 'different',
+        musicMetadata: MusicMetadata(
+            title: 'Song (Live)', artist: 'Live Artist', album: 'On stage'));
+    final playing = const MusicAlternateUpload(version, sameRecording: false)
+        .playbackFor(original);
+    final item =
+        (await createPlayer(original, playing: playing).getMediaItem(0))!;
+    expect(item.id, original.videoId);
+    expect(item.title, 'Song (Live)');
+    expect(item.artist, 'Live Artist');
+    expect(item.album, 'On stage');
+  });
+
+  test('unknown song duration stays unknown in the media session', () async {
+    final controller = createPlayer(const Video(videoId: 'no-duration'));
+    expect((await controller.getMediaItem(0))!.duration, isNull);
   });
 
   test('notification artwork uses the selected instance and its headers',
@@ -491,6 +528,81 @@ void main() {
     expect(item.artHeaders, isNull);
   });
 
+  for (final restarted in [false, true]) {
+    test('late Android artwork after Stop (new session: $restarted)', () async {
+      final platform = AndroidAudioService();
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final artwork = Completer<void>();
+      final started = Completer<void>();
+      var visible = true;
+      Map<Object?, Object?>? nativeItem;
+      messenger.setMockMethodCallHandler(platform.handlerChannel, (call) async {
+        if (call.method == 'setMediaItem') {
+          final item = call.arguments['mediaItem'] as Map<Object?, Object?>;
+          if (item['id'] == 'song') {
+            started.complete();
+            await artwork.future;
+          }
+          // Android updates the bound service's notification before replying.
+          nativeItem = item;
+          visible = true;
+        } else if (call.method == 'stopService') {
+          visible = false;
+        }
+        return null;
+      });
+      addTearDown(() =>
+          messenger.setMockMethodCallHandler(platform.handlerChannel, null));
+      final loading = platform.setMediaItem(const SetMediaItemRequest(
+          mediaItem: MediaItemMessage(id: 'song', title: 'Song')));
+      await started.future;
+      await platform.stopService(const StopServiceRequest());
+      expect(visible, isFalse);
+      final clearing = platform.setMediaItem(const SetMediaItemRequest(
+          mediaItem: MediaItemMessage(id: '', title: '')));
+      Future<void>? replacement;
+      if (restarted) {
+        await platform.setState(SetStateRequest(
+            state: PlaybackStateMessage(
+                processingState: AudioProcessingStateMessage.ready)));
+        replacement = platform.setMediaItem(SetMediaItemRequest(
+            mediaItem: MediaItemMessage(
+                id: 'next',
+                title: 'Next',
+                artUri: Uri.parse('content://next'))));
+      }
+      artwork.complete();
+      await Future.wait(
+          [loading, clearing, if (replacement != null) replacement]);
+      expect(visible, restarted);
+      expect(nativeItem?['title'], restarted ? 'Next' : '');
+      expect(nativeItem?['artUri'], restarted ? 'content://next' : isNull);
+    });
+  }
+
+  test('an Android artwork failure does not block the next item', () async {
+    final platform = AndroidAudioService();
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final published = <String>[];
+    messenger.setMockMethodCallHandler(platform.handlerChannel, (call) async {
+      final id = call.arguments['mediaItem']['id'] as String;
+      if (id == 'old') throw PlatformException(code: 'artwork');
+      published.add(id);
+      return null;
+    });
+    addTearDown(() =>
+        messenger.setMockMethodCallHandler(platform.handlerChannel, null));
+    final failed = platform.setMediaItem(const SetMediaItemRequest(
+        mediaItem: MediaItemMessage(id: 'old', title: 'Old')));
+    final next = platform.setMediaItem(const SetMediaItemRequest(
+        mediaItem: MediaItemMessage(id: 'next', title: 'Next')));
+    await expectLater(failed, throwsA(isA<PlatformException>()));
+    await next.timeout(const Duration(seconds: 5));
+    expect(published, ['next']);
+  });
+
   test('switching people clears native metadata while the session stays idle',
       () async {
     const client = MethodChannel('com.ryanheise.audio_service.client.methods');
@@ -528,7 +640,7 @@ void main() {
             .timeout(const Duration(seconds: 5));
 
     final controller = createPlayer(const Video(videoId: 'private-video'));
-    AudioServicePlatform.instance = MethodChannelAudioService();
+    AndroidAudioService.install();
     final handler = await AudioService.init(
         builder: () => MediaHandler(controller),
         cacheManager: _UnusedArtworkCache());

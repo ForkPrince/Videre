@@ -3,6 +3,7 @@ import 'package:clipious/player/states/tv_player_controls.dart';
 import 'package:clipious/player/states/tv_player_settings.dart';
 import 'package:clipious/player/states/video_player.dart';
 import 'package:clipious/player/views/components/playback_speed_controls.dart';
+import 'package:clipious/player/views/components/audio_language_picker.dart';
 import 'package:clipious/player/views/components/player_backend_picker.dart';
 import 'package:clipious/player/views/components/subtitle_size_picker.dart';
 import 'package:clipious/player/views/components/subtitle_timing_picker.dart';
@@ -78,12 +79,15 @@ class _TvPlayerSettingsState extends State<TvPlayerSettings> {
                 ))
             .toList();
       case Tabs.audio:
-        return cubit.audioTrackNames
-            .map((e) => TvSettingButton(
-                  label: e,
-                  onPressed: cubit.changeChangeAudioTrack,
-                ))
-            .toList();
+        final target = AudioLanguageTarget.capture(player, cubit.player);
+        if (target == null) return [Text(locals.audioTracksUnknown)];
+        return [
+          TvSettingButton(
+            label: target.labelAt(target.playing) ?? locals.audioTracksUnknown,
+            onPressed: (_) =>
+                showAudioLanguagePicker(context, target, television: true),
+          ),
+        ];
       case Tabs.captions:
         final captions = cubit.availableCaptions;
         final subtitleScope = cubit.player.canManageLocalSubtitles
@@ -158,12 +162,8 @@ class _TvPlayerSettingsState extends State<TvPlayerSettings> {
               BlocBuilder<TvPlayerSettingsCubit, TvPlayerSettingsState>(
                   builder: (context, playerState) {
                 var cubit = context.read<TvPlayerSettingsCubit>();
-                var settings = context.read<SettingsCubit>();
+
                 final player = context.read<PlayerCubit>();
-                final recoveryShortcuts = {
-                  for (final key in selectKeys)
-                    SingleActivator(key): const ActivateIntent(),
-                };
                 final qualityUnavailable = playerState.selected == Tabs.video &&
                     quality.data == true &&
                     cubit.player.state.video != null &&
@@ -171,6 +171,27 @@ class _TvPlayerSettingsState extends State<TvPlayerSettings> {
                 final waitingForDashQuality =
                     cubit.player.canPrepareDashQuality &&
                         quality.connectionState != ConnectionState.done;
+
+                Widget tab(Tabs section, String label,
+                    {bool? autofocus, ValueChanged<BuildContext>? onPressed}) {
+                  return Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: TvButton(
+                      autofocus: autofocus,
+                      onFocusChanged: (focused) =>
+                          cubit.focusTab(section, focused),
+                      onPressed: onPressed,
+                      unfocusedColor: playerState.selected == section
+                          ? colors.secondaryContainer
+                          : Colors.transparent,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            vertical: 8, horizontal: 16),
+                        child: Text(label, style: settingStyle),
+                      ),
+                    ),
+                  );
+                }
 
                 return FocusScope(
                   child: Column(
@@ -181,94 +202,19 @@ class _TvPlayerSettingsState extends State<TvPlayerSettings> {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Padding(
-                              padding: const EdgeInsets.all(8.0),
-                              child: TvButton(
-                                autofocus: true,
-                                unfocusedColor:
-                                    playerState.selected == Tabs.video
-                                        ? colors.secondaryContainer
-                                        : Colors.transparent,
-                                onFocusChanged: cubit.videoButtonFocusChange,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                      vertical: 8.0, horizontal: 16),
-                                  child: Text(
-                                    locals.quality,
-                                    style: settingStyle,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Visibility(
-                              visible: settings.state.useDash,
-                              child: Padding(
-                                padding: const EdgeInsets.all(8.0),
-                                child: TvButton(
-                                  onFocusChanged: cubit.audioButtonFocusChange,
-                                  unfocusedColor:
-                                      playerState.selected == Tabs.audio
-                                          ? colors.secondaryContainer
-                                          : Colors.transparent,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                        vertical: 8.0, horizontal: 16),
-                                    child:
-                                        Text(locals.audio, style: settingStyle),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Padding(
-                              padding: const EdgeInsets.all(8.0),
-                              child: TvButton(
-                                onFocusChanged: cubit.captionsButtonFocusChange,
-                                unfocusedColor:
-                                    playerState.selected == Tabs.captions
-                                        ? colors.secondaryContainer
-                                        : Colors.transparent,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                      vertical: 8.0, horizontal: 16),
-                                  child: Text(locals.subtitles,
-                                      style: settingStyle),
-                                ),
-                              ),
-                            ),
-                            Padding(
-                              padding: const EdgeInsets.all(8.0),
-                              child: TvButton(
-                                onFocusChanged:
-                                    cubit.playbackSpeedButtonFocusChange,
-                                unfocusedColor:
-                                    playerState.selected == Tabs.playbackSpeed
-                                        ? colors.secondaryContainer
-                                        : Colors.transparent,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                      vertical: 8.0, horizontal: 16),
-                                  child: Text(locals.playbackSpeed,
-                                      style: settingStyle),
-                                ),
-                              ),
-                            ),
-                            Padding(
-                              padding: const EdgeInsets.all(8.0),
-                              child: TvButton(
-                                onFocusChanged:
-                                    cubit.sleepTimerButtonFocusChange,
-                                unfocusedColor:
-                                    playerState.selected == Tabs.sleepTimer
-                                        ? colors.secondaryContainer
-                                        : Colors.transparent,
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                      vertical: 8.0, horizontal: 16),
-                                  child: Text(locals.sleepTimer,
-                                      style: settingStyle),
-                                ),
-                              ),
-                            ),
+                            tab(Tabs.video, locals.quality, autofocus: true),
+                            tab(Tabs.audio, locals.audioLanguage,
+                                onPressed: (_) {
+                              final target = AudioLanguageTarget.capture(
+                                  player, cubit.player);
+                              if (target != null) {
+                                showAudioLanguagePicker(context, target,
+                                    television: true);
+                              }
+                            }),
+                            tab(Tabs.captions, locals.subtitles),
+                            tab(Tabs.playbackSpeed, locals.playbackSpeed),
+                            tab(Tabs.sleepTimer, locals.sleepTimer),
                           ],
                         ),
                       ),
@@ -277,10 +223,7 @@ class _TvPlayerSettingsState extends State<TvPlayerSettings> {
                         children: [
                           if (cubit.player.hasSubtitleTracks)
                             Shortcuts(
-                              shortcuts: {
-                                for (final key in selectKeys)
-                                  SingleActivator(key): const ActivateIntent(),
-                              },
+                              shortcuts: selectKeyShortcuts,
                               child: TextButton.icon(
                                 key:
                                     const ValueKey('player-subtitle-size-open'),
@@ -293,10 +236,7 @@ class _TvPlayerSettingsState extends State<TvPlayerSettings> {
                           if (cubit.player.hasSubtitleTracks &&
                               cubit.player.subtitleTimingTarget != null)
                             Shortcuts(
-                              shortcuts: {
-                                for (final key in selectKeys)
-                                  SingleActivator(key): const ActivateIntent(),
-                              },
+                              shortcuts: selectKeyShortcuts,
                               child: TextButton.icon(
                                 key: const ValueKey(
                                     'player-subtitle-timing-open'),
@@ -316,7 +256,7 @@ class _TvPlayerSettingsState extends State<TvPlayerSettings> {
                           if (context.select((PlayerCubit player) =>
                               player.canReloadCurrentVideo))
                             Shortcuts(
-                              shortcuts: recoveryShortcuts,
+                              shortcuts: selectKeyShortcuts,
                               child: TextButton.icon(
                                 key: const ValueKey('player-reload'),
                                 onPressed: () {

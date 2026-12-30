@@ -12,9 +12,12 @@ import 'package:clipious/utils/motion.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../components/playable_downloads.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../models/downloaded_video.dart';
+import '../../services/download_stop_pending.dart';
 import '../../services/explicit_music_download.dart';
 import '../../states/download_manager.dart';
 import '../components/download_folder.dart';
@@ -29,7 +32,12 @@ class DownloadManagerScreen extends StatelessWidget {
       final state = app.state;
       return (state.profileId, state.sessionRevision, state.server);
     });
-    final manager = context.watch<DownloadManagerCubit>();
+    // Rows follow their own transfers. Progress alone must not fingerprint
+    // every completed song or rebuild the selection controls.
+    final (manager, _, _, _) = context.select((DownloadManagerCubit manager) {
+      final state = manager.state;
+      return (manager, state.videos, state.wifiOnly, state.waitingForWifi);
+    });
     return _DownloadManagerView(
       key: ValueKey((db, owner, manager)),
       profileId: owner.$1,
@@ -57,6 +65,7 @@ class _DownloadManagerView extends StatefulWidget {
 
 class _DownloadManagerViewState extends State<_DownloadManagerView> {
   final _selection = MusicSongSelection<String>();
+  int _selectionRevision = 0;
   final _selectFocus = FocusNode();
   final _closeFocus = FocusNode();
   bool _clearing = false;
@@ -65,7 +74,7 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
   void didUpdateWidget(_DownloadManagerView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_selection.active &&
-        !listEquals(oldWidget.state.videos, widget.state.videos)) {
+        !sameDownloadRecords(oldWidget.state.videos, widget.state.videos)) {
       _selection.retain(
         _songDownloads(widget.state).map(musicDownloadFingerprint),
       );
@@ -97,9 +106,16 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
     });
   }
 
+  void _editSelection(VoidCallback edit) {
+    setState(() {
+      _selectionRevision++;
+      edit();
+    });
+  }
+
   void _start([String? fileId]) {
     if (_clearing) return;
-    setState(() {
+    _editSelection(() {
       if (fileId == null) {
         _selection.begin();
       } else {
@@ -110,7 +126,7 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
   }
 
   void _close() {
-    setState(_selection.clear);
+    _editSelection(_selection.clear);
     _focus(_selectFocus);
   }
 
@@ -182,6 +198,8 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
       showResult(removed == approval.count
           ? locals.downloadsCleared(removed)
           : locals.downloadsClearPartial(removed, approval.count));
+    } on DownloadStopPending {
+      showResult(locals.downloadStopPending);
     } catch (_) {
       showResult(locals.downloadsClearFailed);
     } finally {
@@ -190,6 +208,7 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
   }
 
   Widget _selectionBar(Map<DownloadedVideo, String> songIds) {
+    final revision = _selectionRevision;
     final selected = _selection.selectedRows(
       songIds.keys,
       (file) => songIds[file]!,
@@ -211,13 +230,26 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
           _songDownloads(manager.state),
           musicDownloadFingerprint,
         );
-    bool isCurrent() =>
-        ownerCurrent() &&
-        _selection.active &&
-        listEquals(
-          selectedIds,
-          liveSelection().map(musicDownloadFingerprint).toList(),
-        );
+    bool isCurrent({bool checkingPlayback = false}) {
+      if (!ownerCurrent() ||
+          !_selection.active ||
+          revision != _selectionRevision) {
+        return false;
+      }
+      final liveIds = liveSelection().map(musicDownloadFingerprint).toList();
+      if (!checkingPlayback || liveIds.length >= selectedIds.length) {
+        return listEquals(selectedIds, liveIds);
+      }
+      // Only rows marked missing by validation may leave this selection.
+      final failed = {
+        for (final file in manager.state.videos)
+          if (file.downloadFailed) file.videoId: file,
+      };
+      return listEquals([
+        for (final file in selected)
+          if (!file.wasMarkedMissing(failed[file.videoId])) songIds[file]!,
+      ], liveIds);
+    }
 
     List<DownloadedVideo>? resolveDownloads(List<Video> tracks) {
       if (!isCurrent()) return null;
@@ -256,7 +288,7 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
       allSelected: _selection.allSelected(songIds.values),
       onToggleAll: songIds.isEmpty
           ? null
-          : () => setState(() => _selection.toggleAll(songIds.values)),
+          : () => _editSelection(() => _selection.toggleAll(songIds.values)),
       onClose: _close,
       closeFocus: _closeFocus,
       isCurrent: isCurrent,
@@ -266,7 +298,18 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
         final files = resolveDownloads(tracks);
         final player = context.read<PlayerCubit?>();
         if (files == null || files.isEmpty || player == null) return;
-        await player.playOfflineVideos(files, fromMusic: true);
+        final request = player.musicSelectionRequestRevision;
+        bool current() =>
+            isCurrent(checkingPlayback: true) &&
+            route?.isCurrent != false &&
+            identical(context.read<PlayerCubit?>(), player) &&
+            !player.isClosed &&
+            player.musicSelectionRequestRevision == request;
+        final ready =
+            await playableDownloads(context, files, isCurrent: current);
+        if (ready.isNotEmpty && current()) {
+          await player.playOfflineVideos(ready, fromMusic: true);
+        }
       },
     );
   }
@@ -338,7 +381,18 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
                     children: [
                       FilledButton.tonalIcon(
                         onPressed: !_clearing && manager.canPlayAll()
-                            ? manager.playAll
+                            ? () async {
+                                try {
+                                  await manager.playAll();
+                                } on PlatformException {
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                        SnackBar(
+                                            content: Text(
+                                                locals.downloadFolderError)));
+                                  }
+                                }
+                              }
                             : null,
                         icon: const Icon(Icons.playlist_play),
                         label: Text(locals.downloadsPlayAll),
@@ -381,8 +435,8 @@ class _DownloadManagerViewState extends State<_DownloadManagerView> {
                               onSelect: id == null
                                   ? null
                                   : selecting
-                                      ? () =>
-                                          setState(() => _selection.toggle(id))
+                                      ? () => _editSelection(
+                                          () => _selection.toggle(id))
                                       : () => _start(id),
                             );
                           },

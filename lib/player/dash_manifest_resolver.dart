@@ -7,6 +7,7 @@ import 'package:html/parser.dart' as html;
 import 'package:http/http.dart' as http;
 
 import '../network/gateway_http_client.dart';
+import '../network/http_request_cancellation.dart';
 import '../network/media_companion.dart';
 import '../network/nerdvpn_access.dart';
 import '../network/tor_browser.dart';
@@ -91,8 +92,14 @@ class DashManifestResolver {
             response.headers.containsKey('retry-after') && retryAfter == null);
   }
 
-  bool _isRefusal(InvidiousServiceError failure) =>
-      const [401, 403, 429].contains(failure.statusCode) ||
+  // Match Android's terminal HTTP refusals before trying another source,
+  // including when the response stalls after its headers arrive.
+  bool _isRefusal(http.BaseResponse response, InvidiousServiceError failure) =>
+      const [401, 403, 407, 429, 451].contains(failure.statusCode) ||
+      response.headers.keys.any((name) => const {
+            'www-authenticate',
+            'proxy-authenticate'
+          }.contains(name.toLowerCase())) ||
       failure.retryAfterIsInvalid ||
       (failure.retryAfter ?? Duration.zero) > Duration.zero;
 
@@ -179,7 +186,7 @@ class DashManifestResolver {
       // Keep the refusal if only its headers arrive before the deadline.
       // A complete body can still carry a more specific gateway error code.
       final headerRefusal =
-          failure != null && _isRefusal(failure) ? failure : null;
+          failure != null && _isRefusal(response, failure) ? failure : null;
       refusal = headerRefusal;
       final body = StreamIterator(response.stream);
       activeBody = body;
@@ -277,11 +284,17 @@ class DashManifestResolver {
       {bool throwRetryable = false,
       bool requireManifest = false,
       bool hasNativeCompanionContext = false,
+      bool recoverUnsigned = false,
       void Function(InvidiousServiceError)? onRecoverableHttpFailure,
       void Function()? onMissingCheck,
       void Function()? onMediaOriginBlocked,
       void Function(String content)? onManifest,
       bool Function()? isCurrent}) async {
+    final useRouteCache = isCurrent == null;
+    if (HttpRequestCancellation.current case final request?) {
+      final admitted = isCurrent;
+      isCurrent = () => !request.isCancelled && admitted?.call() != false;
+    }
     if (isCurrent?.call() == false) return null;
     bool? provideManifest(http.Response response, Uri requested) {
       if (onManifest == null) return null;
@@ -314,7 +327,7 @@ class DashManifestResolver {
       // Access and cooldown refusals apply to the playback attempt, including
       // progressive sources and other backends. Never discard them as a
       // missing manifest or bypass them with an inline manifest.
-      if (_isRefusal(failure)) throw failure;
+      if (_isRefusal(response, failure)) throw failure;
       if (isBackendRetryable(failure)) {
         onRecoverableHttpFailure?.call(failure);
         if (throwRetryable) throw const BackendPlaybackFailure();
@@ -387,11 +400,11 @@ class DashManifestResolver {
 
     // Remember route behavior, never signed URLs or manifest bodies. Android
     // VOD can share one fresh body between native playback and track discovery.
-    if (isCurrent == null) {
+    if (useRouteCache) {
       _routes.removeWhere((_, entry) => !entry.expires.isAfter(_now()));
     }
     final route = _route(manifest, server);
-    final cached = isCurrent == null ? _routes[route] : null;
+    final cached = useRouteCache && !recoverUnsigned ? _routes[route] : null;
     final warmUnsigned = cached?.needsCheck == false;
     var probingWarmUnsigned = warmUnsigned;
     if (!requireManifest &&
@@ -400,7 +413,7 @@ class DashManifestResolver {
       return url;
     }
     void remember(bool needsCheck, {String? nativeManifestPath}) {
-      if (isCurrent != null) return;
+      if (!useRouteCache || isCurrent?.call() == false) return;
       // A confirmed signature can replace an unsigned hint. A warm probe
       // cannot replace newer signed evidence or recreate an invalidated route.
       final current = _routes[route];
@@ -418,7 +431,9 @@ class DashManifestResolver {
     }
 
     try {
-      if (cached?.needsCheck != true) {
+      // An approved Companion can require a check after the frontend has
+      // already redirected native playback. Do not repeat that redirect.
+      if (!recoverUnsigned && cached?.needsCheck != true) {
         final (:response, :target) = await _get(manifest, server,
             budget: probingWarmUnsigned ? _warmFetchBudget : null,
             playbackManifest: onMediaOriginBlocked != null,
@@ -471,6 +486,7 @@ class DashManifestResolver {
       if (page.statusCode != 200) return null;
       final document = html.parse(page.body);
       var blockedWatchSource = false;
+      var advertisesOriginal = false;
       Uri? frontend;
       String? companion;
       for (final source in document.querySelectorAll('video#player source')) {
@@ -483,8 +499,17 @@ class DashManifestResolver {
         final candidate = Uri.tryParse(src);
         if (candidate == null) continue;
         final recovered = watch.resolveUri(candidate);
-        if (!recovered.path.endsWith('/api/manifest/dash/id/$videoId') ||
-            (recovered.queryParameters['check']?.isEmpty ?? true) ||
+        if (!recovered.path.endsWith('/api/manifest/dash/id/$videoId')) {
+          continue;
+        }
+        // A different recording on the same instance may not require a
+        // check. Only reconsider the exact URL advertised by this player,
+        // and never repeat a request that already failed for this video.
+        if (cached?.needsCheck == true && recovered == manifest) {
+          advertisesOriginal = true;
+          continue;
+        }
+        if ((recovered.queryParameters['check']?.isEmpty ?? true) ||
             (manifest.queryParameters['local'] == 'true' &&
                 recovered.queryParameters['local'] != 'true')) {
           continue;
@@ -511,6 +536,9 @@ class DashManifestResolver {
         }
         frontend ??= recovered;
       }
+      if (advertisesOriginal && companion == null && !blockedWatchSource) {
+        frontend ??= manifest;
+      }
       if (frontend != null) {
         // Keep the frontend route that already works on instances advertising
         // multiple sources. Probe only one signed address.
@@ -520,12 +548,26 @@ class DashManifestResolver {
         checkRetryable(retry);
         if (retry.statusCode == 200) {
           final reused = provideManifest(retry, target);
+          if (frontend == manifest) {
+            remember(false,
+                nativeManifestPath: reused == false ? manifest.path : null);
+          }
           return (reused == true ? target : frontend).toString();
         }
         final redirect = classifyMediaRedirect(retry, target);
         if (redirect != null) {
           if (redirect.approved) {
-            return redirect.nativeUrl ?? frontend.toString();
+            final native = redirect.nativeUrl;
+            if (recoverUnsigned && native != null) {
+              // Only an unsigned API manifest can restart this recovery.
+              // A standalone MPD may use its own signature parameters.
+              final destination = Uri.parse(native);
+              if (destination.path.endsWith('/api/manifest/dash/id/$videoId') &&
+                  !destination.queryParameters.containsKey('check')) {
+                return companion;
+              }
+            }
+            return native ?? frontend.toString();
           }
           if (companion == null) onMediaOriginBlocked!();
           return companion;

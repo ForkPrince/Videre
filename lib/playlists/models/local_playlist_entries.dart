@@ -1,9 +1,9 @@
 import 'dart:convert';
 
-import 'package:uuid/enums.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../videos/models/video.dart';
+import '../../music/models/music_version_origin.dart';
 import '../../videos/models/watch_video_selection.dart';
 import 'playlist.dart';
 import 'playlist_reference.dart';
@@ -16,12 +16,23 @@ Playlist decodeStoredLocalPlaylist(Map<String, dynamic> row) {
   final playlist = Playlist.fromJson(row);
   final videos = row['videos'];
   if (!playlist.isLocal || videos is! List) return playlist;
-  return playlist.copyWith(videos: [
-    for (final (index, video) in playlist.videos.indexed)
-      video.copyWith(
-          watchSource: WatchVideoAccount.tryParse(
-              (videos[index] as Map)['watchSource'])),
-  ]);
+  final decoded = playlist.videos;
+  List<Video>? restored;
+  for (var index = 0; index < videos.length; index++) {
+    final stored = videos[index] as Map;
+    final source = stored['watchSource'];
+    final origin = stored['versionOrigin'];
+    if (source == null && origin == null) continue;
+    final video = decoded[index];
+    restored ??= decoded.toList(growable: false);
+    restored[index] = video.copyWith(
+        musicMetadata: origin == null
+            ? video.musicMetadata
+            : video.musicMetadata?.withVersionOrigin(
+                MusicVersionOrigin.decode(origin, video.videoId)),
+        watchSource: WatchVideoAccount.tryParse(source));
+  }
+  return restored == null ? playlist : playlist.copyWith(videos: restored);
 }
 
 Map<String, Object?> encodeStoredLocalPlaylist(Playlist playlist) => {
@@ -30,6 +41,8 @@ Map<String, Object?> encodeStoredLocalPlaylist(Playlist playlist) => {
         for (final video in playlist.videos)
           {
             ...video.toJson(),
+            if (video.musicMetadata?.versionOrigin case final origin?)
+              'versionOrigin': origin.encode(),
             if (video.watchSourceForStorage case final source?)
               'watchSource': source.toJson(),
           },
@@ -43,17 +56,30 @@ String _migrateEntryId(String playlistId, String oldQueueKey, [int salt = 0]) =>
               salt
             ]))}';
 
+String? _usableEntryId(Object? id, Object? videoId) =>
+    id is String && id != videoId && _storedEntryId.hasMatch(id) ? id : null;
+
+/// Check already-migrated entries without constructing and copying each Video.
+/// Unrecognized rows go through the normal playlist decoder and migration.
+bool storedPlaylistEntriesHaveIds(Map<String, dynamic> playlist) {
+  final videos = playlist['videos'];
+  if (videos == null) return true;
+  if (videos is! List) return false;
+  final seen = <String>{};
+  for (final video in videos) {
+    if (video is! Map || video['videoId'] is! String) return false;
+    final id = _usableEntryId(video['indexId'], video['videoId']);
+    if (id == null || !seen.add(id)) return false;
+  }
+  return true;
+}
+
 /// Persist one unique indexId per local occurrence. Deriving legacy IDs from
 /// the full original order lets older saved queue keys identify the same copy.
 Playlist normalizeLocalPlaylistEntries(Playlist playlist) {
   if (!playlist.isLocal) return playlist;
-  String? usableId(Video video) {
-    final id = video.indexId;
-    // Older portable backups assigned the recording ID to every copy.
-    return id != null && id != video.videoId && _storedEntryId.hasMatch(id)
-        ? id
-        : null;
-  }
+  // Old portable backups assigned the recording ID to every copy.
+  String? usableId(Video video) => _usableEntryId(video.indexId, video.videoId);
 
   final reserved = playlist.videos.map(usableId).nonNulls.toSet();
   final seen = <String>{};

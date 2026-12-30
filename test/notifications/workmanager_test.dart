@@ -8,6 +8,7 @@ import 'package:clipious/channels/models/channel_videos.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/notifications/models/db/channel_notifications.dart';
 import 'package:clipious/notifications/models/db/playlist_notifications.dart';
+import 'package:clipious/notifications/models/db/subscription_notifications.dart';
 import 'package:clipious/playlists/models/playlist.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/server.dart';
@@ -28,7 +29,9 @@ class _NotificationService extends Service {
   List<Video> channelVideos = const [];
   int playlistCount = 7;
   Future<void> Function()? beforeFeed;
+  Future<void> Function()? beforeChannel;
   Future<void> Function()? beforePlaylist;
+  final enriched = <bool>[];
   final requestedServers = <Server?>[];
   final requestedPlaylists = <String>[];
   final unavailablePlaylists = <String>{};
@@ -38,10 +41,12 @@ class _NotificationService extends Service {
       {int? maxResults,
       int? page,
       bool saveLastSeen = true,
+      bool enrichResults = true,
       Server? serverOverride,
       Future<void> Function(Server)? beforeRequest}) async {
     expect(saveLastSeen, isFalse);
     requestedServers.add(serverOverride);
+    enriched.add(enrichResults);
     await beforeFeed?.call();
     return feed;
   }
@@ -50,10 +55,14 @@ class _NotificationService extends Service {
   Future<VideosWithContinuation> getChannelVideos(
       String channelId, String? continuation,
       {bool saveLastSeen = true,
+      bool enrichResults = true,
+      Future<void> Function()? beforeRequest,
       Server? serverOverride,
       ChannelSortBy sortBy = ChannelSortBy.newest}) async {
     expect(saveLastSeen, isFalse);
     requestedServers.add(serverOverride);
+    enriched.add(enrichResults);
+    await beforeChannel?.call();
     return VideosWithContinuation(channelVideos, null);
   }
 
@@ -62,10 +71,11 @@ class _NotificationService extends Service {
       {int? page,
       bool saveLastSeen = true,
       Server? serverOverride,
-      bool enrichResults = true}) async {
+      bool enrichResults = false}) async {
     expect(saveLastSeen, isFalse);
     requestedServers.add(serverOverride);
     requestedPlaylists.add(playlistId);
+    enriched.add(enrichResults);
     await beforePlaylist?.call();
     if (unavailablePlaylists.contains(playlistId)) {
       throw StateError('Playlist unavailable');
@@ -144,6 +154,165 @@ void main() {
     });
   });
 
+  test('bell checks skip display-only title and thumbnail requests', () async {
+    await fileDb.setSubscriptionNotifications(true);
+    await fileDb.upsertChannelNotification(
+        ChannelNotification('channel', 'Channel', 'old', 123));
+    await fileDb.upsertPlaylistNotification(
+        PlaylistNotification('playlist', 7, 123, 'A playlist'));
+    await checkForNewVideos();
+    expect(notificationService.enriched, [false, false, false]);
+  });
+
+  test('a playlist visit during refresh suppresses the stale alert', () async {
+    await fileDb.upsertPlaylistNotification(
+        PlaylistNotification('playlist', 5, 123, 'A playlist'));
+    notificationService.beforePlaylist =
+        () => fileDb.setPlaylistNotificationLastViewedVideo('playlist', 7);
+    await checkForNewVideos();
+    expect(sent, isEmpty);
+  });
+
+  test('removing a channel bell during refresh prevents publication', () async {
+    final bell = ChannelNotification('channel', 'A channel', 'old', 123);
+    await fileDb.upsertChannelNotification(bell);
+    notificationService.channelVideos = const [Video(videoId: 'new')];
+    notificationService.beforeChannel =
+        () => fileDb.deleteChannelNotification(bell);
+    await checkForNewVideos();
+    expect(sent, isEmpty);
+  });
+
+  test('a disabled subscription bell ignores an in-flight feed', () async {
+    await fileDb.setSubscriptionNotifications(true);
+    await fileDb
+        .setLastSubscriptionNotification(SubscriptionNotification('old', 123));
+    notificationService.feed = UserFeed([], const [Video(videoId: 'new')]);
+    notificationService.beforeFeed =
+        () => fileDb.setSubscriptionNotifications(false);
+    await checkForNewVideos();
+    expect(sent, isEmpty);
+  });
+
+  test('an initial background feed cannot replace a later foreground visit',
+      () async {
+    await fileDb.setSubscriptionNotifications(true);
+    notificationService.feed = UserFeed([], const [Video(videoId: 'earlier')]);
+    notificationService.beforeFeed = () =>
+        fileDb.setLastSubscriptionNotification(
+            SubscriptionNotification('latest', 123));
+    await checkForNewVideos();
+    expect((await fileDb.getLastSubscriptionNotification())!.lastSeenVideoId,
+        'latest');
+    expect(sent, isEmpty);
+  });
+
+  test('overlapping subscription rows count one upload once', () async {
+    await fileDb.setSubscriptionNotifications(true);
+    await fileDb
+        .setLastSubscriptionNotification(SubscriptionNotification('old', 123));
+    notificationService.feed = UserFeed(const [Video(videoId: 'new')],
+        const [Video(videoId: 'new'), Video(videoId: 'old')]);
+    await checkForNewVideos();
+    expect(sent.single['body'], contains('1 new video'));
+  });
+
+  test('channel overview acknowledges the bell by its ID', () async {
+    const id = 'UC1234567890123456789012';
+    await fileDb.upsertChannelNotification(
+        ChannelNotification(id, 'Channel', 'old', 123));
+    final client = MockClient((_) async => http.Response(
+        '{"author":"Channel","authorId":"$id","authorUrl":"/channel/$id",'
+        '"authorThumbnails":[],"subCount":0,"autoGenerated":false,'
+        '"description":"","latestVideos":[{"videoId":"latest"}]}',
+        200));
+    addTearDown(client.close);
+
+    await Service(httpClient: client).getChannel('/channel/$id');
+    expect(
+        (await fileDb.getChannelNotification(id))?.lastSeenVideoId, 'latest');
+    notificationService.channelVideos = const [Video(videoId: 'latest')];
+    await checkForNewVideos();
+    expect(sent, isEmpty);
+  });
+
+  test('channel receipts update only matching IDs and their saved paths',
+      () async {
+    const id = 'UC1234567890123456789012';
+    const other = 'UC2222222222222222222222';
+    for (final key in [id, '/channel/$id', '/channel/$other']) {
+      await fileDb.upsertChannelNotification(
+          ChannelNotification(key, 'Channel', 'old', 123));
+    }
+    final client = MockClient((_) async => http.Response(
+        '{"author":"Channel","authorId":"$id","authorUrl":"/channel/$other",'
+        '"authorThumbnails":[],"subCount":0,"autoGenerated":false,'
+        '"description":"","latestVideos":[{"videoId":"latest"}]}',
+        200));
+    addTearDown(client.close);
+    final api = Service(httpClient: client);
+    await api.getChannel(other);
+    expect(
+        (await fileDb.getAllChannelNotifications())
+            .map((n) => n.lastSeenVideoId),
+        everyElement('old'));
+    await api.getChannel(id);
+    expect({
+      for (final n in await fileDb.getAllChannelNotifications())
+        n.channelId: n.lastSeenVideoId
+    }, {
+      id: 'latest',
+      '/channel/$id': 'latest',
+      '/channel/$other': 'old'
+    });
+  });
+
+  Service delayedPage(Future<void> Function() visit,
+      {String body = '{"videos":[{"videoId":"earlier"}]}'}) {
+    final client = MockClient((_) async {
+      // The visit must fall after the request in the millisecond cursor clock.
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await visit();
+      return http.Response(body, 200);
+    });
+    addTearDown(client.close);
+    return Service(httpClient: client);
+  }
+
+  test('a delayed channel page cannot mark a newer visit unread', () async {
+    await fileDb.upsertChannelNotification(
+        ChannelNotification('channel', 'Channel', 'old', 123));
+    final api = delayedPage(
+        () => fileDb.setChannelNotificationLastViewedVideo('channel', 'newer'));
+    final page = await api.getChannelVideos('channel', null);
+    expect(page.videos.single.videoId, 'earlier');
+    expect((await fileDb.getChannelNotification('channel'))?.lastSeenVideoId,
+        'newer');
+  });
+
+  test('a delayed playlist page cannot undo a newer read count', () async {
+    await fileDb.upsertPlaylistNotification(
+        PlaylistNotification('playlist', 2, 123, 'A playlist'));
+    final api = delayedPage(
+        () => fileDb.setPlaylistNotificationLastViewedVideo('playlist', 5),
+        body: '{"playlistId":"playlist","title":"A playlist",'
+            '"author":"Author","videoCount":4,"videos":[{"videoId":"first"}]}');
+    final page = await api.getPublicPlaylists('playlist');
+    expect(page.videoCount, 4);
+    expect(
+        (await fileDb.getPlaylistNotification('playlist'))?.lastVideoCount, 5);
+  });
+
+  test('a delayed subscription page cannot undo a newer visit', () async {
+    final api = delayedPage(() => fileDb.setLastSubscriptionNotification(
+        SubscriptionNotification(
+            'newer', DateTime.now().millisecondsSinceEpoch)));
+    final page = await api.getUserFeed();
+    expect(page.videos!.single.videoId, 'earlier');
+    expect((await fileDb.getLastSubscriptionNotification())?.lastSeenVideoId,
+        'newer');
+  });
+
   test('a failed subscriptions request does not starve playlist notifications',
       () async {
     await fileDb.setSubscriptionNotifications(true);
@@ -202,6 +371,31 @@ void main() {
     });
   }
 
+  test('playlist additions after a shrink use the smaller observed count',
+      () async {
+    await fileDb.upsertPlaylistNotification(
+        PlaylistNotification('playlist', 5, 123, 'A playlist'));
+    notificationService.playlistCount = 2;
+    await checkForNewVideos();
+    expect(sent, isEmpty);
+    notificationService.playlistCount = 3;
+    await checkForNewVideos();
+    expect(sent.single['body'], contains('1 new video'));
+  });
+
+  test('stale shrink cannot roll back a newer foreground playlist visit',
+      () async {
+    await fileDb.upsertPlaylistNotification(
+        PlaylistNotification('playlist', 5, 123, 'A playlist'));
+    notificationService.playlistCount = 2;
+    notificationService.beforePlaylist =
+        () => fileDb.setPlaylistNotificationLastViewedVideo('playlist', 6);
+    await checkForNewVideos();
+    expect(sent, isEmpty);
+    expect(
+        (await fileDb.getPlaylistNotification('playlist'))!.lastVideoCount, 6);
+  });
+
   test('an initially empty playlist reports its first video', () async {
     await fileDb.upsertPlaylistNotification(
         PlaylistNotification('playlist', 0, 123, 'A playlist'));
@@ -212,6 +406,41 @@ void main() {
     expect(sent, hasLength(1));
     expect(sent.single['body'], contains('1 new video'));
   });
+
+  for (final (sort, continuation) in [
+    (ChannelSortBy.newest, 'page-two'),
+    (ChannelSortBy.oldest, null),
+    (ChannelSortBy.popular, null),
+  ]) {
+    test(
+        'browsing channel ${sort.name} ${continuation ?? 'page-one'} keeps uploads read',
+        () async {
+      await fileDb.upsertChannelNotification(
+          ChannelNotification('channel', 'A channel', 'previous', 123));
+      notificationService.channelVideos = const [
+        Video(videoId: 'latest'),
+        Video(videoId: 'previous'),
+      ];
+      final client = MockClient((request) async {
+        final query = request.url.queryParameters;
+        final initialNewest = query['continuation'] == null &&
+            query['sort_by'] == ChannelSortBy.newest.name;
+        final id = initialNewest ? 'latest' : 'older';
+        return http.Response('{"videos":[{"videoId":"$id"}]}', 200);
+      });
+      addTearDown(client.close);
+      final api = Service(httpClient: client);
+
+      await api.getChannelVideos('channel', null);
+      await checkForNewVideos();
+      expect(sent, isEmpty, reason: 'Opening the newest page acknowledged it');
+      final older =
+          await api.getChannelVideos('channel', continuation, sortBy: sort);
+      expect(older.videos.single.videoId, 'older');
+      await checkForNewVideos();
+      expect(sent, isEmpty, reason: 'The channel had no new uploads');
+    });
+  }
 
   test('an initially empty followed channel reports its first upload',
       () async {
@@ -552,6 +781,22 @@ void main() {
     pendingNotification!.complete(true);
     await check;
     expect(completed, isTrue);
+  });
+
+  test('native publication after a playlist bell is removed is withdrawn',
+      () async {
+    final bell = PlaylistNotification('playlist', 5, 123, 'A playlist');
+    await fileDb.upsertPlaylistNotification(bell);
+    pendingNotification = Completer<bool>();
+    final checking = checkForNewVideos();
+    for (var attempt = 0; sent.isEmpty && attempt < 100; attempt++) {
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+    }
+    expect(sent, hasLength(1));
+    await fileDb.deletePlaylistNotification(bell);
+    pendingNotification!.complete(true);
+    await checking;
+    expect(cancelled, [sent.single['id']]);
   });
 
   test('native publication finishing after a profile switch is withdrawn',

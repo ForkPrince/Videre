@@ -32,6 +32,7 @@ import 'package:clipious/music/models/music_playlist.dart';
 import 'package:clipious/music/services/music_catalog_service.dart';
 import 'package:clipious/music/services/music_library_service.dart';
 import 'package:clipious/music/views/screens/music.dart';
+import 'package:clipious/music/views/screens/music_device_collections.dart';
 import 'package:clipious/music/views/screens/music_mode.dart';
 import 'package:clipious/network/gateway_context.dart';
 import 'package:clipious/player/states/interfaces/media_player.dart';
@@ -46,6 +47,8 @@ import 'package:clipious/router.dart';
 import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/models/media_event.dart';
 import 'package:clipious/player/models/playback_session.dart';
+import 'package:clipious/search/models/search_suggestion.dart';
+import 'package:clipious/search/states/search.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
@@ -78,6 +81,7 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart' as cache;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import 'music/music_recommendation_playability_fixture.dart';
 import 'test_app_cubit.dart';
 import 'test_player_cubit.dart';
 import 'test_settings_cubit.dart';
@@ -106,6 +110,14 @@ class _TestService extends Service {
 
   final List<Video> videos;
   final List<String> transcriptRequests = [];
+  final List<String> suggestionRequests = [];
+
+  @override
+  Future<SearchSuggestion> getSearchSuggestion(String query) async {
+    suggestionRequests.add(query);
+    return SearchSuggestion(query, const []);
+  }
+
   bool loggedIn = true;
   List<Comment> comments = [];
   final commentSorts = <String?>[];
@@ -169,22 +181,28 @@ class _TestService extends Service {
   Future<bool> isLoggedIn() async => loggedIn;
 
   @override
-  Future<List<Subscription>> getRecommendationSubscriptions({
+  Future<({List<Subscription> follows, int rawCount})> getAccountFollows({
     required Server server,
+    void Function(bool Function(), Duration?)? onCachePolicy,
     required Future<void> Function() beforeRequest,
   }) async {
+    if (onCachePolicy == null) {
+      return super
+          .getAccountFollows(server: server, beforeRequest: beforeRequest);
+    }
     await beforeRequest();
-    return const [];
+    return (follows: const <Subscription>[], rawCount: 0);
   }
 
   @override
-  Future<List<Video>> getTrending({String? type}) async {
+  Future<List<Video>> getTrending(
+      {String? type, bool enrichResults = true}) async {
     discoveryRequests++;
     return videos;
   }
 
   @override
-  Future<List<Video>> getPopular() async {
+  Future<List<Video>> getPopular({bool enrichResults = true}) async {
     discoveryRequests++;
     return videos;
   }
@@ -211,6 +229,7 @@ class _TestService extends Service {
       {int? maxResults,
       int? page,
       bool saveLastSeen = true,
+      bool enrichResults = true,
       Server? serverOverride,
       Future<void> Function(Server)? beforeRequest}) async {
     feedRequests.add(page ?? 1);
@@ -237,6 +256,8 @@ class _TestService extends Service {
   Future<VideosWithContinuation> getChannelVideos(
           String channelId, String? continuation,
           {bool saveLastSeen = true,
+          bool enrichResults = true,
+          Future<void> Function()? beforeRequest,
           Server? serverOverride,
           ChannelSortBy sortBy = ChannelSortBy.newest}) async =>
       VideosWithContinuation([], null);
@@ -298,13 +319,27 @@ class _TestMusicCatalog extends MusicCatalogService {
   int searchSongCalls = 0;
   int searchSongCount = 1;
   Completer<void>? pendingArtist;
+  Completer<List<MusicTrack>>? pendingChart;
 
   List<MusicTrack> discoverySongs = const [];
+  List<MusicTrack>? chartSongs;
+
+  @override
+  Future<List<MusicTrack>> getChartSongs(String playlistId,
+      {bool Function()? isCurrent,
+      void Function(List<MusicTrack>)? onPartialResults}) async {
+    if (pendingChart case final request?) return request.future;
+    if (chartSongs case final rows?) return rows;
+    return super.getChartSongs(playlistId,
+        isCurrent: isCurrent, onPartialResults: onPartialResults);
+  }
 
   @override
   Future<List<MusicTrack>> getDiscoverySongs(
       {String? artist,
+      int Function(List<MusicTrack>)? gridSlotsNeeded,
       Set<String> excludeVideoIds = const {},
+      bool includePlaybackWindow = false,
       bool Function()? isCurrent,
       void Function(InvidiousServiceError)? onInstanceFailure,
       void Function(List<MusicTrack>)? onPartialResults}) async {
@@ -392,9 +427,21 @@ Finder _musicSection(MusicDestination section) =>
     find.byKey(ValueKey('music-section-${section.name}'));
 
 void _expectMusicSection(WidgetTester tester, MusicDestination section) {
-  final row = tester.widget<NavigationBar>(_musicNavigation);
-  expect(row.destinations[row.selectedIndex].key,
-      ValueKey('music-section-${section.name}'));
+  if (section == MusicDestination.search) {
+    final pages = tester
+        .widget<PageView>(find.byKey(const PageStorageKey('music-mode-pages')));
+    final layout = tester
+        .element(find.byType(MusicModeScreen))
+        .read<SettingsCubit>()
+        .state
+        .musicLayout;
+    expect(layout.destinations[pages.controller!.page!.round()],
+        MusicDestination.search);
+    expect(find.byType(MusicScreen), findsOneWidget);
+    return;
+  }
+  expect(tester.widget<Semantics>(_musicSection(section)).properties.selected,
+      isTrue);
 }
 
 Future<void> _selectMusicSection(
@@ -535,7 +582,11 @@ Future<void> _pumpHomepage(
       ),
       BlocProvider<DownloadManagerCubit>(
         create: (context) => DownloadManagerCubit(
-            const DownloadManagerState(), context.read<PlayerCubit>()),
+          const DownloadManagerState(),
+          context.read<PlayerCubit>(),
+          // Homepage tests have no native playback-cache service.
+          discoveryBudgetBytes: () async => 1024 * 1024 * 1024,
+        ),
       ),
     ],
     child: MaterialApp.router(
@@ -598,7 +649,7 @@ Future<void> _pumpVideo(WidgetTester tester, Size size,
   addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
   await _pumpHomepage(tester, size,
       playerState: playerState, settingsState: settingsState);
-  unawaited(appRouter.push(VideoRoute(videoId: 'video-0')));
+  unawaited(appRouter.push(VideoRoute(videoId: 'video-0', playNow: false)));
   await tester.pumpAndSettle();
 }
 
@@ -762,6 +813,7 @@ void main() {
         .setMockMethodCallHandler(const MethodChannel('videre/recommendations'),
             (_) async => throw MissingPluginException());
     app_main.isTv = false;
+    app_main.darkColorScheme = const ColorScheme.dark();
     previousCatalog = musicCatalogService;
     musicCatalogService = _TestMusicCatalog();
     globals.service = _TestService(
@@ -788,6 +840,7 @@ void main() {
         version: '1.0.0',
         buildNumber: '1');
     globals.db = await createPlayerTestDatabase();
+    usePlayableMusicFixtures(globals.db);
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(musicOutputChannel, (call) async {
@@ -829,6 +882,62 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(musicOutputChannel, null);
     await globals.db.close();
+  });
+
+  testWidgets('video voice search keeps recognition private until submission',
+      (tester) async {
+    const channel = MethodChannel('videre/music_voice_search');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final transcripts = <Completer<String?>>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'isAvailable') return true;
+      expect(call.method, 'recognize');
+      final result = Completer<String?>();
+      transcripts.add(result);
+      return result.future;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await _pumpHomepage(tester, const Size(320, 640));
+    await _selectPhoneTab(tester, PhoneNavigationItem.search);
+    final field = find.byType(TextField);
+    final search = tester.element(field).read<SearchCubit>();
+    final mic = find.byTooltip('Search by voice');
+    Future<void> listen() async {
+      await tester.tap(mic);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('may send your audio'), findsOneWidget);
+      await tester.tap(find.text('Use microphone'));
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(mic);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(transcripts, isEmpty);
+    await listen();
+    transcripts.single.complete('  river trails  ');
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
+    expect(search.state.queryController.text, 'river trails');
+    expect(search.state.queryController.selection.extentOffset, 12);
+    expect((globals.service as _TestService).suggestionRequests, isEmpty);
+    expect(search.submittedQuery, isEmpty);
+    expect(search.state.searchHistory, isEmpty);
+    await listen();
+    await tester.enterText(field, 'new draft');
+    await tester.enterText(field, 'river trails');
+    transcripts.last.complete('too late');
+    await tester.pumpAndSettle();
+    expect(search.state.queryController.text, 'river trails');
+    await listen();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(search.isClosed, isTrue);
+    transcripts.last.complete('retired');
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets(
@@ -901,6 +1010,26 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final phone in [true, false]) {
+    testWidgets(
+        'Home opens with obsolete and duplicate sections (phone: $phone)',
+        (tester) async {
+      final settings = SettingsState.init();
+      await _pumpHomepage(
+          tester, phone ? const Size(390, 844) : const Size(1024, 768),
+          settingsState: settings.copyWith(settings: {
+            ...settings.settings,
+            appLayoutSettingName: SettingsValue(
+                appLayoutSettingName, 'history,retired,home,history'),
+          }));
+      final nav = find.byType(phone ? NavigationBar : NavigationRail);
+      expect(find.descendant(of: nav, matching: find.byIcon(Icons.history)),
+          findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('tablet navigation keeps search in the app bar', (tester) async {
     await _pumpHomepage(tester, const Size(1024, 768));
     expect(find.byType(NavigationBar), findsNothing);
@@ -913,6 +1042,20 @@ void main() {
             of: find.byType(NavigationRail),
             matching: find.byIcon(Icons.playlist_play)),
         findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('changing repeat leaves the phone navigation bar intact',
+      (tester) async {
+    await _pumpHomepage(tester, const Size(390, 844));
+    final bar = find.byType(NavigationBar);
+    final before = tester.widget<NavigationBar>(bar);
+    final settings = tester.element(bar).read<SettingsCubit>();
+    final repeat = settings.state.playerRepeatMode;
+    await tester.runAsync(settings.setNextRepeatMode);
+    await tester.pumpAndSettle();
+    expect(settings.state.playerRepeatMode, isNot(repeat));
+    expect(tester.widget<NavigationBar>(bar), same(before));
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -1477,18 +1620,23 @@ void main() {
             .map((item) => item.label),
         ['Home', 'Subscriptions', 'History', 'Music', 'Search']);
     expect(primary.selectedIndex, 3);
-    final row = tester.widget<NavigationBar>(_musicNavigation);
+    expect(find.byType(NavigationBar), findsOneWidget);
+    final tabs =
+        find.descendant(of: _musicNavigation, matching: find.byType(Text));
+    expect(tester.widgetList<Text>(tabs).map((item) => item.data),
+        ['For you', 'Charts', 'Genres', 'Library']);
     expect(
-        row.destinations
-            .cast<NavigationDestination>()
-            .map((destination) => destination.label),
-        ['Home', 'Search', 'Library']);
-    expect(row.destinations.map((destination) => destination.key), [
-      for (final section in MusicDestination.values)
-        ValueKey('music-section-${section.name}'),
-    ]);
-    expect(tester.getRect(_musicNavigation).bottom,
-        closeTo(tester.getRect(navigation).top, 0.01));
+        tester.getRect(_musicNavigation).bottom,
+        lessThanOrEqualTo(tester
+            .getRect(find.byKey(const PageStorageKey('music-home')))
+            .top));
+    expect(
+        find.byKey(const ValueKey('music-home-edit-interests')), findsNothing);
+    expect(find.text('Starter artists'), findsNothing);
+    expect(
+        find.descendant(
+            of: find.byType(AppBar), matching: find.byTooltip('Search')),
+        findsOneWidget);
     for (final section in MusicDestination.values) {
       final target = _musicSection(section);
       expect(target.hitTestable(), findsOneWidget);
@@ -1532,10 +1680,327 @@ void main() {
   });
 
   testWidgets(
+      'phone Music keeps charts and genres separate and restores each position',
+      (tester) async {
+    final catalog = musicCatalogService as _TestMusicCatalog;
+    catalog.discoverySongs = List.generate(
+        12,
+        (index) => MusicTrack(
+              videoId: 'onphone${index.toString().padLeft(4, '0')}',
+              title: 'Discover song $index',
+              artists: const ['A new artist'],
+              isArtTrack: true,
+              isListed: true,
+            ));
+    catalog.chartSongs = List.generate(
+        12,
+        (index) => MusicTrack(
+              videoId: 'chartid${index.toString().padLeft(4, '0')}',
+              title: 'Chart song $index',
+              artists: const ['Music channel - Topic'],
+              artistLinks: const [
+                MusicArtist(id: 'UCmusic', name: 'Music channel - Topic')
+              ],
+              playlistIndex: index,
+              isArtTrack: true,
+              isListed: true,
+            ));
+    final server = await tester.runAsync(globals.db.getCurrentlySelectedServer);
+    await _pumpHomepage(tester, const Size(360, 680),
+        initialApp: TestAppCubit(AppState(0, server, HomeLayout())));
+    await _selectPhoneTab(tester, PhoneNavigationItem.music);
+    final home = find.byKey(const PageStorageKey('music-home'));
+    final first = find.byKey(const ValueKey('music-discovery-onphone0000'));
+    expect(first.hitTestable(), findsOneWidget);
+    expect(tester.getTopLeft(first).dy,
+        lessThan(tester.getTopLeft(find.text('Saved songs')).dy));
+    final genres = find.byKey(const ValueKey('music-home-filter-genres'));
+    final charts = find.byKey(const ValueKey('music-home-filter-charts'));
+    Future<void> choose(Finder destination) async {
+      await tester.tap(destination);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Semantics>(destination).properties.selected, isTrue);
+    }
+
+    double offset(Finder list) => tester
+        .state<ScrollableState>(
+            find.descendant(of: list, matching: find.byType(Scrollable)).first)
+        .position
+        .pixels;
+    final shortcut = find.byKey(const ValueKey('music-home-discover'));
+    await tester.ensureVisible(shortcut);
+    await tester.pumpAndSettle();
+    final discoveries = catalog.discoveryCalls;
+    expect(first.hitTestable(), findsNothing);
+    await tester.tap(shortcut);
+    await tester.pumpAndSettle();
+    expect(first.hitTestable(), findsOneWidget);
+    expect(catalog.discoveryCalls, discoveries);
+    await tester.drag(home, const Offset(0, -220));
+    await tester.pumpAndSettle();
+    final homeOffset = offset(home);
+    expect(homeOffset, greaterThan(0));
+    await choose(charts);
+    expect(first, findsNothing);
+    expect(find.text('Saved songs'), findsNothing);
+    final chart = find.byKey(const ValueKey('music-home-chart'));
+    final chartList = find.byKey(const PageStorageKey('music-home-charts'));
+    expect(offset(chartList), 0);
+    expect(find.text('Chart song 0').hitTestable(), findsOneWidget);
+    expect(find.text('Music channel - Topic'), findsNothing);
+    expect(
+        find.byKey(const ValueKey('music-home-choose-source')), findsNothing);
+    for (final source in [
+      'youtubeMusic',
+      'spotify',
+      'appleMusic',
+      'amazonMusic'
+    ]) {
+      expect(
+          find.byKey(ValueKey('music-chart-source-$source')), findsOneWidget);
+    }
+    await tester.tap(
+        find.descendant(of: chart, matching: find.text('Music channel')).first);
+    await tester.pumpAndSettle();
+    expect(find.text('Channel uploads'), findsOneWidget);
+    expect(find.text('Songs'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('music-home-chart')), findsOneWidget);
+    await choose(genres);
+    expect(chart, findsNothing);
+    expect(find.text('Manage genres'), findsOneWidget);
+    final genreList = find.byKey(const PageStorageKey('music-home-genres'));
+    expect(offset(genreList), 0);
+    await tester.drag(genreList, const Offset(0, -280));
+    await tester.pumpAndSettle();
+    final genreOffset = offset(genreList);
+    expect(genreOffset, greaterThan(0));
+    await _selectMusicSection(tester, MusicDestination.home);
+    expect(offset(home), closeTo(homeOffset, 0.01));
+    await _selectMusicSection(tester, MusicDestination.library);
+    await choose(genres);
+    expect(offset(genreList), closeTo(genreOffset, 0.01));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'Music chart icons and genre picker keep the song and player in place',
+      (tester) async {
+    final catalog = musicCatalogService as _TestMusicCatalog;
+    catalog.chartSongs = const [
+      MusicTrack(
+          videoId: 'chartid0000',
+          title: 'Chart song',
+          artists: ['Performer'],
+          isArtTrack: true,
+          isListed: true)
+    ];
+    final server = await tester.runAsync(globals.db.getCurrentlySelectedServer);
+    await _pumpHomepage(tester, const Size(360, 680),
+        playerState: PlayerState.init([_navigationSong]).copyWith(
+            currentlyPlaying: _navigationSong, isAudio: true, isHidden: false),
+        initialApp: TestAppCubit(AppState(0, server, HomeLayout())));
+    await _selectPhoneTab(tester, PhoneNavigationItem.music);
+    await tester.tap(find.byKey(const ValueKey('music-home-filter-charts')));
+    await tester.pumpAndSettle();
+    final song = find.text('Chart song');
+    final mini = find.byKey(const ValueKey('music-mini-player'));
+    final start = tester.getRect(mini);
+    expect(song.hitTestable(), findsOneWidget);
+    expect(find.byTooltip('Spotify').hitTestable(), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('music-home-chart-genres')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('music-chart-genre-all')), findsOneWidget);
+    expect(tester.getRect(mini), start);
+    expect(song, findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(song.hitTestable(), findsOneWidget);
+    expect(tester.getRect(mini), start);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('phone Music leaves a loading chart during rapid section changes',
+      (tester) async {
+    final catalog = musicCatalogService as _TestMusicCatalog;
+    final held = catalog.pendingChart = Completer<List<MusicTrack>>();
+    final server = await tester.runAsync(globals.db.getCurrentlySelectedServer);
+    await _pumpHomepage(tester, const Size(360, 620),
+        initialApp: TestAppCubit(AppState(0, server, HomeLayout())));
+    await _selectPhoneTab(tester, PhoneNavigationItem.music);
+    final charts = find.byKey(const ValueKey('music-home-filter-charts'));
+    final genres = find.byKey(const ValueKey('music-home-filter-genres'));
+    for (final tab in [
+      charts,
+      genres,
+      charts,
+      _musicSection(MusicDestination.library),
+      genres
+    ]) {
+      await tester.tap(tab);
+      await tester.pump();
+    }
+    expect(tester.widget<Semantics>(genres).properties.selected, isTrue);
+    const songs = [
+      MusicTrack(
+          videoId: 'chartlate01',
+          title: 'Late chart song',
+          artists: ['Lena Shore'],
+          playlistIndex: 0,
+          isArtTrack: true,
+          isListed: true)
+    ];
+    catalog.pendingChart = null;
+    catalog.chartSongs = songs;
+    held.complete(songs);
+    await tester.pumpAndSettle();
+    expect(find.text('Manage genres'), findsOneWidget);
+    expect(find.text('Late chart song'), findsNothing);
+    expect(tester.testTextInput.isVisible, isFalse);
+    await tester.tap(charts);
+    await tester.pumpAndSettle();
+    expect(find.text('Late chart song').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final size in [
+    const Size(320, 453),
+    const Size(568, 320),
+    const Size(360, 320)
+  ]) {
+    testWidgets('phone Music sections with large text and a player fit $size',
+        (tester) async {
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final catalog = musicCatalogService as _TestMusicCatalog;
+      if (size.width == 360) {
+        tester.view.padding = const FakeViewPadding(left: 24, right: 24);
+        addTearDown(tester.view.resetPadding);
+      }
+      const title = 'A long song title with a featured guest and an edition';
+      catalog.chartSongs = const [
+        MusicTrack(
+            videoId: 'chartsize01',
+            title: title,
+            artists: ['Long display name - Topic'],
+            playlistIndex: 0,
+            isArtTrack: true,
+            isListed: true)
+      ];
+      final server =
+          await tester.runAsync(globals.db.getCurrentlySelectedServer);
+      await _pumpHomepage(tester, size,
+          initialApp: TestAppCubit(AppState(0, server, HomeLayout())),
+          playerState: PlayerState.init([_navigationSong]).copyWith(
+              currentlyPlaying: _navigationSong,
+              isAudio: true,
+              isHidden: false));
+      await _selectPhoneTab(tester, PhoneNavigationItem.music);
+      final charts = find.byKey(const ValueKey('music-home-filter-charts'));
+      final genres = find.byKey(const ValueKey('music-home-filter-genres'));
+      final library = _musicSection(MusicDestination.library);
+      for (final tab in [
+        charts,
+        genres,
+        library,
+        _musicSection(MusicDestination.home)
+      ]) {
+        expect(tab.hitTestable(), findsOneWidget);
+        expect(tester.getSize(tab).shortestSide, greaterThanOrEqualTo(48));
+        await tester.tap(tab);
+        await tester.pumpAndSettle();
+        expect(tester.widget<Semantics>(tab).properties.selected, isTrue);
+        expect(tester.takeException(), isNull);
+        if (tab == charts) {
+          final list = find.byKey(const PageStorageKey('music-home-charts'));
+          await tester.scrollUntilVisible(find.text(title), 140,
+              scrollable: find
+                  .descendant(of: list, matching: find.byType(Scrollable))
+                  .first);
+          await tester.pumpAndSettle();
+          expect(find.text(title).hitTestable(), findsOneWidget);
+          expect(find.text('Long display name - Topic'), findsNothing);
+        } else if (tab == library) {
+          final saved =
+              find.byKey(const ValueKey('music-library-shortcut-songs'));
+          await tester.ensureVisible(saved);
+          await tester.pumpAndSettle();
+          expect(saved.hitTestable(), findsOneWidget);
+          if (size.width > size.height) {
+            final menu =
+                find.byKey(const ValueKey('music-library-category-menu'));
+            expect(menu.hitTestable(), findsOneWidget);
+            await tester.tap(menu);
+            await tester.pumpAndSettle();
+            await tester
+                .tap(find.byKey(const ValueKey('music-library-tab-songs')));
+            await tester.pumpAndSettle();
+            expect(saved, findsNothing);
+            await tester.tap(menu);
+            await tester.pumpAndSettle();
+            await tester
+                .tap(find.byKey(const ValueKey('music-library-tab-all')));
+            await tester.pumpAndSettle();
+            expect(saved.hitTestable(), findsOneWidget);
+          }
+        }
+      }
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets(
+      'phone Music edits interests in customization and respects hidden Discover',
+      (tester) async {
+    await _pumpHomepage(tester, const Size(320, 600));
+    await _selectPhoneTab(tester, PhoneNavigationItem.music);
+    final edit = find.byKey(const ValueKey('music-home-edit'));
+    final settings = tester.element(edit).read<SettingsCubit>();
+    final interests = find.byKey(const ValueKey('music-home-edit-interests'));
+    expect(interests, findsNothing);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(interests, 240,
+        scrollable: find
+            .descendant(
+                of: find.byType(ReorderableListView),
+                matching: find.byType(Scrollable))
+            .first);
+    await tester.pumpAndSettle();
+    expect(interests.hitTestable(), findsOneWidget);
+    expect(find.text('Starter artists'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => settings.setMusicLayout(settings
+        .state.musicLayout
+        .copyWith(homeSections: const [MusicHomeSection.listenNow()])));
+    await tester.pumpAndSettle();
+    expect(
+        find.byKey(const ValueKey('music-home-filter-charts')), findsNothing);
+    expect(
+        find.byKey(const ValueKey('music-home-filter-genres')), findsNothing);
+    expect(find.text('Saved songs'), findsOneWidget);
+    await _selectMusicSection(tester, MusicDestination.library);
+    await _selectMusicSection(tester, MusicDestination.home);
+    expect(edit.hitTestable(), findsOneWidget);
+  });
+
+  testWidgets(
       'reselecting a Music destination refreshes and scrolls only its active list',
       (tester) async {
     final catalog = musicCatalogService as _TestMusicCatalog;
     catalog.searchSongCount = 35;
+    catalog.discoverySongs = List.generate(
+        12,
+        (index) => MusicTrack(
+            videoId: 'discogs${index.toString().padLeft(4, '0')}',
+            title: 'Music discovery $index',
+            artists: const ['Fixture artist'],
+            isArtTrack: true,
+            isListed: true));
     final library =
         MusicLibraryService.forProfile(globals.db, globals.db.profileId);
     await tester.runAsync(() async {
@@ -1548,7 +2013,6 @@ void main() {
         ));
       }
     });
-    app_main.darkColorScheme = const ColorScheme.dark();
     const position = Duration(seconds: 18);
     final initial = SettingsState.init();
     final layout = const MusicLayout.defaults().copyWith(destinations: const [
@@ -1658,8 +2122,8 @@ void main() {
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     await tester.pump();
     final searchTab = _musicSection(MusicDestination.search);
-    final searchIcon = find.descendant(
-        of: searchTab, matching: find.byIcon(MusicDestination.search.icon));
+    final searchIcon =
+        find.descendant(of: searchTab, matching: find.byIcon(Icons.refresh));
     Focus.of(tester.element(searchIcon)).requestFocus();
     await tester.pump();
     expect(Focus.of(tester.element(searchIcon)).hasPrimaryFocus, isTrue);
@@ -1706,6 +2170,173 @@ void main() {
         const ValueKey('main-navigation-music'));
     expect(player.state.currentlyPlaying, _navigationSong);
     expect(player.state.position, position);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final tablet in [false, true]) {
+    testWidgets(
+        'Music Library opens local search and returns to its category on ${tablet ? 'tablet' : 'phone'}',
+        (tester) async {
+      final catalog = musicCatalogService as _TestMusicCatalog;
+      final library =
+          MusicLibraryService.forProfile(globals.db, globals.db.profileId);
+      await tester.runAsync(() => library.save(const MusicLibraryEntry(
+            kind: MusicLibraryKind.song,
+            id: 'cafelibrary',
+            title: 'Café by the river',
+            subtitle: 'Fixture artist',
+          )));
+      await _pumpHomepage(
+          tester, tablet ? const Size(1024, 768) : const Size(360, 720));
+      if (tablet) {
+        await tester.tap(find.descendant(
+            of: find.byType(NavigationRail), matching: find.text('Music')));
+        await tester.pumpAndSettle();
+      } else {
+        await _selectPhoneTab(tester, PhoneNavigationItem.music);
+      }
+      final field = find.byKey(const ValueKey('music-search'));
+      TextField input() => tester.widget<TextField>(field);
+      await _selectMusicSection(tester, MusicDestination.search);
+      await tester.enterText(field, 'online draft');
+      await _selectMusicSection(tester, MusicDestination.library);
+      final playlists =
+          find.byKey(const ValueKey('music-library-tab-playlists'));
+      await tester.tap(playlists);
+      await tester.pumpAndSettle();
+      final search = find.byTooltip('Search your music library');
+      expect(search.hitTestable(), findsOneWidget);
+      await tester.tap(search);
+      await tester.pumpAndSettle();
+      expect(input().decoration!.hintText, 'Search your music library');
+      expect(input().focusNode!.hasFocus, isTrue);
+      expect(input().controller!.text, isEmpty);
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      expect(tester.testTextInput.isVisible, isTrue);
+      expect(
+          tester.testTextInput.setClientArgs!['enableIMEPersonalizedLearning'],
+          isFalse);
+      tester.testTextInput.enterText('cafe river');
+      await tester.pumpAndSettle();
+      expect(input().controller!.text, 'cafe river');
+      expect(find.text('Café by the river').hitTestable(), findsOneWidget);
+      await tester
+          .tap(find.byKey(const ValueKey('music-search-source-online')));
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      expect(
+          tester.testTextInput.setClientArgs!['enableIMEPersonalizedLearning'],
+          isTrue);
+      expect(input().controller!.text, 'online draft');
+      await tester
+          .tap(find.byKey(const ValueKey('music-search-source-library')));
+      await tester.pumpAndSettle();
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      expect(
+          tester.testTextInput.setClientArgs!['enableIMEPersonalizedLearning'],
+          isFalse);
+      expect(input().controller!.text, 'cafe river');
+      final clear = find.byKey(const ValueKey('music-library-search-clear'));
+      await tester.tap(clear);
+      await tester.pumpAndSettle();
+      expect(input().controller!.text, isEmpty);
+      expect(input().focusNode!.hasFocus, isTrue);
+      tester.testTextInput.enterText('fixture artist');
+      await tester.pumpAndSettle();
+      expect(find.text('Café by the river').hitTestable(), findsOneWidget);
+      expect(catalog.searchSongCalls, 0);
+      await tester.tap(find.byKey(const ValueKey('music-library-search-back')));
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(playlists).selected, isTrue);
+      await tester.tap(search);
+      await tester.pumpAndSettle();
+      expect(input().controller!.text, 'fixture artist');
+      expect(tester.testTextInput.hasAnyClients, isTrue);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(playlists).selected, isTrue);
+      await _selectMusicSection(tester, MusicDestination.home);
+      if (tablet) {
+        await _selectMusicSection(tester, MusicDestination.search);
+        await tester
+            .tap(find.byKey(const ValueKey('music-search-source-online')));
+        await tester.pumpAndSettle();
+      } else {
+        await _selectMusicSection(tester, MusicDestination.search);
+      }
+      expect(input().controller!.text, 'online draft');
+      if (!tablet) {
+        expect(tester.testTextInput.hasAnyClients, isTrue);
+        expect(
+            tester
+                .testTextInput.setClientArgs!['enableIMEPersonalizedLearning'],
+            isTrue);
+        tester.testTextInput.enterText('another draft');
+        await tester.pumpAndSettle();
+        expect(input().controller!.text, 'another draft');
+      }
+      expect(catalog.searchSongCalls, 0);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('Library song artists open their music and respect selection',
+      (tester) async {
+    final library =
+        MusicLibraryService.forProfile(globals.db, globals.db.profileId);
+    await tester.runAsync(() => library.save(const MusicLibraryEntry(
+          kind: MusicLibraryKind.song,
+          id: 'cafelibrary',
+          title: 'Saved rehearsal',
+          subtitle: 'Music channel - Topic',
+          artistCredits: [
+            MusicArtistCredit(
+                name: 'Music channel - Topic', id: 'UC1111111111111111111111')
+          ],
+        )));
+    await _pumpHomepage(tester, const Size(360, 720));
+    await _selectPhoneTab(tester, PhoneNavigationItem.music);
+    await _selectMusicSection(tester, MusicDestination.library);
+    await tester.tap(find.byKey(const ValueKey('music-library-tab-songs')));
+    await tester.pumpAndSettle();
+    for (final grid in [false, true]) {
+      if (grid) {
+        await tester.tap(find.byKey(const ValueKey('music-library-layout')));
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.view_list), findsOneWidget);
+      }
+      expect(find.text('Saved rehearsal').hitTestable(), findsOneWidget);
+      expect(find.textContaining(' - Topic'), findsNothing);
+      await tester.tap(find.text('Music channel').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('Channel uploads'), findsOneWidget);
+      expect(find.text('Songs'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+    }
+    await tester.tap(find.byTooltip('Search your music library'));
+    await tester.pumpAndSettle();
+    tester.testTextInput.enterText('rehearsal');
+    await tester.pumpAndSettle();
+    expect(find.text('Saved rehearsal').hitTestable(), findsOneWidget);
+    expect(find.textContaining(' - Topic'), findsNothing);
+    await tester.tap(find.text('Music channel').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.text('Channel uploads'), findsOneWidget);
+    expect(find.text('Songs'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('rehearsal'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.check_box_outline_blank).hitTestable());
+    await tester.pumpAndSettle();
+    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isTrue);
+    await tester.tap(find.textContaining('Music channel').hitTestable());
+    await tester.pumpAndSettle();
+    expect(find.text('Channel uploads'), findsNothing);
+    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isFalse);
+    expect(find.text('Saved rehearsal').hitTestable(), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -1776,9 +2407,75 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('Music browsing keeps playback compact and yields to Search',
+      (tester) async {
+    addTearDown(tester.view.resetViewInsets);
+    final playing = PlayerState.init([_navigationSong]).copyWith(
+      currentlyPlaying: _navigationSong,
+      isAudio: true,
+      isHidden: false,
+    );
+    const saved = PlaybackSession(
+        videos: [_navigationSong],
+        currentId: 'musicnav001',
+        seconds: 8,
+        audio: true);
+    late _SuspendedMusicPlayer player;
+    await _pumpHomepage(tester, const Size(360, 680), createPlayer: (settings) {
+      return player = _SuspendedMusicPlayer(playing, settings)..setMusic(saved);
+    });
+    // The widget fixture has no native decoder to deliver the Play event.
+    player.setEvent(
+        const MediaEvent(state: MediaState.playing, type: MediaEventType.play));
+    await tester.pumpAndSettle();
+    expect(player.state.isPlaying, isTrue);
+    await _selectPhoneTab(tester, PhoneNavigationItem.music);
+    final mini = find.byKey(const ValueKey('music-mini-player'));
+    final expand = find.byKey(const ValueKey('music-mini-expand'));
+    final pause = find.byKey(const ValueKey('music-mini-play'));
+    void expectCompactDock() {
+      expect(find.byKey(const ValueKey('suspended-music')), findsNothing);
+      expect(tester.getSize(mini).height, lessThan(targetHeight));
+      expect(tester.getRect(mini).bottom,
+          closeTo(tester.getRect(_phoneNavigation).top, 0.01));
+      expect(tester.getSize(_musicNavigation).height, 48);
+      expect(tester.getSize(_phoneNavigation).height, 48);
+      for (final action in [expand, pause]) {
+        expect(action.hitTestable(), findsOneWidget);
+        expect(tester.getSize(action).shortestSide, greaterThanOrEqualTo(48));
+      }
+    }
+
+    expectCompactDock();
+    await _selectMusicSection(tester, MusicDestination.library);
+    expectCompactDock();
+    await _selectMusicSection(tester, MusicDestination.search);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 280);
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('music-search'));
+    expect(field.hitTestable(), findsOneWidget);
+    expect(expand.hitTestable(), findsNothing);
+    expect(pause.hitTestable(), findsNothing);
+    expect(tester.getRect(find.byType(MusicScreen)).bottom, closeTo(400, 0.01));
+    tester.testTextInput.hide();
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expectCompactDock();
+    expect(tester.getRect(find.byType(MusicScreen)).bottom,
+        closeTo(tester.getRect(mini).top, 0.01));
+    await _selectPhoneTab(tester, PhoneNavigationItem.history);
+    expect(_musicNavigation.hitTestable(), findsNothing);
+    expect(tester.getSize(_phoneNavigation).height, greaterThan(48));
+    expect(tester.getRect(_phoneNavigation).bottom,
+        closeTo(tester.getRect(mini).top, 0.01));
+    expect(player.state.isPlaying, isTrue);
+    expect(player.state.currentlyPlaying, _navigationSong);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('Music fits playback, navigation and keyboard on a short phone',
       (tester) async {
-    app_main.darkColorScheme = const ColorScheme.dark();
     addTearDown(tester.view.resetViewInsets);
     await _pumpHomepage(tester, const Size(320, 453),
         playerState: PlayerState.init([_navigationSong]).copyWith(
@@ -1792,9 +2489,9 @@ void main() {
       expect(find.byKey(const ValueKey('music-mini-expand')).hitTestable(),
           findsOneWidget);
       expect(tester.getRect(mini).bottom,
-          lessThanOrEqualTo(tester.getRect(_musicNavigation).top + 0.01));
-      expect(tester.getRect(_musicNavigation).bottom,
           closeTo(tester.getRect(_phoneNavigation).top, 0.01));
+      expect(tester.getRect(_musicNavigation).bottom,
+          lessThan(tester.getRect(mini).top));
     }
 
     expectDocked();
@@ -1839,10 +2536,97 @@ void main() {
   });
 
   testWidgets(
+      'Nested device artist search leaves room to tap results above the keyboard',
+      (tester) async {
+    const tree = 'content://provider/tree/music';
+    final library = LocalMusicLibrary(visibilityDatabase: () => globals.db);
+    addTearDown(library.dispose);
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        localMusicChannel,
+        (call) async => switch (call.method) {
+              'getFolder' => {
+                  'uri': tree,
+                  'name': 'Music',
+                  'selectionId': 'test'
+                },
+              'checkFolderAccess' => true,
+              'listTracks' => [
+                  {
+                    'uri': '$tree/document/1',
+                    'genre': 'Jazz',
+                    'artist': 'Device artist',
+                    'album': 'Device album',
+                    'albumKey': 'a' * 64,
+                    'title': 'Device track',
+                  }
+                ],
+              _ => throw MissingPluginException(call.method),
+            });
+    await library.initialize();
+    await library.refresh();
+    tester.view.padding = const FakeViewPadding(top: 24);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewInsets);
+    await _pumpHomepage(tester, const Size(320, 453),
+        playerState: PlayerState.init([_navigationSong]).copyWith(
+          currentlyPlaying: _navigationSong,
+          isAudio: true,
+          isHidden: false,
+        ));
+    await _selectPhoneTab(tester, PhoneNavigationItem.music);
+    await _selectMusicSection(tester, MusicDestination.library);
+    unawaited(openMusicDeviceCollections(
+        tester.element(find.byType(MusicLibraryPage)),
+        library,
+        MusicDeviceCollection.genres,
+        collectionKey: 'jazz'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('device artist')));
+    await tester.pumpAndSettle();
+    final mini = find.byKey(const ValueKey('music-mini-expand'));
+    expect(mini.hitTestable(), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('music-device-artist-search')));
+    await tester.pumpAndSettle();
+    final query = find.byKey(const ValueKey('music-artist-search-query'));
+    await tester.enterText(query, 'album');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 100);
+    await tester.pumpAndSettle();
+    expect(mini.hitTestable(), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'Device artist'), findsOneWidget);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 280);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(query.hitTestable(), findsOneWidget);
+    expect(mini.hitTestable(), findsNothing);
+    expect(tester.testTextInput.isVisible, isTrue);
+    expect(find.byType(BackButton).hitTestable(), findsOneWidget);
+    expect(tester.widget<TextField>(query).decoration!.labelText,
+        'Search artist: Device artist');
+    final results = find.byKey(const ValueKey('album'));
+    expect(tester.getRect(results).bottom, closeTo(453 - 280, .01));
+    expect(tester.getSize(results).height,
+        greaterThanOrEqualTo(kMinInteractiveDimension));
+    final result = find.descendant(
+      of: results,
+      matching: find.text('Device album', skipOffstage: false),
+      skipOffstage: false,
+    );
+    await tester.ensureVisible(result);
+    await tester.pumpAndSettle();
+    expect(result.hitTestable(), findsOneWidget);
+    await tester.tap(result);
+    await tester.pumpAndSettle();
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(find.text('Device track').hitTestable(), findsOneWidget);
+    expect(mini.hitTestable(), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
       'Music Back from Now Playing and Settings restores the dock and Search',
       (tester) async {
     (musicCatalogService as _TestMusicCatalog).searchSongCount = 25;
-    app_main.darkColorScheme = const ColorScheme.dark();
     await _pumpHomepage(tester, const Size(390, 844),
         playerState: PlayerState.init([_navigationSong]).copyWith(
           currentlyPlaying: _navigationSong,
@@ -1869,9 +2653,9 @@ void main() {
     final expand = find.byKey(const ValueKey('music-mini-expand'));
     void expectPlaybackStack() {
       expect(tester.getRect(mini).bottom,
-          lessThanOrEqualTo(tester.getRect(_musicNavigation).top + 0.01));
-      expect(tester.getRect(_musicNavigation).bottom,
           closeTo(tester.getRect(_phoneNavigation).top, 0.01));
+      expect(tester.getRect(_musicNavigation).bottom,
+          lessThan(tester.getRect(mini).top));
       expect(tester.getRect(results).bottom,
           lessThanOrEqualTo(tester.getRect(mini).top + 0.01));
       expect(expand.hitTestable(), findsOneWidget);
@@ -1960,8 +2744,8 @@ void main() {
         .read<SettingsCubit>();
     final layout = MusicLayout(
       destinations: const [
-        MusicDestination.home,
         MusicDestination.library,
+        MusicDestination.home,
         MusicDestination.search
       ],
       shortcuts: const [MusicShortcut.discover, MusicShortcut.library],
@@ -1969,9 +2753,9 @@ void main() {
     await tester.runAsync(() => settings.setMusicLayout(layout));
     await tester.pumpAndSettle();
     final library = _musicSection(MusicDestination.library);
-    final search = _musicSection(MusicDestination.search);
+    final home = _musicSection(MusicDestination.home);
     _expectMusicSection(tester, MusicDestination.library);
-    expect(tester.getCenter(library).dx, lessThan(tester.getCenter(search).dx));
+    expect(tester.getCenter(library).dx, lessThan(tester.getCenter(home).dx));
     expect(find.byKey(const ValueKey('music-library-shortcut-songs')),
         findsOneWidget);
 
@@ -2140,8 +2924,7 @@ void main() {
   });
 
   for (final phone in [true, false]) {
-    testWidgets(
-        'Listen now shares its header with Music actions (phone: $phone)',
+    testWidgets('Music actions share the section header (phone: $phone)',
         (tester) async {
       await _pumpHomepage(
           tester, phone ? const Size(390, 844) : const Size(1024, 768));
@@ -2156,13 +2939,14 @@ void main() {
       final action = find.byKey(const ValueKey('music-home-edit'));
       expect(tester.widget(action), isA<IconButton>());
       final appBar = find.ancestor(of: action, matching: find.byType(AppBar));
-      final title =
-          find.descendant(of: appBar, matching: find.text('Listen now'));
+      final heading = phone ? 'Music' : 'Listen now';
+      final title = find.descendant(of: appBar, matching: find.text(heading));
       final settings =
           find.descendant(of: appBar, matching: find.byTooltip('Settings'));
       expect(title, findsOneWidget);
-      expect(find.text('Listen now'), findsOneWidget);
-      expect(find.widgetWithText(AppBar, 'Music'), findsNothing);
+      expect(find.widgetWithText(AppBar, heading), findsOneWidget);
+      expect(find.widgetWithText(AppBar, phone ? 'Listen now' : 'Music'),
+          findsNothing);
       expect(settings, findsOneWidget);
       expect(tester.getCenter(action).dy, tester.getCenter(settings).dy);
       expect(tester.getRect(action).right,
@@ -2179,6 +2963,49 @@ void main() {
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(action.hitTestable(), findsOneWidget);
+    });
+  }
+
+  for (final categories in [true, false]) {
+    final name = categories ? 'category' : 'overflow';
+    testWidgets('Music Library $name menu survives a rotation with the player',
+        (tester) async {
+      const landscape = Size(568, 320);
+      const portrait = Size(320, 568);
+      await _pumpHomepage(tester, categories ? landscape : portrait,
+          playerState: PlayerState.init([_navigationSong]).copyWith(
+              currentlyPlaying: _navigationSong,
+              isAudio: true,
+              isHidden: false));
+      await _selectPhoneTab(tester, PhoneNavigationItem.music);
+      await _selectMusicSection(tester, MusicDestination.library);
+      final button = find.byKey(ValueKey(
+          categories ? 'music-library-category-menu' : 'music-library-more'));
+      final mini = find.byKey(const ValueKey('music-mini-player'));
+      final start = tester.getRect(mini);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(mini), start);
+      tester.view.physicalSize = categories ? portrait : landscape;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      if (categories) {
+        final songs = find.byWidgetPredicate((widget) =>
+            widget is CheckedPopupMenuItem &&
+            widget.key == const ValueKey('music-library-tab-songs'));
+        expect(songs.hitTestable(), findsOneWidget);
+        await tester.tap(songs);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('music-library-shortcut-songs')),
+            findsNothing);
+      } else {
+        expect(find.text('Listening statistics').hitTestable(), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(button.hitTestable(), findsOneWidget);
+      }
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
     });
   }
 
@@ -2320,7 +3147,6 @@ void main() {
   for (final homeBrightness in [Brightness.light, Brightness.dark]) {
     testWidgets('Music status icons follow $homeBrightness Home after closing',
         (tester) async {
-      app_main.darkColorScheme = const ColorScheme.dark();
       tester.view.padding = const FakeViewPadding(top: 24);
       addTearDown(tester.view.resetPadding);
       const song = Video(
@@ -2389,6 +3215,9 @@ void main() {
     expect(find.text('Channel uploads'), findsNothing);
     expect(find.text('Search result kept query'), findsOneWidget);
 
+    final retainedQuery = tester
+        .widget<TextField>(find.byKey(const ValueKey('music-search')))
+        .controller!;
     await tester.tap(find.widgetWithText(TextButton, 'Music channel'));
     await tester.pumpAndSettle();
     await _selectPhoneTab(tester, PhoneNavigationItem.history);
@@ -2401,12 +3230,8 @@ void main() {
     expect(find.text('Channel uploads'), findsOneWidget,
         reason:
             'The hidden Music detail must not consume the video Back action');
-    expect(
-        tester
-            .widget<TextField>(find.byKey(const ValueKey('music-search')))
-            .controller!
-            .text,
-        'kept query');
+    expect(find.byKey(const ValueKey('music-search')), findsNothing);
+    expect(retainedQuery.text, 'kept query');
     await _selectPhoneTab(tester, PhoneNavigationItem.search);
     final field =
         tester.widget<TextField>(find.byKey(const ValueKey('music-search')));
@@ -2632,6 +3457,10 @@ void main() {
     await _selectPhoneTab(tester, PhoneNavigationItem.music);
     expect(row, findsOneWidget);
     expect(find.text('Preview song'), findsOneWidget);
+    expect(tester.getRect(row).top,
+        greaterThan(tester.getRect(_musicNavigation).bottom));
+    expect(tester.getRect(row).bottom,
+        lessThanOrEqualTo(tester.getRect(_phoneNavigation).top - targetHeight));
     expect(find.text('Artist · Road trip · 01:04'), findsOneWidget);
     expect(player.state, same(before));
     expect(player.resumeCalls, 0);
@@ -2972,6 +3801,40 @@ void main() {
   });
 
   for (final surface in ['phone', 'TV row', 'TV grid']) {
+    testWidgets('exhausted subscriptions show No videos and Refresh ($surface)',
+        (tester) async {
+      final api = globals.service as _TestService;
+      api.feedVideos = [];
+      if (surface == 'phone') {
+        await _pumpHomepage(tester, const Size(390, 844), firstIndex: 1);
+      } else {
+        app_main.isTv = true;
+        await tester.pumpWidget(MaterialApp(
+          locale: const Locale('en', 'US'),
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: surface == 'TV grid'
+              ? TvGridScreen(
+                  title: 'Subscriptions',
+                  paginatedVideoList: SubscriptionVideoList())
+              : Scaffold(
+                  body: TvHorizontalVideoList(
+                      paginatedVideoList: SubscriptionVideoList())),
+        ));
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('No videos'), findsOneWidget);
+      expect(find.text('Load more'), findsNothing);
+      api.feedVideos = const [
+        Video(videoId: 'new-upload', title: 'A new upload')
+      ];
+      await tester.tap(find.text('Refresh'));
+      await tester.pumpAndSettle();
+      expect(find.text('A new upload'), findsOneWidget);
+      expect(find.text('No videos'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets(
         'fully hidden subscription pages retry and load older videos ($surface)',
         (tester) async {
@@ -3027,9 +3890,11 @@ void main() {
       if (tv) {
         await tester.sendKeyEvent(LogicalKeyboardKey.select);
       } else {
-        await tester.tap(find.text(
-            AppLocalizations.of(tester.element(find.byType(Player)))!
-                .couldntFetchVideos));
+        final locals =
+            AppLocalizations.of(tester.element(find.byType(Player)))!;
+        expect(find.text(locals.publicFeedUnavailable(locals.subscriptions)),
+            findsOneWidget);
+        await tester.tap(find.widgetWithText(FilledButton, locals.retry));
       }
       await tester.pumpAndSettle();
       expect(service.feedRequests, [1, 2, 2]);
@@ -3372,7 +4237,8 @@ void main() {
     expect(find.text('Saved songs'), findsOneWidget);
 
     // Drag a heading, not a shelf whose horizontal scroll owns the gesture.
-    final musicHeading = find.text('Listen now');
+    final musicHeading =
+        find.descendant(of: find.byType(AppBar), matching: find.text('Music'));
     await tester.ensureVisible(musicHeading);
     final trailingEdgeDrag =
         await tester.startGesture(tester.getCenter(musicHeading));
@@ -3540,7 +4406,8 @@ void main() {
     expect(pager.pixels, musicPage);
 
     // Grab a song lane while a swipe from the heading is still settling.
-    final heading = tester.getCenter(find.text('Listen now'));
+    final heading = tester.getCenter(
+        find.descendant(of: find.byType(AppBar), matching: find.text('Music')));
     final gesture = await tester.startGesture(heading);
     await gesture.moveBy(const Offset(25, 0));
     await gesture.moveBy(const Offset(55, 0));
@@ -3556,7 +4423,9 @@ void main() {
     expect(pager.pixels, musicPage);
 
     // A swipe on the heading still changes the app tab.
-    await tester.drag(find.text('Listen now'), const Offset(280, 0));
+    await tester.drag(
+        find.descendant(of: find.byType(AppBar), matching: find.text('Music')),
+        const Offset(280, 0));
     await tester.pumpAndSettle();
     expect(pager.pixels, lessThan(musicPage));
     expect(tester.takeException(), isNull);
@@ -3635,6 +4504,40 @@ void main() {
             .copyWith(description: 'Preferred plain text')
             .displayDescription,
         'Preferred plain text');
+  });
+
+  testWidgets(
+      'preview puts the chapter rail above the comment and keeps it tappable',
+      (tester) async {
+    final service = globals.service as _TestService;
+    service.videos[0] = service.videos[0].copyWith(
+      lengthSeconds: 95,
+      viewCount: 999,
+      viewCountText: null,
+      description: '0:00 Opening frame\n0:32 Camera setup\n1:15 Final frame',
+    );
+    service.comments = [
+      Comment('Viewer', [], 'viewer', '', false, 'Camera question', 'Today', 0,
+          'preview', false, null, null),
+    ];
+    await _pumpVideo(tester, const Size(390, 844));
+    final rail = find.byKey(const ValueKey('watch-chapter-rail'));
+    final comments = find.byKey(const ValueKey('watch-open-comments'));
+    expect(find.descendant(of: comments, matching: find.text('Comments · 1')),
+        findsOneWidget);
+    expect(
+        find.descendant(
+            of: find.byKey(const ValueKey('watch-metadata-line')),
+            matching: find.textContaining('999 · ')),
+        findsOneWidget);
+    expect(tester.getBottomLeft(rail).dy,
+        lessThanOrEqualTo(tester.getTopLeft(comments).dy));
+    await tester.ensureVisible(comments);
+    await tester.pumpAndSettle();
+    await tester.tap(comments);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ChoiceChip, 'Top'), findsOneWidget);
+    expect(service.commentSorts, ['top']);
   });
 
   testWidgets('phone video preview keeps details and comments on one page',
@@ -4090,6 +4993,61 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('wide Watch reclaims an empty pane when suggestions are hidden',
+      (tester) async {
+    _mockVideoWakelock();
+    const size = Size(1024, 768);
+    final videos = (globals.service as _TestService).videos;
+    videos[0] = videos[0].copyWith(
+        description: 'Details beside the video.',
+        recommendedVideos: [videos[1]]);
+    await _pumpExpandedPlayer(tester, size, selectedIndex: 0);
+    final decoder = find.byKey(const ValueKey('player'));
+    final original = tester.state(decoder);
+    final player = tester.element(decoder).read<PlayerCubit>();
+    final settings = tester.element(decoder).read<SettingsCubit>();
+    final pane = find.byKey(const ValueKey('flow-watch-side-pane'));
+    Future<void> checkPane(bool visible) async {
+      await tester.pumpAndSettle();
+      expect(pane, visible ? findsOneWidget : findsNothing);
+      expect(tester.getSize(decoder).width,
+          visible ? lessThan(size.width) : equals(size.width));
+      expect(tester.state(decoder), same(original));
+    }
+
+    await checkPane(true);
+    await tester.tap(find.byKey(const ValueKey('watch-open-description')));
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => settings.setHideSuggestedVideos(true));
+    await checkPane(true);
+    expect(find.descendant(of: pane, matching: find.byType(TextLinkified)),
+        findsOneWidget);
+    await tester.tap(
+        find.descendant(of: pane, matching: find.byIcon(Icons.close_rounded)));
+    await checkPane(false);
+
+    player.queueVideos([videos[2]]);
+    await checkPane(true);
+    await tester.runAsync(() => settings.setHideSuggestedVideos(false));
+    await checkPane(true);
+    await tester.runAsync(() => settings.setHideSuggestedVideos(true));
+    await checkPane(true);
+    expect(
+        find
+            .descendant(
+                of: pane,
+                matching: find.byKey(const ValueKey('watch-open-queue')))
+            .hitTestable(),
+        findsOneWidget);
+    player.removeVideoFromQueue(videos[2].videoId);
+    await checkPane(false);
+    await tester.runAsync(() => settings.setHideSuggestedVideos(false));
+    await checkPane(true);
+    await tester.runAsync(() => settings.setDistractionFreeMode(true));
+    await checkPane(false);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Flow watch adapts between the related grid and supporting pane',
       (tester) async {
     final service = globals.service as _TestService;
@@ -4361,9 +5319,14 @@ void main() {
     final original = service.videos[0].copyWith(recommendedVideos: [related]);
     service.videos[0] = original;
     late _WatchSelectionPlayer player;
+    final settings = SettingsState.init();
     await _pumpHomepage(
       tester,
       const Size(390, 844),
+      settingsState: settings.copyWith(settings: {
+        ...settings.settings,
+        playerAutoplayOnLoad: SettingsValue(playerAutoplayOnLoad, 'false'),
+      }),
       createPlayer: (settings) => player = _WatchSelectionPlayer(
         PlayerState.init([original]).copyWith(
           currentlyPlaying: original,
@@ -4808,7 +5771,6 @@ void main() {
   testWidgets(
       'player toolbar omits catalog link for device track in mixed queue',
       (tester) async {
-    app_main.darkColorScheme = const ColorScheme.dark();
     final device = _navigationSong.copyWith(
         videoId: 'device:playlist:${'a' * 64}', title: 'Device song');
     await _pumpHomepage(tester, const Size(390, 844),

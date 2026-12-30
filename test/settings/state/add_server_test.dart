@@ -6,6 +6,7 @@ import 'package:clipious/content_filter/community_filter.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' as app;
+import 'package:clipious/network/media_companion.dart';
 import 'package:clipious/network/nerdvpn_access.dart';
 import 'package:clipious/network/network_proxy.dart';
 import 'package:clipious/player/models/backend_playback.dart';
@@ -331,6 +332,44 @@ void main() {
       });
     }
 
+    for (final allow in [false, true]) {
+      test('EU setup offers the rotation and remembers allow=$allow', () async {
+        final platform = debugDefaultTargetPlatformOverride;
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        addTearDown(() => debugDefaultTargetPlatformOverride = platform);
+        mockMediaCompanionTransport();
+        service = _ValidationService()..response.complete();
+        const approved = 'https://eu.yt-comp3.chocolatemoo53.com';
+        final decision = {if (allow) approved};
+        cubit.urlController.text = chocolateMooEuInstanceUrl;
+        cubit.setAdvancedTest(true);
+        Set<String>? savedDecision;
+        final first = await cubit.validateServer(
+          chooseMediaCompanions: (account, offered) async {
+            expect(account.mediaCompanionOrigins, isEmpty);
+            expect(offered, {
+              for (var index = 1; index <= 6; index++)
+                'https://eu.yt-comp$index.chocolatemoo53.com',
+            });
+            return decision;
+          },
+          onMediaCompanionDecision: (chosen) => savedDecision = chosen,
+        );
+        expect(savedDecision, decision);
+        final saved = await db.addAccountWithMediaCompanions(first!,
+            isCurrent: () => true, setupDecision: savedDecision);
+        expect(saved!.mediaCompanionOrigins, decision.toList());
+        expect(db.mediaCompanionDecision(saved), decision);
+
+        final next = await cubit.validateServer(
+            chooseMediaCompanions: (_, __) async =>
+                fail('A saved companion decision must not prompt again'));
+        final added = await db.addAccountWithMediaCompanions(next!,
+            isCurrent: () => true);
+        expect(added!.mediaCompanionOrigins, decision.toList());
+      });
+    }
+
     testWidgets('setup names each host and only approves the checked subset',
         (tester) async {
       tester.view.devicePixelRatio = 1;
@@ -364,6 +403,8 @@ void main() {
       expect(find.text('Allow separate playback hosts?'), findsOneWidget);
       expect(find.textContaining('token=secret'), findsNothing);
       final checkboxes = find.byType(CheckboxListTile);
+      expect(tester.getBottomLeft(find.textContaining('IP address')).dy,
+          lessThanOrEqualTo(tester.getTopLeft(checkboxes.first).dy));
       expect(checkboxes, findsNWidgets(2));
       expect(
           tester

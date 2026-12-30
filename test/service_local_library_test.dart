@@ -234,6 +234,57 @@ void main() {
         originatingAccount.accountId);
   });
 
+  test('mixed local rows restore account and version per occurrence', () async {
+    final owner = WatchVideoAccount.fromServer(originatingAccount);
+    const song = Video(
+        videoId: recordingId,
+        title: 'Upload',
+        musicMetadata: MusicMetadata(title: 'Song', artist: 'Artist'));
+    const plain = Video(videoId: 'plain', title: 'Video', indexId: 'second');
+    final rows = [
+      song.toJson(), // Legacy occurrence without a stored ID.
+      {...plain.toJson(), 'watchSource': owner.toJson()},
+      {
+        ...song.toJson(),
+        'indexId': 'third',
+        'watchSource': ['invalid'],
+        'versionOrigin': 'manual',
+      },
+      {
+        ...song.toJson(),
+        'indexId': 'fourth',
+        'watchSource': owner.toJson(),
+        'versionOrigin': [recordingId, 'public'], // Cannot replace itself.
+      },
+      song.copyWith(indexId: 'last').toJson(),
+    ];
+    await db.saveSetting(SettingsValue(
+        localPlaylistsSetting,
+        jsonEncode([
+          {
+            'title': 'Mixed',
+            'playlistId': 'local:mixed',
+            'author': '',
+            'videoCount': rows.length,
+            'videos': rows,
+          }
+        ])));
+    final videos = library
+        .getLocalPlaylists()
+        .singleWhere((p) => p.playlistId == 'local:mixed')
+        .videos;
+    expect(videos.first.indexId, startsWith('legacy-'));
+    expect(videos.skip(1).map((v) => v.indexId),
+        ['second', 'third', 'fourth', 'last']);
+    expect(
+        videos.map((v) => v.queueEntryId), videos.map(playlistSourceEntryId));
+    expect(videos.map((v) => v.watchSource), [null, owner, null, owner, null]);
+    expect(videos.map((v) => v.musicMetadata?.title),
+        ['Song', null, 'Song', 'Song', 'Song']);
+    expect(videos.map((v) => v.musicMetadata?.versionOrigin?.manual),
+        [null, null, true, null, null]);
+  });
+
   test('local playlist CRUD survives replacing the service', () async {
     final id = (await library.createPlayList('Train rides', 'local'))!;
     const video = Video(
@@ -630,6 +681,69 @@ void main() {
           isTrue);
     });
   }
+
+  test(
+      'account rows survive same-account 503, malformed replies retry, and another login clears old rows',
+      () async {
+    final local = await library.createPlayList('Device list', 'local');
+    await db.useServer(const Server(
+        id: 'mine', url: 'https://instance.invalid', authToken: 'test'));
+    var status = 200;
+    var body = jsonEncode([
+      null,
+      {'title': 'Deleted'},
+      {
+        'playlistId': 'IVPmine',
+        'title': 'Owned',
+        'author': 'Owner',
+        'videoCount': 2,
+        'videos': [
+          null,
+          {'videoId': 'playable'}
+        ],
+      },
+      {
+        'playlistId': 'local:spoof',
+        'title': 'Wrong origin',
+        'author': '',
+        'videoCount': 0
+      }
+    ]);
+    final transport =
+        MockClient((request) async => http.Response(body, status));
+    final api = Service(httpClient: transport);
+    addTearDown(transport.close);
+    final cubit = PlaylistListCubit(PlaylistListState(
+        paginatedList: SingleEndpointList(api.getUserPlaylists)));
+    addTearDown(cubit.close);
+    await cubit.stream.firstWhere((state) => !state.loading);
+    List<String> ids() =>
+        cubit.state.playlists.map((p) => p.playlistId).toList();
+    expect(ids(), [localWatchLaterId, local, 'IVPmine']);
+    expect(cubit.state.playlists.last.videos.single.videoId, 'playable');
+    expect(cubit.state.error, isEmpty);
+    status = 503;
+    await cubit.refreshPlaylists();
+    expect(cubit.state.error, isNotEmpty);
+    expect(ids(), [localWatchLaterId, local, 'IVPmine']);
+    status = 200;
+    body = '[null]';
+    await cubit.retry();
+    expect(ids(), [localWatchLaterId, local, 'IVPmine']);
+    expect(cubit.state.error, isNotEmpty);
+    await db.useServer(const Server(
+        id: 'another-login',
+        url: 'https://instance.invalid',
+        authToken: 'other'));
+    status = 503;
+    await cubit.retry();
+    expect(ids(), [localWatchLaterId, local]);
+    status = 200;
+    body = '[]';
+    await cubit.retry();
+    expect(cubit.state.error, isEmpty);
+    expect(ids(), [localWatchLaterId, local]);
+  });
 
   test('temporary key-service failures keep the offline playlist fallback',
       () async {

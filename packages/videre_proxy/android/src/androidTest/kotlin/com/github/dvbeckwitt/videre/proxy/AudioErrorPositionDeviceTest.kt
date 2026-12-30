@@ -1,9 +1,18 @@
 package com.github.dvbeckwitt.videre.proxy
 
+import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.wav.WavExtractor
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.ryanheise.just_audio.AudioPlayer
@@ -108,6 +117,78 @@ class AudioErrorPositionDeviceTest {
         } finally {
             instrumentation.runOnMainSync { audio.dispose() }
         }
+    }
+
+    @Test(timeout = 20000)
+    fun pausedAdjustedSeekReportsTheDecoderPosition() = checkPausedSeek(seekable = false)
+
+    @Test(timeout = 20000)
+    fun pausedSeekKeepsAnAcceptedPosition() = checkPausedSeek(seekable = true)
+
+    private fun checkPausedSeek(seekable: Boolean) {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val events = PlaybackEvents()
+        val ready = CountDownLatch(1)
+        val sought = CountDownLatch(1)
+        val uri = "memory:///paused.wav"
+        lateinit var audio: AudioPlayer
+        instrumentation.runOnMainSync {
+            audio = AudioPlayer(instrumentation.targetContext, events, "test", null, emptyList(), null, false, false, null)
+        }
+        try {
+            instrumentation.runOnMainSync {
+                events.listen()
+                // Substitute only the input. Media3 drives the seek and all player callbacks.
+                val field = AudioPlayer::class.java.getDeclaredField("mediaSources").apply { isAccessible = true }
+                @Suppress("UNCHECKED_CAST")
+                val sources = field.get(audio) as MutableMap<String, MediaSource>
+                sources["fixture"] = silentWav(uri, seekable)
+                val child = mapOf("id" to "fixture", "type" to "progressive", "uri" to uri)
+                val queue = mapOf("children" to listOf(child), "shuffleOrder" to listOf(0))
+                audio.onMethodCall(MethodCall("load", mapOf("audioSource" to queue)), object : Result() {
+                    override fun success(result: Any?) = ready.countDown()
+                })
+            }
+            assertTrue("PCM prepared", ready.await(7, TimeUnit.SECONDS))
+            instrumentation.runOnMainSync {
+                events.latest = null
+                audio.seek(5000L, 0, object : Result() {
+                    override fun success(result: Any?) = sought.countDown()
+                })
+            }
+            assertTrue("Seek completed", sought.await(6, TimeUnit.SECONDS))
+            lateinit var progress: Map<*, *>
+            instrumentation.runOnMainSync {
+                audio.onMethodCall(MethodCall("getPlaybackProgress", null), object : Result() {
+                    override fun success(result: Any?) { progress = result as Map<*, *> }
+                })
+            }
+            val event = checkNotNull(events.latest)
+            val actual = progress["positionMillis"] as Long
+            assertEquals(false, progress["playWhenReady"])
+            assertEquals(false, progress["seekPending"])
+            assertEquals(3, event["processingState"]) // ready
+            assertEquals("Media3 position (ms)", if (seekable) 5000L else 0L, actual)
+            assertEquals("Flutter paused position (us)", actual * 1000L, event["updatePosition"])
+        } finally {
+            instrumentation.runOnMainSync { audio.dispose() }
+        }
+    }
+
+    // Twelve seconds of silent mono PCM. Only the seek map differs between the two cases.
+    private fun silentWav(uri: String, seekable: Boolean): MediaSource {
+        val bytes = pcmWav(12)
+        return ProgressiveMediaSource.Factory({ ByteArrayDataSource(bytes) }, ExtractorsFactory {
+            val wav = WavExtractor()
+            arrayOf<Extractor>(object : Extractor by wav {
+                override fun init(output: ExtractorOutput) {
+                    wav.init(object : ExtractorOutput by output {
+                        override fun seekMap(map: SeekMap) =
+                            output.seekMap(if (seekable) map else SeekMap.Unseekable(map.durationUs))
+                    })
+                }
+            })
+        }).createMediaSource(MediaItem.fromUri(uri))
     }
 
     private open class Result : MethodChannel.Result {

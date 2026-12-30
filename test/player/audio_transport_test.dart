@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
-import 'package:audio_service/audio_service.dart' show PlaybackState;
+import 'package:audio_service/audio_service.dart'
+    show AudioProcessingState, PlaybackState;
 import 'package:audio_session/audio_session.dart';
 import 'package:clipious/app/states/app.dart';
 import 'package:clipious/globals.dart';
@@ -10,27 +13,41 @@ import 'package:clipious/main.dart' as app_main;
 import 'package:clipious/media_handler.dart';
 import 'package:clipious/music/models/music_alternate_upload.dart';
 import 'package:clipious/music/models/music_track.dart';
+import 'package:clipious/music/models/music_similar_radio_preferences.dart';
+import 'package:clipious/music/services/music_recommendation_playability.dart';
 import 'package:clipious/music/models/song_transition.dart';
 import 'package:clipious/music/services/music_catalog_service.dart';
+import 'package:clipious/music/services/invidious_music_catalog_service.dart';
+import 'package:clipious/music/services/music_similarity_provider.dart';
 import 'package:clipious/music/services/music_prefetch_network_policy.dart';
 import 'package:clipious/music/services/music_queue_preparation.dart';
 import 'package:clipious/music/services/music_song_radio.dart';
+import 'package:clipious/network/activity_instance_route.dart';
+import 'package:clipious/network/direct_http_client.dart';
+import 'package:clipious/network/http_request_cancellation.dart';
 import 'package:clipious/player/audio_playback_sources.dart';
 import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/models/media_command.dart';
 import 'package:clipious/player/models/media_event.dart';
+import 'package:clipious/player/models/music_selection_feedback.dart';
+import 'package:clipious/player/models/music_audio_quality.dart';
+import 'package:clipious/player/models/playback_instance_fallback.dart';
 import 'package:clipious/player/models/watch_audio_track.dart';
 import 'package:clipious/player/states/audio_player.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/player/views/components/audio_player.dart' as view;
 import 'package:clipious/player/views/components/player_controls.dart';
+import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
+import 'package:clipious/settings/models/errors/invidious_service_error.dart';
 import 'package:clipious/settings/states/settings.dart';
+import 'package:clipious/utils/models/image_object.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/adaptive_format.dart';
 import 'package:clipious/videos/models/format_stream.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
+import 'package:clipious/videos/models/sponsor_segment.dart';
 import 'package:clipious/videos/models/sponsor_segment_types.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/watch_video_selection.dart';
@@ -39,6 +56,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:just_audio/just_audio.dart' hide PlayerState;
 import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
 
@@ -46,6 +65,7 @@ import '../support/media_companion_transport.dart';
 import '../test_app_cubit.dart';
 import '../test_player_cubit.dart';
 import '../test_settings_cubit.dart';
+import '../music/music_recommendation_playability_fixture.dart';
 
 class _AudioWithoutAutostart extends AudioPlayerCubit {
   _AudioWithoutAutostart(super.initialState, super.player, super.settings);
@@ -65,17 +85,56 @@ class _SessionPlayer extends PlayerCubit {
 }
 
 class _RadioCatalog extends MusicCatalogService {
-  final requests = <({String seed, Completer<List<MusicTrack>> result})>[];
+  final suggestions = <({
+    Set<String> excluded,
+    bool Function() current,
+    void Function(List<Video>)? partial,
+    Completer<List<Video>> result
+  })>[];
+
+  @override
+  Future<List<Video>> findSimilarRadioSongs(Video anchor,
+      {required Iterable<Video> known,
+      required Set<String> excludeVideoIds,
+      Set<String> hiddenArtists = const {},
+      void Function(List<Video>)? onPartialResults,
+      required bool Function() isCurrent}) {
+    final result = Completer<List<Video>>();
+    suggestions.add((
+      excluded: Set.of(excludeVideoIds),
+      current: isCurrent,
+      partial: onPartialResults,
+      result: result
+    ));
+    return result.future;
+  }
+
+  final requests = <({
+    String seed,
+    Completer<List<MusicTrack>> result,
+    bool Function() isCurrent,
+    HttpRequestCancellation? cancellation,
+    void Function(List<MusicTrack>)? partial,
+  })>[];
   void Function()? refuse;
 
   @override
   Future<List<MusicTrack>> getRelatedToSong(Video seed,
       {Set<String> excludeVideoIds = const {},
       required bool Function() isCurrent,
-      void Function()? onInstanceFailure}) {
+      bool includePlaybackWindow = false,
+      void Function()? onInstanceFailure,
+      void Function(List<MusicTrack>)? onPartialResults,
+      void Function()? onProgress}) {
     final result = Completer<List<MusicTrack>>();
     refuse = onInstanceFailure;
-    requests.add((seed: seed.videoId, result: result));
+    requests.add((
+      seed: seed.videoId,
+      result: result,
+      isCurrent: isCurrent,
+      cancellation: HttpRequestCancellation.current,
+      partial: onPartialResults,
+    ));
     return result.future;
   }
 }
@@ -91,9 +150,49 @@ class _PlayableRadioTrack extends MusicTrack {
   Video toVideo() => video;
 }
 
+class _PendingSongDetails extends Service {
+  final requested = Completer<void>();
+  final response = Completer<Video>();
+  VoidCallback? onRequested;
+  Video? immediate;
+  bool joined = false;
+  bool racing = false;
+
+  Future<Video> _load(VideoLoadObserver? observer) async {
+    requested.complete();
+    onRequested?.call();
+    final finish = joined ? null : observer?.onFreshRequest?.call(racing);
+    try {
+      return immediate ?? await response.future;
+    } finally {
+      finish?.call();
+    }
+  }
+
+  @override
+  Future<Video> getMusicVideo(String videoId,
+          {Server? serverOverride,
+          void Function(BackendPlayback)? onBackendRequest,
+          VideoLoadObserver? loadObserver}) =>
+      _load(loadObserver);
+
+  @override
+  Future<Video> getActivityVideo(String videoId, ActivityInstanceRoute route,
+          {void Function(BackendPlayback)? onBackendRequest,
+          VideoLoadObserver? loadObserver}) =>
+      _load(loadObserver);
+
+  @override
+  Future<List<SponsorSegment>> getSponsorSegments(
+          String videoId, List<SponsorSegmentType> types) async =>
+      [];
+}
+
 class _TransportPlatform extends JustAudioPlatform {
   final players = <String, _TransportPlayer>{};
   final loadGates = <String, Future<void>>{};
+  Future<void>? initializationGate;
+  VoidCallback? onInitialize;
   _TransportPlayer? get player => players.values.lastOrNull;
 
   Iterable<_TransportPlayer> loaded(String trackId) =>
@@ -103,8 +202,36 @@ class _TransportPlatform extends JustAudioPlatform {
               trackId)));
 
   @override
-  Future<AudioPlayerPlatform> init(InitRequest request) async =>
-      players[request.id] = _TransportPlayer(request.id, loadGates);
+  Future<AudioPlayerPlatform> init(InitRequest request) async {
+    onInitialize?.call();
+    final gate = initializationGate;
+    initializationGate = null;
+    if (gate != null) await gate;
+    final player =
+        players[request.id] = _TransportPlayer(request.id, loadGates);
+    if (Platform.isAndroid) {
+      // Online Music on Android starts the prepared rendition through the
+      // per-decoder channel instead of JustAudioPlatform.play.
+      final channel =
+          MethodChannel('com.ryanheise.just_audio.methods.${request.id}');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method != 'playReady') throw MissingPluginException();
+        final revision = (call.arguments as Map)['videreLoadRevision'];
+        if (revision == null ||
+            player.events.isClosed ||
+            player.loads.isEmpty ||
+            player.loads.last.toMap()['videreLoadRevision'] != revision) {
+          return false;
+        }
+        await player.play(PlayRequest());
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    }
+    return player;
+  }
 
   @override
   Future<DisposeAllPlayersResponse> disposeAllPlayers(
@@ -126,6 +253,8 @@ class _TransportPlayer extends AudioPlayerPlatform {
   final startedTracks = <String>{};
   final seeks = <Duration?>[];
   final skipSilenceAtPlay = <bool>[];
+  final speeds = <double>[];
+  final pitches = <double>[];
   bool skipSilenceEnabled = false;
   bool rejectSkipSilence = false;
   int skipSilenceRejections = 0;
@@ -135,6 +264,10 @@ class _TransportPlayer extends AudioPlayerPlatform {
   final firstPause = Completer<void>();
   Completer<void>? nextSeek;
   String? _loadedTrack;
+  bool _playing = false;
+  var _processingState = ProcessingStateMessage.idle;
+  var _position = Duration.zero;
+  var _sampledAtMillis = 0;
 
   _TransportPlayer(super.id, this.loadGates);
 
@@ -142,6 +275,8 @@ class _TransportPlayer extends AudioPlayerPlatform {
   Stream<PlaybackEventMessage> get playbackEventMessageStream => events.stream;
 
   void report(ProcessingStateMessage state, Duration position) {
+    _processingState = state;
+    _position = position;
     events.add(PlaybackEventMessage(
       processingState: state,
       updateTime: DateTime.now(),
@@ -154,8 +289,42 @@ class _TransportPlayer extends AudioPlayerPlatform {
     ));
   }
 
+  Future<void> advanceNativePlayback(AudioPlayerCubit transport) async {
+    expect(_playing, isTrue);
+    expect(_processingState, ProcessingStateMessage.ready);
+    final channel = MethodChannel('com.ryanheise.just_audio.methods.$id');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'getPlaybackProgress') throw MissingPluginException();
+      return {
+        'positionMillis': _position.inMilliseconds,
+        'bufferedPositionMillis': 30000,
+        'durationMillis': 30000,
+        'sampledAtMillis': _sampledAtMillis,
+        'sourceRevision': loads.length,
+        'playWhenReady': _playing,
+        'isPlaying':
+            _playing && _processingState == ProcessingStateMessage.ready,
+        'processingState': _processingState.index,
+        'suppressionReason': 0,
+        'seekPending': false,
+        'hasError': false,
+      };
+    });
+    try {
+      await transport.checkForStalledPlayback();
+      _position += const Duration(milliseconds: 500);
+      _sampledAtMillis += 500;
+      await transport.checkForStalledPlayback();
+    } finally {
+      messenger.setMockMethodCallHandler(channel, null);
+    }
+  }
+
   @override
   Future<PlayResponse> play(PlayRequest request) async {
+    _playing = true;
     if (_loadedTrack case final id?) startedTracks.add(id);
     skipSilenceAtPlay.add(skipSilenceEnabled);
     plays++;
@@ -165,6 +334,7 @@ class _TransportPlayer extends AudioPlayerPlatform {
 
   @override
   Future<PauseResponse> pause(PauseRequest request) async {
+    _playing = false;
     pauses++;
     if (!firstPause.isCompleted) firstPause.complete();
     return PauseResponse();
@@ -194,6 +364,8 @@ class _TransportPlayer extends AudioPlayerPlatform {
     _loadedTrack = id;
     final gate = loadGates[id];
     if (gate != null) await gate;
+    _processingState = ProcessingStateMessage.ready;
+    _position = Duration.zero;
     events.add(PlaybackEventMessage(
       processingState: ProcessingStateMessage.ready,
       updateTime: DateTime.now(),
@@ -211,11 +383,17 @@ class _TransportPlayer extends AudioPlayerPlatform {
   Future<SetVolumeResponse> setVolume(SetVolumeRequest request) async =>
       SetVolumeResponse();
   @override
-  Future<SetSpeedResponse> setSpeed(SetSpeedRequest request) async =>
-      SetSpeedResponse();
+  Future<SetSpeedResponse> setSpeed(SetSpeedRequest request) async {
+    speeds.add(request.speed);
+    return SetSpeedResponse();
+  }
+
   @override
-  Future<SetPitchResponse> setPitch(SetPitchRequest request) async =>
-      SetPitchResponse();
+  Future<SetPitchResponse> setPitch(SetPitchRequest request) async {
+    pitches.add(request.pitch);
+    return SetPitchResponse();
+  }
+
   @override
   Future<SetSkipSilenceResponse> setSkipSilence(
       SetSkipSilenceRequest request) async {
@@ -294,7 +472,8 @@ Future<void> _withRadioPlayer(
     WidgetTester tester,
     Future<void> Function(_SessionPlayer player, _TransportPlatform platform,
             MediaHandler handler, Server server)
-        exercise) async {
+        exercise,
+    {Server server = const Server(url: 'https://instance.example')}) async {
   _mockIdleMusicOutput(tester);
   await tester.runAsync(() async {
     final originalPlatform = JustAudioPlatform.instance;
@@ -302,8 +481,8 @@ Future<void> _withRadioPlayer(
     JustAudioPlatform.instance = platform;
     addTearDown(() => JustAudioPlatform.instance = originalPlatform);
     db = await SembastSqfDb.createInMemory();
+    usePlayableMusicFixtures(db);
     addTearDown(db.close);
-    const server = Server(url: 'https://instance.example');
     await db.upsertServer(server);
     await db.useServer(server);
     await db.saveSetting(
@@ -324,9 +503,10 @@ Future<void> _withRadioPlayer(
   });
 }
 
-Future<void> _waitForRadio(bool Function() ready, String reason) async {
+Future<void> _waitForRadio(bool Function() ready, String reason,
+    {Duration timeout = const Duration(seconds: 3)}) async {
   final deadline = Stopwatch()..start();
-  while (!ready() && deadline.elapsed < const Duration(seconds: 3)) {
+  while (!ready() && deadline.elapsed < timeout) {
     await Future<void>.delayed(const Duration(milliseconds: 5));
   }
   expect(ready(), isTrue, reason: reason);
@@ -334,6 +514,250 @@ Future<void> _waitForRadio(bool Function() ready, String reason) async {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  for (final scenario in [
+    'admitted',
+    'cancelled',
+    'active video service',
+    'cancelled during grace',
+    'immediate details',
+    'joined details',
+    'short browse race',
+    'long browse race',
+    'initialization races details',
+    'failed initialization races details',
+    'stalled initialization races details',
+    'visible Discover',
+    'deferred artwork',
+    'tuning during Discover',
+    'leave Discover',
+  ]) {
+    testWidgets('cold Music decoder while metadata is pending ($scenario)',
+        (tester) async {
+      final target = debugDefaultTargetPlatformOverride;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final lifecycle = tester.binding.lifecycleState;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      if (lifecycle != null) {
+        addTearDown(
+            () => tester.binding.handleAppLifecycleStateChanged(lifecycle));
+      }
+      try {
+        await _withRadioPlayer(tester,
+            (player, platform, handler, server) async {
+          final original = service;
+          final api = _PendingSongDetails();
+          service = api;
+          addTearDown(() {
+            service = original;
+            api.httpClient.close();
+          });
+          final activeService = scenario == 'active video service';
+          if (activeService) {
+            handler.playbackState.add(PlaybackState(
+                processingState: AudioProcessingState.ready, playing: true));
+          }
+          final artwork = scenario == 'deferred artwork';
+          final admitted = _playableVideo('selected001', server, music: true)
+              .copyWith(videoThumbnails: [
+            if (artwork)
+              ImageObject('high', '/vi/selected001/hqdefault.jpg', 480, 360),
+          ]);
+          final immediate = scenario == 'immediate details';
+          final joined = api.joined = scenario == 'joined details';
+          final shortRace = scenario == 'short browse race';
+          final racing =
+              api.racing = shortRace || scenario == 'long browse race';
+          final earlyCancellation = scenario == 'cancelled during grace';
+          final changeTuning = scenario == 'tuning during Discover';
+          final loading = Completer<void>();
+          if (changeTuning) {
+            platform.loadGates['selected001'] = loading.future;
+          }
+          final admittedAtInitialization = <bool>[];
+          platform.onInitialize =
+              () => admittedAtInitialization.add(player.state.hasVideo);
+          final discover = scenario.endsWith('Discover');
+          final release = discover || activeService
+              ? player.prepareDiscoveryPlayer()
+              : null;
+          if (activeService) expect(release, isNull);
+          if (discover) {
+            expect(release, isNotNull);
+            expect(player.prepareDiscoveryPlayer(), isNull);
+            await _waitForRadio(() => platform.player != null,
+                'visible Discover initializes a silent, empty player');
+            final empty = platform.player!;
+            expect(empty.loads, isEmpty);
+            expect(empty.plays, 0);
+            expect(player.state.hasVideo, isFalse);
+            expect(handler.playbackState.value.processingState,
+                AudioProcessingState.idle);
+            if (scenario == 'leave Discover') {
+              release!();
+              await _waitForRadio(() => empty.events.isClosed,
+                  'leaving Discover releases the unused player');
+              expect(empty.loads, isEmpty);
+              expect(empty.plays, 0);
+              return;
+            }
+          }
+          if (immediate) api.immediate = admitted;
+          if (earlyCancellation) {
+            api.onRequested =
+                () => scheduleMicrotask(player.cancelPendingMusicSelection);
+          }
+          final unresolved = admitted.copyWith(
+              playbackConnection: null,
+              playbackSourceId: null,
+              formatStreams: null,
+              adaptiveFormats: null);
+          final selecting = player.selectMusicOccurrence(
+              MusicSelectionOccurrence(
+                  source: 'test',
+                  id: 'selected001',
+                  title: 'Selected song',
+                  entry: discover ? unresolved : null),
+              (current) =>
+                  player.playMusicResultSong(unresolved, isCurrent: current));
+          await _waitForRadio(() => api.requested.isCompleted,
+              'an incomplete recording requests song metadata');
+          release?.call(); // Leaving the grid cannot cancel a claimed player.
+          if (immediate) {
+            await _waitForRadio(() => platform.player?.plays == 1,
+                'fast details reach ordinary playback');
+            expect(admittedAtInitialization, [true]);
+            return;
+          }
+          expect(player.state.hasVideo, isFalse);
+          expect(player.runtimeAudioDecoder, isNull);
+          if (joined || racing) {
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            expect(platform.players, isEmpty);
+            if (joined || shortRace) {
+              api.response.complete(admitted);
+              await _waitForRadio(() => platform.player?.plays == 1,
+                  'completed details reach ordinary playback');
+              expect(admittedAtInitialization, [true]);
+              return;
+            }
+          }
+          if (activeService || earlyCancellation) {
+            await Future<void>.delayed(const Duration(milliseconds: 100));
+            expect(platform.players, isEmpty);
+            player.cancelPendingMusicSelection();
+            api.response.complete(admitted);
+            await selecting;
+            return;
+          }
+          if (scenario.endsWith('initialization races details')) {
+            final initialization = Completer<void>();
+            platform.initializationGate = initialization.future;
+            final fails = scenario.startsWith('failed');
+            try {
+              await _waitForRadio(() => admittedAtInitialization.isNotEmpty,
+                  'metadata is still pending when decoder setup begins');
+              api.response.complete(admitted);
+              await _waitForRadio(() => player.runtimeAudioDecoder != null,
+                  'the selected song has claimed the in-flight decoder');
+              expect(admittedAtInitialization, [false]);
+              expect(platform.players, isEmpty);
+              if (scenario.startsWith('stalled')) {
+                await _waitForRadio(() => platform.player?.plays == 1,
+                    'the admitted song starts while optional setup is stalled',
+                    timeout: const Duration(seconds: 6));
+                final playing = platform.player!;
+                initialization.complete();
+                await _waitForRadio(
+                    () =>
+                        platform.players.length == 2 &&
+                        platform.player!.events.isClosed,
+                    'the late empty decoder is released');
+                expect(platform.player!.loads, isEmpty);
+                expect(platform.player!.plays, 0);
+                expect(playing.loads, hasLength(1));
+                expect(playing.events.isClosed, isFalse);
+                await selecting;
+                return;
+              }
+              if (fails) {
+                initialization.completeError(StateError('test initialization'));
+              } else {
+                initialization.complete();
+              }
+              await selecting;
+              await _waitForRadio(() => platform.player?.plays == 1,
+                  'the admitted song starts after decoder initialization');
+              expect(admittedAtInitialization, [false, if (fails) true]);
+              expect(platform.players, hasLength(1));
+              expect(platform.player!.loads, hasLength(1));
+            } finally {
+              if (!initialization.isCompleted) initialization.complete();
+            }
+            return;
+          }
+          await _waitForRadio(() => platform.player != null,
+              'native player initializes during the metadata request');
+          final warmed = platform.player!;
+          expect(warmed.loads, isEmpty);
+          expect(warmed.plays, 0);
+          expect(handler.playbackState.value.processingState,
+              AudioProcessingState.idle);
+          if (scenario == 'cancelled') player.cancelPendingMusicSelection();
+          api.response.complete(admitted);
+
+          if (changeTuning) {
+            try {
+              await _waitForRadio(() => warmed.loads.isNotEmpty,
+                  'the selected recording is still opening');
+              player.runtimeAudioDecoder!
+                ..setSpeed(1.25)
+                ..setPitchSemitones(2);
+            } finally {
+              loading.complete();
+            }
+          }
+
+          if (scenario == 'cancelled') {
+            await selecting;
+            await _waitForRadio(() => warmed.events.isClosed,
+                'a cancelled warm-up releases the native player');
+            expect(warmed.loads, isEmpty);
+            expect(warmed.plays, 0);
+            expect(player.state.hasVideo, isFalse);
+          } else {
+            await _waitForRadio(() => warmed.plays == 1,
+                'the original native player starts the admitted song');
+            expect(platform.players.values, [warmed]);
+            expect(warmed.loads, hasLength(1));
+            if (artwork) {
+              await selecting;
+              final expected =
+                  Uri.parse('${server.url}/vi/selected001/hqdefault.jpg');
+              expect((await player.getMediaItem(0))?.artUri, expected);
+              expect(handler.mediaItem.value?.id, admitted.videoId);
+              expect(handler.mediaItem.value?.artUri, isNull);
+              await warmed.advanceNativePlayback(player.runtimeAudioDecoder!);
+              await _waitForRadio(
+                  () => handler.mediaItem.value?.artUri == expected,
+                  'the notification receives artwork after native progress');
+            }
+            if (discover) {
+              // Empty Media3 players already use unit speed and pitch.
+              expect(warmed.speeds, [if (changeTuning) 1.25]);
+              expect(warmed.pitches, [if (changeTuning) greaterThan(1.0)]);
+              expect(player.runtimeAudioDecoder!.audioPlayer!.speed,
+                  changeTuning ? 1.25 : 1.0);
+              expect(player.runtimeAudioDecoder!.audioPlayer!.pitch,
+                  changeTuning ? greaterThan(1.0) : 1.0);
+            }
+          }
+        });
+      } finally {
+        debugDefaultTargetPlatformOverride = target;
+      }
+    });
+  }
 
   test(
       'audio companion approval applies only to the current account and preload',
@@ -397,6 +821,40 @@ void main() {
     expect(samePreparedAudioSource(prepared, revoked), isFalse);
   });
 
+  test('progressive audio sends only its own cache entry, DASH keeps children',
+      () async {
+    db = await SembastSqfDb.createInMemory();
+    addTearDown(db.close);
+    const instance = Server(url: 'https://instance.example');
+    await db.upsertServer(instance);
+    await db.useServer(instance);
+    final server = await db.getCurrentlySelectedServer();
+    final video = _playableVideo('song0000001', server, music: true);
+    final first = video.adaptiveFormats!.single;
+    final formats = [
+      first,
+      for (final path in ['second.webm', 'audio.mpd'])
+        AdaptiveFormat.fromJson(
+            {...first.toJson(), 'url': '${server.url}/$path'}),
+    ];
+    final plan = (await resolveAudioPlaybackSources(
+        video: video.copyWith(adaptiveFormats: formats),
+        offlineVideo: null,
+        sessionId: 'plan',
+        isCurrent: () => true,
+        skipDownload: true))!;
+    final progressive = plan.sources.whereType<ProgressiveAudioSource>();
+    expect(progressive, hasLength(2));
+    final dash = plan.sources.whereType<DashAudioSource>().single;
+    final children = dash.playbackCache!['resources'] as List;
+    expect(children, hasLength(3));
+    for (final source in progressive) {
+      final entries = source.playbackCache!['resources'] as List;
+      expect(entries.single,
+          children.singleWhere((entry) => entry['url'] == source.sourceUrl));
+    }
+  });
+
   test('alternate uploads open only progressive selected-instance audio',
       () async {
     mockMediaCompanionTransport();
@@ -428,13 +886,14 @@ void main() {
         AdaptiveFormat.fromJson({...format, 'url': url}),
     ];
     Future<AudioPlaybackSources> prepare(List<AdaptiveFormat> audio,
-            {VoidCallback? onBlocked}) async =>
+            {String? combined, VoidCallback? onBlocked}) async =>
         (await resolveAudioPlaybackSources(
             video: MusicAlternateUpload(upload.copyWith(
               adaptiveFormats: audio,
               formatStreams: [
-                FormatStream('${server.url}/muxed.mp4', '18', 'video/mp4',
-                    'medium', 'mp4', 'h264', '360p', '360p', '640x360')
+                if (combined != null)
+                  FormatStream(combined, '18', 'video/mp4', 'medium', 'mp4',
+                      'h264', '360p', '360p', '640x360')
               ],
             )).playbackFor(original),
             offlineVideo: null,
@@ -458,10 +917,163 @@ void main() {
     final cached = resources.single;
     expect(cached['url'], source.uri.toString());
     expect(cached['persistent'], isTrue);
+    final muxed = '${server.url}/muxed.mp4';
+    final muxedOnly = await prepare([], combined: muxed);
+    final fallback = muxedOnly.sources.single as ProgressiveAudioSource;
+    expect(fallback.sourceUrl, muxed);
+    expect(fallback.headers?['X-Private-Test'], 'account-only');
+    expect(fallback.mediaCompanions, isNull);
+    expect(fallback.playbackCache?['contentId'], upload.videoId);
+    expect(fallback.playbackCache?['musicSong'], isNull);
+    expect(
+        (await prepare([], combined: 'https://media.example/muxed.mp4'))
+            .sources,
+        isEmpty);
     var refused = false;
     expect((await prepare(blocked, onBlocked: () => refused = true)).sources,
         isEmpty);
     expect(refused, isTrue);
+  });
+
+  group('ChocolateMoo Music manifest fallback admission', () {
+    const server = Server(url: 'https://eu.yt.chocolatemoo53.com');
+    const ordinary = Server(url: 'https://ordinary.example');
+    const id = 'music000001';
+    const hls =
+        '${'https://eu.yt.chocolatemoo53.com'}/api/manifest/hls_variant/fixture';
+    const dash =
+        '${'https://eu.yt.chocolatemoo53.com'}/api/manifest/dash/id/$id';
+    const english = AudioTrack(
+        id: 'en.original', displayName: 'English', audioIsDefault: true);
+    const french = AudioTrack(id: 'fr.dub', displayName: 'French');
+
+    setUp(() async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      db = await SembastSqfDb.createInMemory();
+      addTearDown(db.close);
+      await db.upsertServer(server);
+      await db.useServer(server);
+    });
+
+    AdaptiveFormat format(String url, String itag,
+            {bool video = false,
+            AudioTrack? track,
+            String bitrate = '128000'}) =>
+        AdaptiveFormat(
+            '500-999',
+            bitrate,
+            '0-499',
+            url,
+            itag,
+            video
+                ? 'video/mp4; codecs="avc1.640028"'
+                : 'audio/mp4; codecs="mp4a.40.2"',
+            '1000000',
+            '1',
+            'RECTANGULAR',
+            'mp4',
+            null,
+            null,
+            null,
+            size: video ? '1280x720' : null,
+            audioTrack: track);
+
+    Video entry(Server account,
+            {String? hlsUrl = hls,
+            String? dashUrl = dash,
+            List<AdaptiveFormat>? formats,
+            bool listed = true}) =>
+        _playableVideo(id, account, music: true).copyWith(
+            isListed: listed,
+            adaptiveFormats: formats ??
+                [
+                  format('${account.url}/videoplayback?itag=140', '140'),
+                  format('${account.url}/videoplayback?itag=136', '136',
+                      video: true)
+                ],
+            hlsUrl: hlsUrl,
+            dashUrl: dashUrl);
+
+    Future<AudioPlaybackSources> resolve(Video video,
+            {MusicStreamingQuality? quality,
+            MusicAudioQuality? explicit,
+            bool selectedOriginOnly = false}) async =>
+        (await resolveAudioPlaybackSources(
+            video: video,
+            offlineVideo: null,
+            sessionId: 'choco-music',
+            isCurrent: () => true,
+            skipDownload: true,
+            streamingQualityOverride: quality,
+            qualityPreference: explicit,
+            selectedOriginOnly: selectedOriginOnly))!;
+
+    test('safe indexed MPD and HLS enter Auto Music after one direct opening',
+        () async {
+      final song = entry(server);
+      final plan = await resolve(song);
+      expect(plan.sources, hasLength(3));
+      expect(plan.sources[0], isA<ProgressiveAudioSource>());
+      expect(plan.sources[1], isA<HlsAudioSource>());
+      final indexed = plan.sources[2] as DashAudioSource;
+      expect(indexed.sourceUrl, '$dash?local=true');
+      expect(indexed.inlineDashManifest, contains('indexRange="500-999"'));
+      expect(indexed.inlineDashManifest, contains('/videoplayback?itag=140'));
+      expect(plan.watchManifestPreparations, isEmpty);
+      final again = await resolve(song);
+      expect(samePreparedAudioSource(plan, again, index: 2), isTrue);
+      final replaced = song.copyWith(adaptiveFormats: [
+        format('${server.url}/videoplayback?itag=140&fresh=1', '140'),
+        format('${server.url}/videoplayback?itag=136', '136', video: true),
+      ]);
+      expect(samePreparedAudioSource(plan, await resolve(replaced), index: 2),
+          isFalse);
+    });
+
+    test(
+        'explicit and fixed quality, private entries and speculative openings keep direct plan',
+        () async {
+      final song = entry(server);
+      final plan = await resolve(song);
+      for (final quality in [
+        MusicStreamingQuality.dataSaver,
+        MusicStreamingQuality.highest
+      ]) {
+        expect((await resolve(song, quality: quality)).sources,
+            everyElement(isA<ProgressiveAudioSource>()));
+      }
+      expect((await resolve(song, explicit: plan.qualities.single)).sources,
+          everyElement(isA<ProgressiveAudioSource>()));
+      expect((await resolve(song, selectedOriginOnly: true)).sources,
+          everyElement(isA<ProgressiveAudioSource>()));
+      expect((await resolve(entry(server, listed: false))).sources,
+          everyElement(isA<ProgressiveAudioSource>()));
+      await db.upsertServer(ordinary);
+      await db.useServer(ordinary);
+      expect(
+          (await resolve(entry(ordinary,
+                  hlsUrl: '${ordinary.url}/manifest.m3u8', dashUrl: null)))
+              .sources,
+          everyElement(isA<ProgressiveAudioSource>()));
+    });
+
+    test('published DASH and an unapproved HLS origin are never Music fallback',
+        () async {
+      final formats = [
+        format('${server.url}/videoplayback?itag=140', '140', track: english),
+        format('${server.url}/videoplayback?itag=141', '141', track: french),
+        format('${server.url}/videoplayback?itag=136', '136', video: true),
+      ];
+      final rejected = await resolve(entry(server,
+          hlsUrl: 'https://unapproved.example/index.m3u8', formats: formats));
+      expect(rejected.sources.single, isA<ProgressiveAudioSource>());
+      final fallback = await resolve(entry(server, formats: formats));
+      expect(fallback.sources, hasLength(2));
+      final hlsSource = fallback.sources.last as HlsAudioSource;
+      expect(hlsSource.preferredAudioLanguage, 'en');
+      expect(hlsSource.preferredAudioLabel, 'English');
+    });
   });
 
   group('ordinary Watch audio renditions', () {
@@ -497,6 +1109,7 @@ void main() {
     Future<AudioPlaybackSources> resolve(List<AdaptiveFormat> audio,
             {List<FormatStream> video = const [],
             String? trackId,
+            String? preferredLabel,
             String? progressiveUrl}) async =>
         (await resolveAudioPlaybackSources(
             video: _playableVideo('language001', server)
@@ -505,10 +1118,203 @@ void main() {
             sessionId: 'watch-audio-test',
             isCurrent: () => true,
             watchAudio: (trackId: trackId, progressiveUrl: progressiveUrl),
+            preferredWatchLabel: preferredLabel,
             skipDownload: true))!;
 
     Iterable<String> paths(AudioPlaybackSources plan) =>
         plan.sources.cast<UriAudioSource>().map((source) => source.uri.path);
+
+    test('Watch audio accepts a case-insensitive MIME type', () async {
+      final format = audio('mixed-case', '128000', english)
+        ..type = ' Audio/MP4 ';
+      final plan = await resolve([format]);
+      expect(paths(plan), ['/mixed-case']);
+      expect(plan.watchTrackIds.values, [english.id]);
+    });
+
+    test('Watch Listen opens the selected HLS manifest even with direct tracks',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final entry = _playableVideo('language001', server).copyWith(
+          adaptiveFormats: [
+            audio('default', '128000', english),
+            audio('dub', '128000', french),
+          ],
+          dashUrl: '${server.url}/api/manifest/dash/id/language001',
+          hlsUrl: '${server.url}/api/manifest/hls_playlist/language001');
+      final plan = (await resolveAudioPlaybackSources(
+          video: entry,
+          offlineVideo: null,
+          sessionId: 'active-watch-manifest',
+          isCurrent: () => true,
+          skipDownload: true,
+          watchAudio: (
+            trackId: french.id,
+            progressiveUrl: null
+          ),
+          watchManifest: (
+            url: '${entry.hlsUrl}?local=true',
+            dash: false,
+            inlineDashManifest: null,
+            generated: false,
+            language: 'fr',
+            label: 'French',
+            trackId: french.id,
+          )))!;
+      expect(plan.sources.first, isA<HlsAudioSource>());
+      final hls = plan.sources.first as HlsAudioSource;
+      expect(hls.sourceUrl, '${entry.hlsUrl}?local=true');
+      expect(hls.preferredAudioLanguage, 'fr');
+      expect(hls.preferredAudioLabel, 'French');
+      expect(plan.watchTrackIds[hls], french.id);
+      expect(paths(plan), [
+        '/api/manifest/hls_playlist/language001',
+        '/api/manifest/dash/id/language001',
+        '/dub',
+      ]);
+    });
+
+    test('a manifest-only saved-track miss retains a default fallback',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final entry = _playableVideo('language001', server)
+          .copyWith(adaptiveFormats: [], hlsUrl: '${server.url}/manifest.m3u8');
+      final plan = (await resolveAudioPlaybackSources(
+          video: entry,
+          offlineVideo: null,
+          sessionId: 'manifest-choice',
+          isCurrent: () => true,
+          skipDownload: true,
+          watchAudio: (trackId: french.id, progressiveUrl: null),
+          preferredWatchLabel: french.displayName))!;
+      final candidates = plan.sources.cast<HlsAudioSource>().toList();
+      expect(candidates, hasLength(2));
+      expect(candidates.first.preferredAudioLanguage, 'fr');
+      expect(candidates.first.preferredAudioLabel, 'French');
+      expect(plan.watchTrackIds[candidates.first], french.id);
+      expect(candidates.last.preferredAudioLanguage, isNull);
+      expect(candidates.last.preferredAudioLabel, isNull);
+      expect(plan.watchTrackIds[candidates.last], isNull);
+    });
+
+    test(
+        'active indexed DASH is carried to Watch audio without resolving again',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      const mpd = '<MPD type="static"><Period/></MPD>';
+      final entry = _playableVideo('language001', server).copyWith(
+          dashUrl: '${server.url}/manifest.mpd',
+          adaptiveFormats: [audio('default', '128000', english)]);
+      final plan = (await resolveAudioPlaybackSources(
+          video: entry,
+          offlineVideo: null,
+          sessionId: 'indexed-active',
+          isCurrent: () => true,
+          skipDownload: true,
+          watchAudio: (
+            trackId: english.id,
+            progressiveUrl: null
+          ),
+          watchManifest: (
+            url: '${entry.dashUrl}?local=true',
+            dash: true,
+            inlineDashManifest: mpd,
+            generated: true,
+            language: null,
+            label: null,
+            trackId: english.id,
+          )))!;
+      final active = plan.sources.first as DashAudioSource;
+      expect(active.inlineDashManifest, mpd);
+      expect(active.sourceUrl, '${entry.dashUrl}?local=true');
+      expect(active.preferredAudioLanguage, isNull);
+      expect(active.preferredAudioLabel, isNull);
+      expect(plan.watchManifestPreparations[active], isNull);
+    });
+
+    test('manifest-only Watch audio signs DASH lazily and preserves the MPD',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      const dash = 'https://instance.example/api/manifest/dash/id/language001';
+      const signed = '$dash?local=true&check=a%2Fb';
+      const mpd = '<MPD type="static"><Period/></MPD>';
+      final previous = service;
+      final requests = <String>[];
+      final client = MockClient((request) async {
+        requests.add(request.url.toString());
+        if (request.url.path == '/watch') {
+          return http.Response(
+              '<video id="player"><source type="application/dash+xml" src="${signed.replaceAll('&', '&amp;')}"></video>',
+              200,
+              request: request);
+        }
+        if (request.url.queryParameters.containsKey('check')) {
+          return http.Response(mpd, 200, request: request);
+        }
+        return http.Response('No check ID.', 400, request: request);
+      });
+      service = Service(httpClient: client);
+      addTearDown(() {
+        service = previous;
+        client.close();
+      });
+      final entry = _playableVideo('language001', server)
+          .copyWith(adaptiveFormats: [], dashUrl: dash);
+      final plan = (await resolveAudioPlaybackSources(
+          video: entry,
+          offlineVideo: null,
+          sessionId: 'manifest-only',
+          isCurrent: () => true,
+          skipDownload: true,
+          watchAudio: (trackId: null, progressiveUrl: null)))!;
+      expect(requests, isEmpty);
+      final candidate = plan.sources.single as DashAudioSource;
+      final resolved =
+          await plan.watchManifestPreparations[candidate]!() as DashAudioSource;
+      expect(resolved.sourceUrl, signed);
+      expect(resolved.inlineDashManifest, mpd);
+      expect(resolved.preferredAudioLanguage, isNull);
+      expect(requests, [
+        '$dash?local=true',
+        startsWith('${server.url}/watch?'),
+        signed,
+      ]);
+    });
+
+    test('DASH authorization refusals stop manifest preparation', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final previous = service;
+      final requests = <Uri>[];
+      final client = MockClient((request) async {
+        requests.add(request.url);
+        return http.Response('refused', 403, request: request);
+      });
+      service = Service(httpClient: client);
+      addTearDown(() {
+        service = previous;
+        client.close();
+      });
+      final plan = (await resolveAudioPlaybackSources(
+          video: _playableVideo('language001', server)
+              .copyWith(dashUrl: '${server.url}/manifest.mpd'),
+          offlineVideo: null,
+          sessionId: 'manifest-refusal',
+          isCurrent: () => true,
+          skipDownload: true,
+          watchAudio: (trackId: null, progressiveUrl: null)))!;
+      expect(requests, isEmpty);
+      final candidate = plan.sources.first as DashAudioSource;
+      await expectLater(
+          plan.watchManifestPreparations[candidate]!(),
+          throwsA(isA<InvidiousServiceError>()
+              .having((error) => error.statusCode, 'status', 403)));
+      expect(requests, hasLength(1));
+    });
 
     test('default and explicit track decisions precede bitrate ranking',
         () async {
@@ -539,22 +1345,76 @@ void main() {
       expect(explicit.watchTracks, primary.watchTracks);
     });
 
-    test('keeps the exact active muxed audio when no track is proven',
+    test('a declared default beats the video rendition and a missing choice',
         () async {
       final active = muxed('active-video');
       final formats = [audio('default-audio', '64000', english)];
-      final plan = await resolve(formats,
-          video: [active, muxed('other-video')],
-          progressiveUrl: active.url,
-          trackId: 'unavailable-id');
-      expect(paths(plan), ['/active-video']);
-      expect(plan.watchTrackIds, isEmpty);
+      for (final prior in [active, muxed('dub-video', french)]) {
+        final plan = await resolve(formats,
+            video: [prior, muxed('other-video')],
+            progressiveUrl: prior.url,
+            trackId: 'unavailable-id');
+        expect(paths(plan), ['/default-audio']);
+        expect(plan.watchTrackIds.values, [english.id]);
+      }
+
+      final noDefault = await resolve([],
+          video: [active, muxed('other-video')], progressiveUrl: active.url);
+      expect(paths(noDefault), ['/active-video']);
+      expect(noDefault.watchTrackIds, isEmpty);
 
       // A stale URL is not admitted just because a previous decoder used it.
       final stale = await resolve(formats,
           video: [active], progressiveUrl: '${active.url}?old-signature');
       expect(paths(stale), ['/default-audio']);
       expect(stale.watchTrackIds.values, [english.id]);
+    });
+
+    test('a language-only preference requires an unambiguous variant',
+        () async {
+      final formats = [
+        audio('default', '128000', english),
+        audio('dub', '128000', french),
+      ];
+      expect(paths(await resolve(formats, trackId: 'fr')), ['/dub']);
+      expect(
+          paths(await resolve(formats,
+              trackId: 'fr.4', preferredLabel: 'French')),
+          ['/dub']);
+      final described = audio(
+          'described',
+          '128000',
+          const AudioTrack(
+              id: 'fr.ad', displayName: 'French audio description'));
+      expect(paths(await resolve([...formats, described], trackId: 'fr')),
+          ['/default']);
+      expect(paths(await resolve([...formats, described], trackId: 'fr.ad')),
+          ['/described']);
+      expect(
+          paths(await resolve([...formats, described],
+              trackId: 'fr.3', preferredLabel: 'French audio description')),
+          ['/described']);
+      expect(
+          paths(await resolve(formats,
+              trackId: 'fr.3', preferredLabel: 'French audio description')),
+          ['/default']);
+    });
+
+    test('untagged original audio precedes muxed video and a labeled dub',
+        () async {
+      final formats = [
+        audio('dub', '256000', french),
+        audio('original', '128000'),
+      ];
+      final auto = await resolve(formats, video: [muxed('muxed')]);
+      expect(paths(auto), ['/original', '/muxed']);
+      final dubVideo = muxed('dub-video', french);
+      final switched = await resolve(formats,
+          video: [dubVideo], progressiveUrl: dubVideo.url);
+      expect(paths(switched), ['/original']);
+      final explicit =
+          await resolve(formats, video: [muxed('muxed')], trackId: french.id);
+      expect(paths(explicit), ['/dub']);
     });
 
     test('untagged muxed fallback wins over ambiguous dubbed groups', () async {
@@ -780,6 +1640,66 @@ void main() {
         debugDefaultTargetPlatformOverride = originalTarget;
       }
     });
+  }
+
+  for (final repeat in [PlayerRepeat.noRepeat, PlayerRepeat.repeatOne]) {
+    testWidgets('Music retains a backward seek across an old EOF ($repeat)',
+        (tester) async {
+      await _withRadioPlayer(tester, (player, platform, _, server) async {
+        await player.settings.setRepeatMode(repeat);
+        await player.settings.setAutoplayQueue(true);
+        final first = _playableVideo('seekRace001', server, music: true);
+        final second = first.copyWith(queueEntryId: 'seekRace001#2');
+        await player.playVideo([first, second], audio: true, fromMusic: true);
+        await _waitForRadio(() => player.state.isPlaying,
+            'The foreground decoder must be playing.');
+        final native =
+            platform.loaded(first.videoId).singleWhere((p) => p.plays > 0);
+        final audio = player.manualMusicPreparer as AudioPlayerCubit;
+        final decoder = audio.audioPlayer!;
+        const duration = Duration(seconds: 30);
+        const target = Duration(seconds: 5);
+        native.report(
+            ProcessingStateMessage.ready, const Duration(milliseconds: 29800));
+        final held = native.nextSeek = Completer<void>();
+        final completions = <String?>[];
+        final subscription = player.stream.listen((state) {
+          if (state.mediaEvent.state == MediaState.completed) {
+            completions.add(state.currentQueueId);
+          }
+        });
+        try {
+          player.seek(target);
+          await _waitForRadio(() => native.seeks.contains(target),
+              'The user seek must be in flight.');
+          final eof = decoder.processingStateStream
+              .firstWhere((state) => state == ProcessingState.completed);
+          native.report(ProcessingStateMessage.completed, duration);
+          await eof.timeout(const Duration(seconds: 3));
+          await Future<void>.delayed(Duration.zero);
+          expect(completions, isEmpty);
+          expect(player.state.currentQueueId, first.videoId);
+          expect(native.seeks, [target]);
+          held.complete();
+          await _waitForRadio(
+              () => decoder.processingState == ProcessingState.ready,
+              'The seek must settle before playback reaches the end again.');
+          native.report(ProcessingStateMessage.completed, duration);
+          await _waitForRadio(
+              () => repeat == PlayerRepeat.repeatOne
+                  ? native.seeks.lastOrNull == Duration.zero
+                  : player.state.currentQueueId == second.queueEntryId,
+              'The next genuine completion must follow the selected repeat mode.');
+          if (repeat == PlayerRepeat.repeatOne) {
+            expect(native.seeks, [target, Duration.zero]);
+            expect(player.state.currentQueueId, first.videoId);
+          }
+        } finally {
+          if (!held.isCompleted) held.complete();
+          await subscription.cancel();
+        }
+      });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
 
   test('Music repeats a bounded passage before normal queue completion',
@@ -1110,6 +2030,7 @@ void main() {
           settings);
       await until(() => loaded(tracks[1].videoId).any((p) => p.plays > 0),
           'The middle song should start normally.');
+      await loaded(tracks[1].videoId).single.advanceNativePlayback(audio);
       await until(
           () =>
               loaded(tracks.first.videoId).isNotEmpty &&
@@ -1149,6 +2070,7 @@ void main() {
       expect(previous.loads, hasLength(1));
       expect(previous.skipSilenceAtPlay, [true]);
 
+      await previous.advanceNativePlayback(audio);
       await until(
           () =>
               loaded(tracks[1].videoId)
@@ -1299,6 +2221,7 @@ void main() {
         var rendered = false;
         tester.binding.addPostFrameCallback((_) => rendered = true);
         expect(tester.binding.framesEnabled, isFalse);
+        await decoder.advanceNativePlayback(mountedTransport);
         await fourthStarted.future.timeout(const Duration(seconds: 5));
         final openingStatuses = player.musicQueuePreparationStatuses.value;
         expect(
@@ -1325,6 +2248,7 @@ void main() {
                 player.state.playQueue, tracks.skip(2).map((s) => s.videoId));
             expect(decoder, same(nextStandby));
             expect(decoder.loads, hasLength(1));
+            await decoder.advanceNativePlayback(mountedTransport);
             releaseFourth.complete();
             await fifthStarted.future.timeout(const Duration(seconds: 5));
             expect(platform.loaded(tracks[4].videoId), isEmpty);
@@ -1474,20 +2398,30 @@ void main() {
         tester.binding
             .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
         app_main.darkColorScheme = ThemeData.dark().colorScheme;
-        await tester.pumpWidget(MultiBlocProvider(
-          providers: [
-            BlocProvider<AppCubit>.value(value: app),
-            BlocProvider<SettingsCubit>.value(value: settings),
-            BlocProvider<PlayerCubit>.value(value: player),
-          ],
-          child: MaterialApp(
-            localizationsDelegates: AppLocalizations.localizationsDelegates,
-            supportedLocales: AppLocalizations.supportedLocales,
-            home: Scaffold(
-                body: view.AudioPlayer(
-                    video: player.state.currentlyPlaying, miniPlayer: false)),
-          ),
-        ));
+        Widget surface({bool decoderOnly = false}) => MultiBlocProvider(
+              providers: [
+                BlocProvider<AppCubit>.value(value: app),
+                BlocProvider<SettingsCubit>.value(value: settings),
+                BlocProvider<PlayerCubit>.value(value: player),
+              ],
+              child: MaterialApp(
+                localizationsDelegates: AppLocalizations.localizationsDelegates,
+                supportedLocales: AppLocalizations.supportedLocales,
+                home: Scaffold(
+                    body: view.AudioPlayer(
+                        video: player.state.currentlyPlaying,
+                        miniPlayer: false,
+                        decoderOnly: decoderOnly)),
+              ),
+            );
+        await tester.pumpWidget(surface(decoderOnly: true));
+        expect(
+            find.byType(BlocBuilder<AudioPlayerCubit, AudioPlayerState>,
+                skipOffstage: false),
+            findsNothing);
+        expect(player.runtimeAudioDecoder, same(transport));
+
+        await tester.pumpWidget(surface());
         expect(
             tester
                 .element(find.byType(PlayerControls))
@@ -1616,6 +2550,8 @@ void main() {
       await _waitForRadio(
           () => player.state.currentQueueId == replacement.videoId,
           'The replacement queue owns the player.');
+      expect(catalog.requests.single.isCurrent(), isFalse);
+      expect(catalog.requests.single.cancellation?.isCancelled, isTrue);
       catalog.requests.single.result.complete([
         _PlayableRadioTrack(_playableVideo('radioNext01', server, music: true)),
       ]);
@@ -1624,6 +2560,303 @@ void main() {
       expect(player.state.videos.map((v) => v.videoId), [replacement.videoId]);
       expect(catalog.requests, hasLength(1));
     });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  for (final mode in [
+    'enabled',
+    'disabled',
+    'revoked',
+    'private',
+    'low queue'
+  ]) {
+    testWidgets('Music radio admits similar songs only after decoding ($mode)',
+        (tester) async {
+      await _withRadioPlayer(tester, (player, platform, handler, server) async {
+        Video song(String id) =>
+            _playableVideo(id, server, music: true).copyWith(isListed: true);
+        final seed = mode == 'private'
+            ? WatchVideoSelection.bind(song('radioSeed01'), server)
+            : song('radioSeed01');
+        final ordinary = [for (var i = 0; i < 6; i++) song('radioBase0$i')];
+        final broken = song('radioBad001');
+        final good = song('radioGood01');
+        final next = song('radioGood02');
+        final decoded = <String>[];
+        final proof = Completer<bool>();
+        MusicRecommendationPlayability.installForTesting(db,
+            primary: server,
+            respectStartupPriority: false,
+            preflight: (_, __, current) async => current(),
+            decodedPreflight: (candidate, destination, current) async {
+              expect(destination.url, server.url);
+              expect(candidate.hasOnlinePlaybackDetails, isTrue);
+              decoded.add(candidate.videoId);
+              if (candidate.videoId == broken.videoId) return false;
+              if (candidate.videoId == good.videoId) {
+                return await proof.future && current();
+              }
+              return current();
+            });
+        if (mode != 'disabled') {
+          await MusicSimilarRadioPreferences.setEnabled(db, true);
+        }
+        final catalog = _RadioCatalog();
+        await player.playMusicSongRadio(seed,
+            queueTitle: 'Radio', catalog: catalog);
+        await _waitForRadio(() => catalog.requests.isNotEmpty,
+            'The ordinary radio is available.');
+        catalog.requests.single.result
+            .complete([for (final song in ordinary) _PlayableRadioTrack(song)]);
+        if (mode == 'disabled' || mode == 'private') {
+          await _waitForRadio(
+              () => player.state.playQueue.length == ordinary.length,
+              'All ordinary songs load.');
+          expect(catalog.suggestions, isEmpty);
+          expect(decoded, isEmpty);
+          return;
+        }
+        await _waitForRadio(() => catalog.suggestions.isNotEmpty,
+            'The opted-in station requests similar songs.');
+        final lookup = catalog.suggestions.single;
+        expect(
+            lookup.excluded,
+            containsAll(
+                [seed.videoId, ...ordinary.map((song) => song.videoId)]));
+        expect(player.state.playQueue,
+            ordinary.take(3).map((song) => song.videoId));
+        final alternate = MusicAlternateUpload(song('radioAux001'))
+            .playbackFor(song('radioAlt001'));
+        lookup.partial!([alternate, broken, broken, good]);
+        await _waitForRadio(() => decoded.contains(good.videoId),
+            'The exact audio is checked before insertion.');
+        expect(decoded, [broken.videoId, good.videoId]);
+        expect(player.state.playQueue, isNot(contains(good.videoId)));
+        if (mode == 'revoked') {
+          await MusicSimilarRadioPreferences.setEnabled(db, false);
+          expect(lookup.current(), isFalse);
+          await _waitForRadio(
+              () => player.state.playQueue.length == ordinary.length,
+              'Revoking releases the ordinary refill.');
+          proof.complete(true);
+          lookup.result.complete([good, next]);
+          await Future<void>.delayed(Duration.zero);
+          expect(player.state.playQueue, ordinary.map((song) => song.videoId));
+          return;
+        }
+        if (mode == 'low queue') {
+          for (final track in ordinary.take(2)) {
+            player.removeVideoFromQueue(track.videoId);
+          }
+          await _waitForRadio(
+              () => player.state.playQueue.contains(ordinary.last.videoId),
+              'A low queue releases the ready songs before the optional decode.');
+          expect(player.state.playQueue,
+              ordinary.skip(2).map((song) => song.videoId));
+          expect(lookup.current(), isTrue);
+        }
+        proof.complete(true);
+        await _waitForRadio(() => player.state.playQueue.contains(good.videoId),
+            'The verified suggestion is published while another is pending.');
+        expect(lookup.result.isCompleted, isFalse);
+        lookup.partial!([broken, good, next]);
+        await _waitForRadio(() => player.state.playQueue.contains(next.videoId),
+            'Decoded suggestions were interleaved.');
+        lookup.result.complete([good, next]);
+        expect(decoded, [broken.videoId, good.videoId, next.videoId]);
+        if (mode == 'low queue') {
+          expect(player.state.playQueue, [
+            ...ordinary.skip(2).map((song) => song.videoId),
+            good.videoId,
+            next.videoId,
+          ]);
+          return;
+        }
+        expect(player.state.playQueue, [
+          ...ordinary.take(3).map((song) => song.videoId),
+          good.videoId,
+          ...ordinary.skip(3).map((song) => song.videoId),
+          next.videoId,
+        ]);
+        final admitted = player.state.videos
+            .firstWhere((song) => song.videoId == good.videoId);
+        expect(admitted.playbackConnection, same(good.playbackConnection));
+        expect(admitted.adaptiveFormats, good.adaptiveFormats);
+        expect(player.state.playQueue, isNot(contains(broken.videoId)));
+        expect(player.state.playQueue, isNot(contains(alternate.videoId)));
+        for (final track in ordinary.take(3)) {
+          player.removeVideoFromQueue(track.videoId);
+        }
+        await _waitForRadio(
+            () => platform.loaded(seed.videoId).any((p) => p.plays > 0),
+            'The seed has a running decoder.');
+        platform.loaded(seed.videoId).single.report(
+            ProcessingStateMessage.completed, const Duration(seconds: 30));
+        await _waitForRadio(
+            () =>
+                player.state.currentQueueId == good.videoId &&
+                platform.loaded(good.videoId).any(
+                    (native) => native.startedTracks.contains(good.videoId)),
+            'At EOF the queue loads and starts the exact verified recording.');
+      });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  testWidgets(
+      'Music radio keeps the decoded rendition with custom backend retries',
+      (tester) async {
+    final origin = (await tester
+        .runAsync(() => HttpServer.bind(InternetAddress.loopbackIPv4, 0)))!;
+    addTearDown(() => origin.close(force: true));
+    final server = Server(url: 'http://127.0.0.1:${origin.port}');
+    const id = 'radioProof1';
+    const title = 'New recording';
+    const artist = 'New artist';
+    final audio =
+        File('test/fixtures/music_playability/tone.m4a').readAsBytesSync();
+    final mediaReads = <String>[];
+    const channel = MethodChannel('com.github.dvbeckwitt.videre/music_opening');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        channel,
+        (call) async =>
+            call.method == 'decode' &&
+            listEquals(call.arguments as Uint8List, audio));
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    await _withRadioPlayer(tester, (player, platform, handler, server) async {
+      await HttpOverrides.runZoned(() async {
+        origin.listen((request) async {
+          final rendition = request.uri.queryParameters['rendition'];
+          final body = rendition == 'good' ? audio : utf8.encode('invalid AAC');
+          mediaReads.add('${request.uri.path}:$rendition');
+          request.response
+            ..statusCode = HttpStatus.partialContent
+            ..headers.contentType = ContentType('audio', 'mp4')
+            ..headers.set(HttpHeaders.contentRangeHeader,
+                'bytes 0-${body.length - 1}/${body.length}')
+            ..contentLength = body.length
+            ..add(body);
+          await request.response.close();
+        });
+        final apiReads = <String>[];
+        final recording = {
+          'type': 'video',
+          'videoId': id,
+          'title': title,
+          'genre': 'Music',
+          'author': '$artist - Topic',
+          'authorId': 'UC0123456789012345678901',
+          'lengthSeconds': 30,
+          'isListed': true,
+          'description':
+              'Provided to YouTube by Distributor\n\n$title · $artist\n\nAlbum\n\n℗ 2026 Distributor\n\nAuto-generated by YouTube.',
+          'adaptiveFormats': [
+            for (final (rendition, bitrate) in [
+              ('bad', 160000),
+              ('good', 128000)
+            ])
+              {
+                'url':
+                    '${server.url}/videoplayback?id=$id&rendition=$rendition',
+                'type': 'audio/mp4',
+                'itag': '140',
+                'bitrate': bitrate
+              }
+          ]
+        };
+        final previous = service;
+        final api = service = Service(httpClient: MockClient((request) async {
+          final path = request.url.path;
+          apiReads.add(path);
+          final data = path == '/api/v1/search' ? [recording] : recording;
+          return http.Response.bytes(utf8.encode(jsonEncode(data)), 200,
+              headers: {'content-type': 'application/json'}, request: request);
+        }));
+        addTearDown(() {
+          service = previous;
+          api.httpClient.close();
+        });
+        var providerReads = 0;
+        final provider = MusicSimilarityProvider(
+            lastFmKey: 'fixture',
+            createClient: () => MockClient((_) async {
+                  providerReads++;
+                  return http.Response(
+                      jsonEncode({
+                        'similartracks': {
+                          'track': [
+                            {
+                              'name': title,
+                              'artist': {'name': artist}
+                            }
+                          ]
+                        }
+                      }),
+                      200);
+                }));
+        final realCatalog =
+            InvidiousMusicCatalogService(api: api, similarity: provider);
+        await PlaybackInstanceFallback.saveBackendRetries(db, 0);
+        await MusicSimilarRadioPreferences.setEnabled(db, true);
+        final seed = _playableVideo('radioSeed01', server, music: true)
+            .copyWith(
+                title: 'Original recording',
+                musicMetadata: const MusicMetadata(
+                    title: 'Original recording', artist: 'Seed artist'),
+                playbackConnection: BackendPlayback(server, backendRetries: 0),
+                isListed: true);
+        final catalog = _RadioCatalog();
+        await player.playMusicSongRadio(seed,
+            queueTitle: 'Radio', catalog: catalog);
+        await _waitForRadio(
+            () => catalog.requests.isNotEmpty, 'Ordinary songs requested.');
+        await _waitForRadio(
+            () => platform.loaded(seed.videoId).any((p) => p.plays > 0),
+            'The seed decoder started.');
+        await platform
+            .loaded(seed.videoId)
+            .single
+            .advanceNativePlayback(player.runtimeAudioDecoder!);
+        catalog.requests.first.result.complete([
+          for (var i = 0; i < 4; i++)
+            _PlayableRadioTrack(
+                _playableVideo('radioBase0$i', server, music: true)),
+        ]);
+        await _waitForRadio(
+            () => catalog.suggestions.isNotEmpty, 'Similar songs requested.');
+        final lookup = catalog.suggestions.first;
+        final matches = await realCatalog.findSimilarRadioSongs(
+            seed.copyWith(playbackConnection: null),
+            known: player.state.videos,
+            excludeVideoIds: lookup.excluded,
+            isCurrent: lookup.current);
+        expect(matches.map((song) => song.videoId), [id],
+            reason:
+                'Similarity reads: $providerReads, catalog reads: $apiReads, media openings: $mediaReads');
+        lookup.result.complete(matches);
+        await _waitForRadio(() => player.state.playQueue.contains(id),
+            'Decoded recording queued.');
+        final admitted = player.state.videos.firstWhere((v) => v.videoId == id);
+        final goodUrl = '${server.url}/videoplayback?id=$id&rendition=good';
+        expect(admitted.formatStreams, isEmpty);
+        expect(admitted.adaptiveFormats!.map((f) => f.url), [goodUrl]);
+        expect(mediaReads, ['/videoplayback:bad', '/videoplayback:good']);
+        await player.skipToVideo(player.state.videos.indexOf(admitted));
+        await _waitForRadio(
+            () => platform.loaded(id).any((p) => p.startedTracks.contains(id)),
+            'Selected radio recording started.');
+        final actual = platform
+            .loaded(id)
+            .expand((p) => p.loads)
+            .expand((load) => _uriSources(load.audioSourceMessage.toMap()))
+            .map((s) => s['uri'])
+            .whereType<String>()
+            .where((url) => Uri.parse(url).queryParameters['id'] == id);
+        expect(actual.toSet(), {goodUrl});
+        expect(apiReads.where((path) => path == '/api/v1/videos/$id'),
+            hasLength(1));
+      }, createHttpClient: (_) => createDirectHttpClient());
+    }, server: server);
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets(
@@ -1655,23 +2888,31 @@ void main() {
         'radioTail04',
         'radioTail05'
       ];
+      final firstPage = catalog.requests.single;
+      firstPage.partial!([_PlayableRadioTrack(song(initial.first))]);
+      await _waitForRadio(
+          () =>
+              player.state.currentQueueId == initial.first &&
+              player.state.isPlaying,
+          'A verified partial advances at EOF while the catalog page is pending.');
+      expect(firstPage.result.isCompleted, isFalse);
       catalog.requests.single.result.complete([
         for (final id in initial) _PlayableRadioTrack(song(id)),
       ]);
       await _waitForRadio(
           () =>
               player.state.currentQueueId == initial.first &&
-              player.state.isPlaying,
+              player.state.isPlaying &&
+              catalog.requests.length == 2,
           'Arrival of the batch advances exactly once after EOF.');
       expect(player.state.playQueue, initial.skip(1));
-      expect(catalog.requests, hasLength(1));
       player.removeVideoFromQueue(initial.last);
       player.playNext();
       await _waitForRadio(
           () =>
               player.state.currentQueueId == initial[1] &&
               catalog.requests.length == 2,
-          'A nearly exhausted queue starts a second batch.');
+          'The queue advances while a second batch is pending.');
       expect(player.state.playQueue, [initial[2], initial[3]]);
       final manual = song('radioManual');
       player.enqueueQueueCopies([manual], next: true);
@@ -1692,11 +2933,108 @@ void main() {
       await _waitForRadio(() => player.state.playQueue.contains(fresh.last),
           'Radio appends unheard recommendations after the user-edited tail.');
       expect(player.state.playQueue, [manual.videoId, initial[2], ...fresh]);
+      await _waitForRadio(() => catalog.requests.length == 3,
+          'Radio requests more suggestions while the lookahead is below ten.');
+      final extra = List.generate(6, (index) => 'radioExtra$index');
+      catalog.requests[2].result.complete([
+        _PlayableRadioTrack(song('radioSilent').copyWith(lengthSeconds: 0)),
+        _PlayableRadioTrack(song('radioFuture').copyWith(isUpcoming: true)),
+        for (final id in [...extra, extra.first]) _PlayableRadioTrack(song(id)),
+      ]);
+      await _waitForRadio(() => player.state.playQueue.length == 10,
+          'The rolling queue reaches ten playable upcoming recordings.');
+      expect(player.state.playQueue,
+          [manual.videoId, initial[2], ...fresh, ...extra.take(5)]);
+      player.playNext();
+      await _waitForRadio(
+          () =>
+              player.state.currentQueueId == manual.videoId &&
+              player.state.playQueue.contains(extra.last),
+          'One advance uses the verified overflow to restore the lookahead.');
       expect(player.state.videos.map((v) => v.videoId).toSet().length,
           player.state.videos.length);
-      expect(catalog.requests, hasLength(2));
+      expect(player.state.playQueue, [initial[2], ...fresh, ...extra]);
+      expect(catalog.requests, hasLength(3));
     });
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('Music radio searches past three unproductive anchors',
+      (tester) async {
+    await _withRadioPlayer(tester, (player, platform, handler, server) async {
+      Video song(String id) => _playableVideo(id, server, music: true);
+      final seed = song('radioSeed01');
+      final catalog = _RadioCatalog();
+      await player.playMusicSongRadio(seed,
+          queueTitle: 'Related radio', catalog: catalog);
+      await _waitForRadio(
+          () => catalog.requests.isNotEmpty, 'Radio starts from its seed.');
+      final first = List.generate(6, (index) => 'radioFirst$index');
+      catalog.requests[0].result.complete([
+        for (final id in first) _PlayableRadioTrack(song(id)),
+      ]);
+      for (var page = 1; page <= 4; page++) {
+        await _waitForRadio(() => catalog.requests.length > page,
+            'Radio checks another unqueried anchor.');
+        catalog.requests[page].result.complete([_PlayableRadioTrack(seed)]);
+      }
+      await _waitForRadio(() => catalog.requests.length == 6,
+          'Remaining unqueried anchors can still complete the lookahead.');
+      final tail = List.generate(4, (index) => 'radioExtra$index');
+      catalog.requests[5].result.complete([
+        for (final id in tail) _PlayableRadioTrack(song(id)),
+      ]);
+      await _waitForRadio(() => player.state.playQueue.length == 10,
+          'The later productive anchor brings the lookahead to ten.');
+      expect(player.state.playQueue, [...first, ...tail]);
+      expect(catalog.requests.map((request) => request.seed).toSet(),
+          hasLength(6));
+    });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  for (final stalled in [false, true]) {
+    final boundary = stalled ? 'at a stalled last song' : 'at EOF';
+    testWidgets('Music radio recovers a transient catalog failure $boundary',
+        (tester) async {
+      await _withRadioPlayer(tester, (player, platform, handler, server) async {
+        final seed = _playableVideo('radioSeed01', server, music: true);
+        final next = _playableVideo('radioNext01', server, music: true);
+        final catalog = _RadioCatalog();
+        await player.playMusicSongRadio(seed,
+            queueTitle: 'Related radio', catalog: catalog);
+        await _waitForRadio(
+            () => player.state.isPlaying && catalog.requests.isNotEmpty,
+            'The seed has started with a pending request.');
+        if (stalled) {
+          expect(
+              player.trySkipStalledMusicOccurrence(
+                  generation: player.backendPlaybackGeneration,
+                  occurrenceId: seed.videoId),
+              isTrue);
+          expect(
+              player.isMusicQueueOccurrenceUnavailable(seed.videoId), isTrue);
+        } else {
+          platform.loaded(seed.videoId).single.report(
+              ProcessingStateMessage.completed, const Duration(seconds: 30));
+          await _waitForRadio(
+              () => player.playbackStatus == MediaState.completed,
+              'The seed is waiting at the end of the available queue.');
+        }
+        catalog.requests.single.result
+            .completeError(TimeoutException('Catalog'));
+        await _waitForRadio(() => catalog.requests.length == 2,
+            'The rolling queue retries the temporary connection failure.');
+        expect(player.playlistLoadingError, isNull);
+        expect(catalog.requests.last.seed, seed.videoId);
+        catalog.requests.last.result.complete([_PlayableRadioTrack(next)]);
+        await _waitForRadio(
+            () =>
+                player.state.currentQueueId == next.videoId &&
+                player.state.isPlaying,
+            'The first verified result unblocks the pending advance.');
+        expect(player.playlistLoadingError, isNull);
+      });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
 
   testWidgets('Music radio respects a pause while waiting at EOF',
       (tester) async {
@@ -1807,33 +3145,132 @@ void main() {
     });
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
-  testWidgets('Music radio plays a manual successor while EOF awaits a page',
+  for (final stalled in [false, true]) {
+    final boundary = stalled ? 'a stalled song' : 'EOF';
+    testWidgets(
+        'Music radio plays a manual successor while $boundary awaits a page',
+        (tester) async {
+      await _withRadioPlayer(tester, (player, platform, handler, server) async {
+        final seed = _playableVideo('radioSeed01', server, music: true);
+        final manual = _playableVideo('radioManual', server, music: true);
+        final catalog = _RadioCatalog();
+        await player.playMusicSongRadio(seed,
+            queueTitle: 'Related radio', catalog: catalog);
+        await _waitForRadio(
+            () => player.state.isPlaying && catalog.requests.isNotEmpty,
+            'The seed plays with a pending radio request.');
+        if (stalled) {
+          expect(
+              player.trySkipStalledMusicOccurrence(
+                  generation: player.backendPlaybackGeneration,
+                  occurrenceId: seed.videoId),
+              isTrue);
+        } else {
+          platform.loaded(seed.videoId).single.report(
+              ProcessingStateMessage.completed, const Duration(seconds: 30));
+          await _waitForRadio(
+              () => player.playbackStatus == MediaState.completed,
+              'The seed ends before the page arrives.');
+        }
+        player.enqueueQueueCopies([manual], next: true);
+        await _waitForRadio(
+            () =>
+                player.state.currentQueueId == manual.videoId &&
+                player.state.isPlaying,
+            'The manually queued song satisfies the pending handoff.');
+        final related = _playableVideo('radioNext01', server, music: true);
+        catalog.requests.single.result.complete([_PlayableRadioTrack(related)]);
+        await _waitForRadio(
+            () => player.state.playQueue.contains(related.videoId),
+            'Radio still appends to the current queue.');
+        expect(player.state.currentQueueId, manual.videoId);
+      });
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  testWidgets('Music radio drains verified overflow after a partial refusal',
       (tester) async {
     await _withRadioPlayer(tester, (player, platform, handler, server) async {
-      final seed = _playableVideo('radioSeed01', server, music: true);
-      final manual = _playableVideo('radioManual', server, music: true);
+      var now = DateTime.utc(2026, 12, 14);
+      final probes = <String>[];
+      usePlayableMusicFixtures(db,
+          clock: () => now,
+          verify: (candidate) async {
+            probes.add(candidate.videoId);
+            return true;
+          });
+      Video song(String id) => _playableVideo(id, server, music: true);
+      final seed = song('radioSeed01');
       final catalog = _RadioCatalog();
       await player.playMusicSongRadio(seed,
           queueTitle: 'Related radio', catalog: catalog);
       await _waitForRadio(
           () => player.state.isPlaying && catalog.requests.isNotEmpty,
-          'The seed plays with a pending radio request.');
-      platform.loaded(seed.videoId).single.report(
-          ProcessingStateMessage.completed, const Duration(seconds: 30));
-      await _waitForRadio(() => player.playbackStatus == MediaState.completed,
-          'The seed ends before the page arrives.');
-      player.enqueueQueueCopies([manual], next: true);
+          'The seed is playing.');
+      await platform
+          .loaded(seed.videoId)
+          .single
+          .advanceNativePlayback(player.runtimeAudioDecoder!);
+      catalog.requests[0].result.complete([
+        for (var index = 0; index < 6; index++)
+          _PlayableRadioTrack(song('radioFirst$index')),
+      ]);
+      await _waitForRadio(() => catalog.requests.length == 2,
+          'The second catalog lookup is pending.');
+      final manual = song('radioManual');
+      final manualB = song('radioManuB1');
+      final manualC = song('radioManuC1');
+      player.enqueueQueueCopies([manual, manual, manualB, manualC], next: true);
+      expect(player.state.playQueue, hasLength(10));
+      catalog.refuse!();
+      final more = ['radioExtra1', 'radioExtra2', 'radioExtra3'];
+      catalog.requests[1].result.complete([
+        for (final id in more) _PlayableRadioTrack(song(id)),
+      ]);
       await _waitForRadio(
           () =>
-              player.state.currentQueueId == manual.videoId &&
-              player.state.isPlaying,
-          'The manually queued song satisfies the pending handoff.');
-      final related = _playableVideo('radioNext01', server, music: true);
-      catalog.requests.single.result.complete([_PlayableRadioTrack(related)]);
-      await _waitForRadio(
-          () => player.state.playQueue.contains(related.videoId),
-          'Radio still appends to the current queue.');
-      expect(player.state.currentQueueId, manual.videoId);
+              player.playlistLoadingError != null &&
+              player.state.playQueue.contains(more.first),
+          'Two manual copies count as one recording in the lookahead.');
+      expect(player.state.playQueue, hasLength(11));
+      expect(player.state.playQueue, isNot(contains(more[1])));
+      now = now.add(const Duration(minutes: 9));
+      player.removeVideoFromQueue(manualB.videoId);
+      await _waitForRadio(() => player.state.playQueue.contains(more[1]),
+          'The next verified song fills the vacancy during refusal.');
+      player.removeVideoFromQueue(manualC.videoId);
+      await _waitForRadio(() => player.state.playQueue.contains(more[2]),
+          'The final verified song also remains available.');
+      expect(player.playlistLoadingError, isNotNull);
+      expect(catalog.requests, hasLength(2));
+      expect(probes.where((id) => id == more[1]), hasLength(2));
+    });
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('Music radio respects Retry-After before explicit retry',
+      (tester) async {
+    await _withRadioPlayer(tester, (player, platform, handler, server) async {
+      final seed = _playableVideo('radioSeed01', server, music: true);
+      final catalog = _RadioCatalog();
+      await player.playMusicSongRadio(seed,
+          queueTitle: 'Related radio', catalog: catalog);
+      await _waitForRadio(() => catalog.requests.isNotEmpty,
+          'The radio catalog has a pending request.');
+      const cooldown = Duration(milliseconds: 300);
+      catalog.requests.single.result.completeError(InvidiousServiceError(
+          'Too many requests',
+          statusCode: 429,
+          retryAfter: cooldown));
+      await _waitForRadio(() => player.playlistLoadingError != null,
+          'The rate limit is visible in the active queue.');
+      player.retryPlaylistLoading();
+      expect(player.playlistLoadingError, isNotNull);
+      expect(catalog.requests, hasLength(1));
+      await Future<void>.delayed(cooldown);
+      expect(catalog.requests, hasLength(1));
+      player.retryPlaylistLoading();
+      await _waitForRadio(() => catalog.requests.length == 2,
+          'Explicit retry is accepted after the cooldown.');
     });
   }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 

@@ -5,6 +5,8 @@ import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' show isTv;
+import 'package:clipious/music/models/music_alternate_upload.dart';
+import 'package:clipious/music/models/music_artist_identity.dart';
 import 'package:clipious/music/models/music_library_entry.dart';
 import 'package:clipious/music/models/music_mini_player_preferences.dart';
 import 'package:clipious/music/services/music_library_service.dart';
@@ -26,7 +28,13 @@ import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'music_library_actions.dart';
-import 'music_player.dart' show MusicPlaybackLabels, MusicPlaybackTitles;
+import 'music_player.dart'
+    show
+        MusicPlaybackLabels,
+        MusicPlaybackTitles,
+        watchMusicTransport,
+        openCurrentMusicArtist;
+import 'music_song_artists.dart';
 import 'music_playback_artwork.dart';
 import 'music_playback_toggles.dart';
 import 'music_player_colors.dart';
@@ -36,14 +44,15 @@ import 'music_track_swipe.dart';
 
 const _metadataPadding = EdgeInsets.symmetric(horizontal: 8);
 const _artworkBreakpoint = 110.0;
-const _artworkSize = 48.0;
 const _artworkSpacing = 10.0;
 const _errorIconPadding = EdgeInsets.only(left: 4);
 const _errorIconSize = 20.0;
 
 /// Compact presentation for the already-mounted shared audio player.
 class MusicMiniPlayer extends StatelessWidget {
-  const MusicMiniPlayer({super.key});
+  const MusicMiniPlayer({super.key, this.height = targetHeight});
+
+  final double height;
 
   @override
   Widget build(BuildContext context) {
@@ -56,6 +65,8 @@ class MusicMiniPlayer extends StatelessWidget {
             listenable: Listenable.merge([
               player.musicSelectionFeedback,
               player.musicAlternateUploadReady,
+              player.musicRequestRevision,
+              player.playlistLoadingRevision,
             ]),
             builder: (context, _) => _buildMiniPlayer(
                 context,
@@ -75,15 +86,22 @@ class MusicMiniPlayer extends StatelessWidget {
 
   Widget _buildMiniPlayer(BuildContext context, MusicPlaybackLabels labels,
       String? lyric, MusicSelectionStatus? selection, bool alternateReady) {
-    final player = context.read<PlayerCubit>();
-    final state = context.watch<PlayerCubit>().state;
+    context.select(
+        (AppCubit? app) => (app?.state.server, app?.state.sessionRevision));
+    final player = watchMusicTransport(context);
+    final state = player.state;
     final pending = player.openingMusicEntry;
     final entry = _displayedEntry(player);
     final video = entry is Video ? entry : null;
     final offline = entry is DownloadedVideo ? entry : null;
     final music = video?.musicMetadata ?? offline?.musicMetadata;
     if (music == null) return const MusicSelectionNotice(compact: true);
-    final displayTitle = labels.savedTitle(entry) ?? music.title;
+    final rendition = video?.soundingMusicVersion;
+    final displayEntry = rendition ?? offline;
+    final displayMusic = rendition?.musicMetadata ?? music;
+    final displayTitle =
+        labels.titleOverride(displayEntry) ?? displayMusic.title;
+    final artworkSize = height < targetHeight ? 40.0 : 48.0;
     final locals = AppLocalizations.of(context)!;
     final colors = musicPlayerColors(context);
     final surface = colors?.primaryContainer ?? const Color(0xff232323);
@@ -114,7 +132,7 @@ class MusicMiniPlayer extends StatelessWidget {
     final bookmark = video != null && !onDevice && (compact || customControls)
         ? MusicLibraryEntry.song(video)
         : null;
-    final byline = labels.artistByline(entry, music.artist);
+    final byline = labels.artistByline(displayEntry, displayMusic.artist);
     final artist = onDevice && byline.isEmpty ? locals.onDevice : byline;
     final recovery = onDevice || pending != null ? null : state.backendRecovery;
     final failed = pending == null &&
@@ -141,7 +159,11 @@ class MusicMiniPlayer extends StatelessWidget {
     final selectionLabel =
         selection == null ? null : musicSelectionStatusLabel(locals, selection);
     final statusLabel = selectionLabel ??
-        (!failed && !onDevice && pending == null && alternateReady
+        (!failed &&
+                !onDevice &&
+                pending == null &&
+                alternateReady &&
+                identical(rendition, video)
             ? locals.musicPlayingAnotherUpload
             : recoveryLabel);
     final length = video?.lengthSeconds ?? offline?.lengthSeconds;
@@ -152,15 +174,56 @@ class MusicMiniPlayer extends StatelessWidget {
         : pending == null
             ? player.duration.inMilliseconds
             : (length ?? 0) * 1000;
-    final progress = duration <= 0
-        ? 0.0
-        : (state.position.inMilliseconds / duration).clamp(0.0, 1.0);
-    final completed = !state.isPlaying &&
+    // A buffered handoff can display its successor before the native clock
+    // and completion event have moved off the previous queue occurrence.
+    final clockMatchesEntry =
+        pending == null || playbackQueueId(pending) == state.currentQueueId;
+    final completed = clockMatchesEntry &&
+        !state.isPlaying &&
         duration > 0 &&
         player.playbackStatus == MediaState.completed;
     final largeText = MediaQuery.textScalerOf(context).scale(14) > 22;
     final visibleLyric = pending == null && !largeText ? lyric : null;
     final subtitle = statusLabel ?? visibleLyric ?? artist;
+    final app = context.read<AppCubit?>()?.state;
+    VoidCallback? openArtist;
+    if (!isTv &&
+        !onDevice &&
+        !largeText &&
+        statusLabel == null &&
+        visibleLyric == null &&
+        pending == null &&
+        artist.isNotEmpty &&
+        entry != null &&
+        app != null &&
+        state.isMini) {
+      final credits = playingArtistCredits(displayMusic, displayEntry);
+      final occurrence = (
+        app.profileId,
+        app.sessionRevision,
+        player.playlistGeneration,
+        playbackQueueId(entry)
+      );
+      if (credits.isNotEmpty) {
+        openArtist = () async {
+          final selected = credits.length == 1
+              ? credits.single
+              : await chooseMusicSongArtist(
+                  context,
+                  credits,
+                  (credit) => switch (credit.id) {
+                        final id? => labels.artistName(
+                            displayEntry,
+                            MusicArtistIdentity.catalog(id),
+                            credit.songArtistName),
+                        null => credit.songArtistName,
+                      });
+          if (!context.mounted || selected == null) return;
+          openCurrentMusicArtist(context, selected, occurrence,
+              television: false, mini: true);
+        };
+      }
+    }
     Icon errorIcon(Color color) => Icon(Icons.error_outline,
         key: const ValueKey('music-mini-error'),
         size: _errorIconSize,
@@ -169,6 +232,15 @@ class MusicMiniPlayer extends StatelessWidget {
         colors?.brightness == Brightness.light ? colors!.error : error;
     final supportingStyle =
         text.bodySmall?.copyWith(fontSize: 12, color: supporting);
+    final artistLine = Text(subtitle,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: openArtist == null
+            ? supportingStyle
+            : supportingStyle?.copyWith(
+                decoration: TextDecoration.underline,
+                decorationColor: supporting.withValues(alpha: 0.55),
+              ));
     final title = Text(
         largeText && selectionLabel != null ? selectionLabel : displayTitle,
         maxLines: 1,
@@ -197,6 +269,20 @@ class MusicMiniPlayer extends StatelessWidget {
         child: const Center(child: Icon(Icons.music_note_rounded)),
       ),
     );
+    Widget progress(BuildContext context, BoxConstraints _) =>
+        LinearProgressIndicator(
+          key: const ValueKey('music-mini-progress'),
+          value: busy
+              ? null
+              : !clockMatchesEntry || duration <= 0
+                  ? 0.0
+                  : context.select((PlayerCubit p) =>
+                      (p.state.position.inMilliseconds / duration)
+                          .clamp(0.0, 1.0)),
+          color: failed ? error : foreground,
+          backgroundColor: foreground.withValues(alpha: 0.15),
+          semanticsLabel: selectionLabel ?? locals.musicPosition,
+        );
 
     return MusicTrackSwipe(
         compact: true,
@@ -204,7 +290,7 @@ class MusicMiniPlayer extends StatelessWidget {
           color: surface,
           child: SizedBox(
             key: const ValueKey('music-mini-player'),
-            height: targetHeight,
+            height: height,
             child: Column(children: [
               Expanded(
                 child: LayoutBuilder(builder: (context, bounds) {
@@ -227,6 +313,7 @@ class MusicMiniPlayer extends StatelessWidget {
                   return Row(children: [
                     Expanded(
                       child: _MiniPlayerMetadataOverflow(
+                        artworkSize: artworkSize,
                         title: title,
                         artist: artist,
                         artistStyle: supportingStyle,
@@ -253,12 +340,14 @@ class MusicMiniPlayer extends StatelessWidget {
                           ].join(', '),
                           onTap: player.showBigPlayer,
                           onLongPress: openAlbum,
-                          customSemanticsActions: openAlbum == null
-                              ? null
-                              : {
-                                  CustomSemanticsAction(
-                                      label: locals.musicOpenAlbum): openAlbum,
-                                },
+                          customSemanticsActions: {
+                            if (openAlbum != null)
+                              CustomSemanticsAction(
+                                  label: locals.musicOpenAlbum): openAlbum,
+                            if (openArtist != null)
+                              CustomSemanticsAction(
+                                  label: locals.musicOpenArtist): openArtist,
+                          },
                           excludeSemantics: true,
                           child: InkWell(
                             key: const ValueKey('music-mini-expand'),
@@ -281,7 +370,7 @@ class MusicMiniPlayer extends StatelessWidget {
                                       child: SizedBox.square(
                                         key: const ValueKey(
                                             'music-mini-artwork'),
-                                        dimension: _artworkSize,
+                                        dimension: artworkSize,
                                         child: Stack(
                                           fit: StackFit.expand,
                                           children: [
@@ -322,10 +411,15 @@ class MusicMiniPlayer extends StatelessWidget {
                                         else
                                           title,
                                         if (!largeText && subtitle.isNotEmpty)
-                                          Text(subtitle,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: supportingStyle),
+                                          if (openArtist == null)
+                                            artistLine
+                                          else
+                                            InkWell(
+                                              key: const ValueKey(
+                                                  'music-mini-artist'),
+                                              onTap: openArtist,
+                                              child: artistLine,
+                                            ),
                                       ],
                                     ),
                                   ),
@@ -345,15 +439,12 @@ class MusicMiniPlayer extends StatelessWidget {
                       ),
                     ),
                     if (compact)
-                      ValueListenableBuilder<int>(
-                        valueListenable: player.playlistLoadingRevision,
-                        builder: (context, _, __) => customControls ||
-                                state.hasQueue ||
-                                player.hasMusicRequestSuccessor ||
-                                !player.playlistComplete
-                            ? menu
-                            : close,
-                      ),
+                      customControls ||
+                              state.hasQueue ||
+                              player.hasMusicRequestSuccessor ||
+                              !player.playlistComplete
+                          ? menu
+                          : close,
                     if (inlineSave)
                       MusicBookmarkButton(
                         key: ValueKey(('music-mini-bookmark', bookmark.id)),
@@ -413,13 +504,11 @@ class MusicMiniPlayer extends StatelessWidget {
                   ]);
                 }),
               ),
-              LinearProgressIndicator(
-                key: const ValueKey('music-mini-progress'),
-                value: busy ? null : progress,
-                minHeight: 3,
-                color: failed ? error : foreground,
-                backgroundColor: foreground.withValues(alpha: 0.15),
-                semanticsLabel: selectionLabel ?? locals.musicPosition,
+              // Keep clock ticks out of the swipe area's layout and paint.
+              SizedBox(
+                width: double.infinity,
+                height: 3,
+                child: RepaintBoundary(child: LayoutBuilder(builder: progress)),
               ),
             ]),
           ),
@@ -444,6 +533,7 @@ EdgeInsets _metadataHorizontalPadding(double width, bool showError) =>
 /// Adds a separate action without taking over the metadata's expand gesture.
 class _MiniPlayerMetadataOverflow extends StatelessWidget {
   const _MiniPlayerMetadataOverflow({
+    required this.artworkSize,
     required this.title,
     required this.artist,
     required this.artistStyle,
@@ -455,6 +545,7 @@ class _MiniPlayerMetadataOverflow extends StatelessWidget {
     required this.child,
   });
 
+  final double artworkSize;
   final Text title;
   final String artist;
   final TextStyle? artistStyle;
@@ -474,7 +565,7 @@ class _MiniPlayerMetadataOverflow extends StatelessWidget {
           final showError = failed && !hasArtwork;
           final padding = _metadataHorizontalPadding(width, showError);
           final nonTextWidth = hasArtwork
-              ? _artworkSize + _artworkSpacing
+              ? artworkSize + _artworkSpacing
               : showError
                   ? _errorIconSize + _errorIconPadding.horizontal
                   : 0.0;
@@ -585,19 +676,16 @@ class _MiniNextButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final player = context.watch<PlayerCubit>();
+    final player = context.read<PlayerCubit>();
     final repeat =
         context.select((SettingsCubit cubit) => cubit.state.playerRepeatMode);
     final locals = AppLocalizations.of(context)!;
-    return ValueListenableBuilder<int>(
-      valueListenable: player.playlistLoadingRevision,
-      builder: (context, _, __) => IconButton(
-        key: const ValueKey('music-mini-next'),
-        tooltip: locals.musicNext,
-        onPressed: _canAdvance(player, repeat) ? player.playNext : null,
-        style: style,
-        icon: const Icon(Icons.skip_next_rounded),
-      ),
+    return IconButton(
+      key: const ValueKey('music-mini-next'),
+      tooltip: locals.musicNext,
+      onPressed: _canAdvance(player, repeat) ? player.playNext : null,
+      style: style,
+      icon: const Icon(Icons.skip_next_rounded),
     );
   }
 }
@@ -623,8 +711,10 @@ class _CompactQueueMenuState extends State<_CompactQueueMenu> {
   bool _saving = false;
 
   Future<void> _saveBookmark(
-      AppCubit app, MusicLibraryEntry bookmark, bool saved) async {
-    final session = MusicLibrarySession(app);
+      AppCubit app, MusicLibraryEntry bookmark, bool saved,
+      {String? recommendationSourceKey}) async {
+    final session = MusicLibrarySession(app,
+        recommendationSourceKey: recommendationSourceKey);
     if (_saving || !session.isCurrent) return;
     setState(() => _saving = true);
     try {
@@ -648,7 +738,7 @@ class _CompactQueueMenuState extends State<_CompactQueueMenu> {
 
   @override
   Widget build(BuildContext context) {
-    final player = context.watch<PlayerCubit>();
+    final player = context.read<PlayerCubit>();
     final state = player.state;
     final app = context.read<AppCubit>();
     final session = app.state;
@@ -732,7 +822,10 @@ class _CompactQueueMenuState extends State<_CompactQueueMenu> {
                       ? null
                       : () {
                           if (stillCurrent()) {
-                            unawaited(_saveBookmark(app, bookmark, !saved));
+                            unawaited(_saveBookmark(app, bookmark, !saved,
+                                recommendationSourceKey: player
+                                    .musicRecommendationSourceKeyForOccurrence(
+                                        occurrence)));
                           }
                         },
                   leadingIcon:

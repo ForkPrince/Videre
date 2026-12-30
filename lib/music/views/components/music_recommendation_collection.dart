@@ -9,6 +9,8 @@ import '../../services/music_visibility.dart';
 import '../screens/music.dart';
 import 'community_music_artwork.dart';
 import 'music_card_playback.dart';
+import 'music_browse_preload.dart';
+import 'music_list_scroll_physics.dart';
 import 'music_collection_panes.dart';
 import 'music_discovery_snooze.dart';
 import 'music_discovery_song_selection.dart';
@@ -30,6 +32,8 @@ class MusicRecommendationCollection extends StatefulWidget {
   final List<MusicTrack> Function(Iterable<MusicTrack>) eligible;
   final Listenable changes;
   final MusicVisibility? snooze;
+  final Widget? Function(int visibleCount)? statusForCount;
+  final Object? selectionSource;
 
   const MusicRecommendationCollection({
     super.key,
@@ -40,6 +44,8 @@ class MusicRecommendationCollection extends StatefulWidget {
     required this.eligible,
     required this.changes,
     this.snooze,
+    this.statusForCount,
+    this.selectionSource,
   });
 
   @override
@@ -152,6 +158,7 @@ class _MusicRecommendationCollectionState
               builder: (context, _) {
                 final locals = AppLocalizations.of(context)!;
                 final tracks = _tracks;
+                final status = widget.statusForCount?.call(tracks.length);
                 final counts = <String, int>{};
                 final ordinals = [
                   for (final track in tracks)
@@ -199,12 +206,16 @@ class _MusicRecommendationCollectionState
                             ),
                         ],
                       ),
-                    ] else
+                    ] else if (status == null)
                       Text(locals.musicEmptyCollection),
+                    if (status != null) status,
                   ]),
                 );
                 return MusicDiscoverySongSelection(
-                  source: (widget.collectionId, widget.tracks),
+                  source: (
+                    widget.collectionId,
+                    widget.selectionSource ?? widget.tracks
+                  ),
                   songs: [for (final track in tracks) track.toVideo()],
                   isCurrent: widget.isCurrent,
                   fill: true,
@@ -306,13 +317,21 @@ class _MusicRecommendationCollectionState
                               ? (action) => MusicLibraryActions.queueSong(
                                   context, video, action)
                               : null,
-                          child: MusicSongHold(onHold: hold, child: tile),
+                          child: MusicSongHold(
+                              onHold: hold,
+                              child: MusicBrowsePreload(
+                                  song: video,
+                                  index: index,
+                                  occurrence: occurrence,
+                                  isCurrent: () => selected == null && _current,
+                                  child: tile)),
                         );
                       }),
                     );
                     return MusicCollectionPanes(
                       details: details,
                       buildTracks: (_, split) => CustomScrollView(
+                        physics: const MusicListScrollPhysics(),
                         slivers: [
                           if (!split) SliverToBoxAdapter(child: details),
                           songs,

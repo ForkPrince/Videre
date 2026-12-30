@@ -12,6 +12,7 @@ import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html;
 
 import '../../utils/models/image_object.dart';
+import '../../utils/models/media_timestamp.dart';
 import 'adaptive_format.dart';
 import 'caption.dart';
 import 'format_stream.dart';
@@ -47,29 +48,31 @@ int? _parsePublished(dynamic published) {
   return null;
 }
 
-List<T>? _parseStreams<T>(
+List<T>? _parseMediaRows<T>(
   Object? value,
   T Function(Map<String, dynamic>) parse,
 ) {
   if (value is! List) return null;
 
-  final streams = <T>[];
+  final rows = <T>[];
   for (final item in value) {
     if (item is! Map) continue;
     try {
-      streams.add(parse(Map<String, dynamic>.from(item)));
+      rows.add(parse(Map<String, dynamic>.from(item)));
     } catch (_) {
-      // One incomplete format must not make the whole video unplayable.
+      // One incomplete format or caption must not make the video unplayable.
     }
   }
-  return streams;
+  return rows;
 }
 
 List<AdaptiveFormat>? _parseAdaptiveFormats(Object? value) =>
-    _parseStreams(value, AdaptiveFormat.fromJson);
+    _parseMediaRows(value, AdaptiveFormat.fromJson);
 
 List<FormatStream>? _parseFormatStreams(Object? value) =>
-    _parseStreams(value, FormatStream.fromJson);
+    _parseMediaRows(value, FormatStream.fromJson);
+
+bool _parseIsShort(Object? value) => value == true;
 
 @freezed
 sealed class Video with _$Video implements ShareLinks, IdedVideo {
@@ -119,6 +122,8 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
       List<VideoChapter> chapters,
       @Default([]) List<Video> recommendedVideos,
       String? title,
+      // Positive evidence from a Shorts listing, link or explicit API flag.
+      @JsonKey(fromJson: _parseIsShort) @Default(false) bool isShort,
       int? lengthSeconds,
       String? author,
       String? authorId,
@@ -163,6 +168,17 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
 
   const Video._();
 
+  Video withDeferredWatchDetails(Video details) => copyWith(
+        title: details.title ?? title,
+        authorThumbnails: details.authorThumbnails,
+        description: details.description ?? description,
+        descriptionHtml: details.descriptionHtml ?? descriptionHtml,
+        keywords: details.keywords,
+        deArrowed: details.deArrowed,
+        deArrowThumbnailUrl: details.deArrowThumbnailUrl,
+        recommendedVideos: details.recommendedVideos,
+      );
+
   static const privatePlaceholderTitle = '[Private video]';
 
   bool get hasRestrictedDownloadVisibility =>
@@ -182,12 +198,26 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
       (isListed == true || fromPublicListing);
 
   factory Video.fromJson(Map<String, Object?> json) =>
-      _restoreMusicArtwork(_$VideoFromJson(json));
+      _restoreMusicArtwork(_decodeVideo(json));
+
+  static Video _decodeVideo(Map<String, Object?> json) {
+    final captions = json['captions'];
+    if (captions == null || captions is List && captions.isEmpty) {
+      return _$VideoFromJson(json);
+    }
+    final video = _$VideoFromJson(Map.of(json)..remove('captions'));
+    return video.copyWith(
+        captions: _parseMediaRows(captions, Caption.fromJson) ?? const []);
+  }
 
   /// Some instances return the description only as HTML.
   String get displayDescription {
     final plain = description;
     if (plain != null && plain.trim().isNotEmpty) return plain;
+    return _descriptionFromHtml;
+  }
+
+  String get _descriptionFromHtml {
     final markup = descriptionHtml;
     if (markup == null || markup.isEmpty) return '';
 
@@ -220,7 +250,7 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
           endsWithBreak = true;
           continue;
         }
-        if (tag == 'p' || tag == 'div') {
+        if (tag == 'p' || tag == 'div' || tag == 'li') {
           blockBreak = true;
           pending.add(blockEnd);
         }
@@ -233,7 +263,7 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
   /// Feed cards use the video ID as their widget key. Keep the first readable
   /// occurrence and let incomplete rows fail independently.
   static List<Video> parseFeedRows(List<dynamic> rows,
-      {bool deduplicate = true}) {
+      {bool deduplicate = true, bool requireReadable = false}) {
     final videos = <Video>[];
     final ids = <String>{};
     for (final row in rows) {
@@ -250,6 +280,9 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
         continue;
       }
     }
+    if (requireReadable && rows.isNotEmpty && videos.isEmpty) {
+      throw const FormatException('No readable videos in the listing');
+    }
     return videos;
   }
 
@@ -263,6 +296,28 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
         : video.copyWith(musicMetadata: restored);
   }
 
+  static final _truncation = RegExp(r'(?:…|\.{3})\s*$');
+
+  String? expandedChapterDescription(bool Function(String) mayContainChapters,
+      {bool requireMatchingPrefix = true}) {
+    final markup = descriptionHtml;
+    if (markup == null || markup.isEmpty) return null;
+    var prefix = '';
+    if (requireMatchingPrefix) {
+      final plain = description?.trim() ?? '';
+      if (plain.isNotEmpty) {
+        final marker = _truncation.firstMatch(plain);
+        if (marker == null || marker.start == 0) return null;
+        prefix = plain.substring(0, marker.start).trimRight();
+      }
+    }
+    if (!mayContainChapters(markup)) return null;
+    final expanded = _descriptionFromHtml;
+    return expanded.length > prefix.length && expanded.startsWith(prefix)
+        ? expanded
+        : null;
+  }
+
   /// Select usable instance chapters, falling back to creator timestamps.
   List<VideoChapter> chaptersFor(Duration duration) {
     if (duration <= Duration.zero) return const [];
@@ -270,9 +325,14 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
       for (final chapter in chapters)
         if (chapter.start >= Duration.zero && chapter.start < duration) chapter,
     ];
-    return playableChapters.isNotEmpty
-        ? playableChapters
-        : VideoChapter.fromDescription(description, duration);
+    if (playableChapters.isNotEmpty) return playableChapters;
+    final plain = VideoChapter.fromDescription(description, duration);
+    final expanded = expandedChapterDescription(
+        MediaTimestamp.possibleClock.hasMatch,
+        requireMatchingPrefix: plain.isNotEmpty);
+    if (expanded == null) return plain;
+    final full = VideoChapter.fromDescription(expanded, duration);
+    return full.length > plain.length ? full : plain;
   }
 
   /// Stock Invidious has no Art Track flag. Require the Topic channel and
@@ -377,6 +437,10 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
         if (credit != null) artistCredits = [credit];
       }
     }
+    if (!downloadPlaybackOnly && musicMetadata?.artist != author) {
+      artistCredits = artistCredits
+          .withTopicUploader(author, authorId, authorUrl, fallback: songArtist);
+    }
     return songTitle == music.title &&
             songArtist == music.artist &&
             identical(artistCredits, music.artistCredits) &&
@@ -391,6 +455,7 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
             albumPlaylistId: music.albumPlaylistId,
             thumbnails: music.thumbnails,
             isArtTrack: artTrack,
+            versionOrigin: music.versionOrigin,
           );
   }
 
@@ -400,6 +465,32 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
               (playbackConnection != null || backendPlayback != null) ||
           formatStreams != null ||
           adaptiveFormats != null);
+
+  bool get hasEmptyPlaybackFormats =>
+      isUpcoming != true &&
+      liveNow != true &&
+      formatStreams?.isEmpty == true &&
+      adaptiveFormats?.isEmpty == true &&
+      (hlsUrl?.trim().isEmpty ?? true);
+
+  /// Invidious can return listing data after a failed player request. The
+  /// advertised DASH manifest may still work independently.
+  bool get hasIncompletePlaybackMetadata =>
+      lengthSeconds == 0 &&
+      canRoutePublicly &&
+      hasEmptyPlaybackFormats &&
+      dashUrl?.trim().isNotEmpty == true;
+
+  /// A playback refresh can return an empty list or only end markers.
+  /// Keep the existing index until a source offers a usable replacement.
+  List<VideoChapter> chaptersAfterRefresh(Video source) {
+    final end = source.lengthSeconds ?? lengthSeconds;
+    final fresh = source.chapters;
+    if (fresh.isEmpty) return chapters;
+    if (end == null || end <= 0) return fresh;
+    final limit = Duration(seconds: end);
+    return fresh.any((chapter) => chapter.start < limit) ? fresh : chapters;
+  }
 
   /// The player already has the Watch presentation for this recording.
   /// Install the fresh source while retaining its loaded presentation.
@@ -414,7 +505,9 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
       hlsUrl: source.hlsUrl,
       captions: source.captions,
       storyboards: source.storyboards,
+      chapters: chaptersAfterRefresh(source),
       lengthSeconds: source.lengthSeconds ?? lengthSeconds,
+      isShort: isShort || source.isShort,
       liveNow: source.liveNow ?? liveNow,
       isUpcoming: source.isUpcoming ?? isUpcoming,
       premiereTimestamp: source.premiereTimestamp ?? premiereTimestamp,
@@ -443,8 +536,8 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
         : copyWith(playbackConnection: connection, backendPlayback: backend);
   }
 
-  /// Playback responses describe the upload; retain its queue occurrence and
-  /// the song's catalog identity and known visibility when fetching streams.
+  /// Retain the queue occurrence, known Watch provenance, and any song catalog
+  /// identity when fetching playback streams for the same upload.
   Video preservingMusicMetadataFrom(Video source) {
     final music = source.musicMetadata;
     if (source.videoId != videoId) return this;
@@ -458,12 +551,14 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
             title == privatePlaceholderTitle
         ? false
         : isListed ?? source.isListed;
+    final short = isShort || source.isShort;
     final keepPaid = source.paid == true ? true : paid;
     final keepPremium = source.premium == true ? true : premium;
     if (music == null) {
       return queueEntryId == source.queueEntryId &&
               account == watchSource &&
               listed == isListed &&
+              short == isShort &&
               keepPaid == paid &&
               keepPremium == premium
           ? this
@@ -471,6 +566,7 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
               queueEntryId: source.queueEntryId,
               watchSource: account,
               isListed: listed,
+              isShort: short,
               paid: keepPaid,
               premium: keepPremium);
     }
@@ -478,25 +574,30 @@ sealed class Video with _$Video implements ShareLinks, IdedVideo {
     var frames = videoThumbnails;
     if (source.videoThumbnails.isNotEmpty) {
       final instanceUrl = (playbackConnection ?? backendPlayback)?.server.url;
-      if (stockSongThumbnails(videoId, frames, instanceUrl: instanceUrl)
-          .isEmpty) {
-        final queuedFrames = stockSongThumbnails(
-            videoId, source.videoThumbnails,
-            instanceUrl: (source.playbackConnection ?? source.backendPlayback)
-                    ?.server
-                    .url ??
-                instanceUrl);
-        if (queuedFrames.isNotEmpty) {
-          frames = queuedFrames;
+      final fresh =
+          stockSongThumbnails(videoId, frames, instanceUrl: instanceUrl);
+      final queued = stockSongThumbnails(videoId, source.videoThumbnails,
+          instanceUrl: (source.playbackConnection ?? source.backendPlayback)
+                  ?.server
+                  .url ??
+              instanceUrl);
+      if (fresh.isEmpty) {
+        if (queued.isNotEmpty) {
+          frames = queued;
         } else if (frames.isEmpty) {
           frames = source.videoThumbnails;
         }
+      } else if (queued.isNotEmpty) {
+        final seen = fresh.map((image) => image.url).toSet();
+        final fallback = queued.where((image) => !seen.contains(image.url));
+        if (fallback.isNotEmpty) frames = [...fresh, ...fallback];
       }
     }
     return copyWith(
       queueEntryId: source.queueEntryId,
       watchSource: account,
       isListed: listed,
+      isShort: short,
       paid: keepPaid,
       premium: keepPremium,
       musicMetadata: labels,

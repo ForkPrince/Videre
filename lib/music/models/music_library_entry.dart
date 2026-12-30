@@ -1,6 +1,8 @@
+import 'package:clipious/content_filter/community_models.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/music/models/local_music_track.dart';
 import 'package:clipious/music/models/music_artist.dart';
+import 'package:clipious/music/models/music_version_origin.dart';
 import 'package:clipious/music/models/music_collection.dart';
 import 'package:clipious/music/models/song_artwork.dart';
 import 'package:clipious/player/models/local_music_playback.dart';
@@ -16,6 +18,19 @@ enum MusicLibraryKind { song, album, artist, playlist }
 const musicLibraryMaximumBytes = 5 * 1024 * 1024;
 const musicLibraryMaximumEntries = 10000;
 const savedSongTitleMaximumLength = 1024;
+
+List<MusicArtistCredit> playingArtistCredits(
+    MusicMetadata music, IdedVideo? entry) {
+  final credits = music.artistNavigationCredits;
+  // Playback can copy the saved byline over a different uploader's name.
+  return switch (entry) {
+    Video() when entry.author != music.artist =>
+      credits.withTopicUploader(entry.author, entry.authorId, entry.authorUrl),
+    DownloadedVideo() when entry.author != music.artist =>
+      credits.withTopicUploader(entry.author, null, entry.authorUrl),
+    _ => credits,
+  };
+}
 
 Video? catalogMusicVideoForPlayback(IdedVideo entry) {
   if (isLocalMusicPlaybackId(entry.videoId)) return null;
@@ -50,6 +65,7 @@ class MusicLibraryEntry {
   final String? savedTitle;
   final String subtitle;
   final List<MusicArtistCredit> artistCredits;
+  final String? uploaderChannelId;
   final String? album;
   final String? albumPlaylistId;
   final int? durationSeconds;
@@ -58,6 +74,7 @@ class MusicLibraryEntry {
   final bool isArtTrack;
   final bool? isListed;
   final WatchVideoAccount? watchSource;
+  final MusicVersionOrigin? versionOrigin;
 
   String get displayTitle => savedTitle ?? title;
 
@@ -79,6 +96,7 @@ class MusicLibraryEntry {
     this.savedTitle,
     this.subtitle = '',
     this.artistCredits = const [],
+    this.uploaderChannelId,
     this.album,
     this.albumPlaylistId,
     this.durationSeconds,
@@ -87,6 +105,7 @@ class MusicLibraryEntry {
     this.isArtTrack = false,
     this.isListed,
     this.watchSource,
+    this.versionOrigin,
   });
 
   factory MusicLibraryEntry.song(Video video) {
@@ -119,9 +138,12 @@ class MusicLibraryEntry {
     return MusicLibraryEntry(
         kind: MusicLibraryKind.song,
         id: video.videoId,
+        versionOrigin: metadata.versionOrigin,
         title: metadata.title,
         subtitle: metadata.artist,
         artistCredits: metadata.artistCredits,
+        uploaderChannelId:
+            musicUploaderChannelId(video.authorId, video.authorUrl),
         album: metadata.album,
         albumPlaylistId: metadata.albumPlaylistId,
         durationSeconds: video.lengthSeconds,
@@ -165,15 +187,20 @@ class MusicLibraryEntry {
   MusicLibraryEntry restrictedTo(WatchVideoAccount source) =>
       _copy(savedTitle, restrictedSource: source);
 
+  MusicLibraryEntry withUploaderChannelId(String uploader) =>
+      _copy(savedTitle, uploader: uploader);
+
   MusicLibraryEntry _copy(String? savedTitle,
-          {WatchVideoAccount? restrictedSource}) =>
+          {WatchVideoAccount? restrictedSource, String? uploader}) =>
       MusicLibraryEntry(
         kind: kind,
         id: id,
         title: title,
         savedTitle: savedTitle,
+        versionOrigin: versionOrigin,
         subtitle: subtitle,
         artistCredits: artistCredits,
+        uploaderChannelId: uploader ?? uploaderChannelId,
         album: album,
         albumPlaylistId: albumPlaylistId,
         durationSeconds: durationSeconds,
@@ -196,6 +223,7 @@ class MusicLibraryEntry {
         videoId: id,
         title: title,
         author: subtitle,
+        authorId: uploaderChannelId,
         lengthSeconds: durationSeconds,
         isListed: isListed,
         watchSource: watchSource,
@@ -207,12 +235,15 @@ class MusicLibraryEntry {
             album: album,
             albumPlaylistId: albumPlaylistId,
             thumbnails: covers,
-            isArtTrack: isArtTrack));
+            isArtTrack: isArtTrack,
+            versionOrigin: versionOrigin));
   }
 
   Map<String, dynamic> toJson() => {
         'kind': kind.name,
         'id': id,
+        if (versionOrigin != null && kind == MusicLibraryKind.song)
+          'versionOrigin': versionOrigin!.encode(),
         'title': title,
         if (kind == MusicLibraryKind.song && savedTitle != null)
           'savedTitle': savedTitle,
@@ -220,6 +251,9 @@ class MusicLibraryEntry {
         if (artistCredits.isNotEmpty && kind == MusicLibraryKind.song)
           'artistCredits':
               artistCredits.map((credit) => credit.toJson()).toList(),
+        if (kind == MusicLibraryKind.song)
+          if (normalizeChannelId(uploaderChannelId) case final uploader?)
+            'uploaderChannelId': uploader,
         if (album != null) 'album': album,
         if (kind == MusicLibraryKind.song &&
             validMusicAlbumPlaylistId(albumPlaylistId) != null)
@@ -291,6 +325,7 @@ class MusicLibraryEntry {
         hasSource ? WatchVideoAccount.tryParse(value['watchSource']) : null;
     if (hasSource && source == null) return null;
     final listed = value['isListed'];
+    final uploader = value['uploaderChannelId'];
     final images = value['thumbnails'];
     final thumbnails = [
       if (images is List)
@@ -306,6 +341,9 @@ class MusicLibraryEntry {
         kind: kind,
         id: id,
         title: title,
+        versionOrigin: kind == MusicLibraryKind.song
+            ? MusicVersionOrigin.decode(value['versionOrigin'], id)
+            : null,
         savedTitle: kind == MusicLibraryKind.song
             ? normalizeSavedSongTitle(value['savedTitle'])
             : null,
@@ -313,6 +351,9 @@ class MusicLibraryEntry {
         artistCredits: kind == MusicLibraryKind.song
             ? MusicArtistCredit.parseList(value['artistCredits'])
             : const [],
+        uploaderChannelId: kind == MusicLibraryKind.song && uploader is String
+            ? normalizeChannelId(uploader)
+            : null,
         album: _text(value['album']),
         albumPlaylistId: kind == MusicLibraryKind.song
             ? validMusicAlbumPlaylistId(value['albumPlaylistId'])

@@ -164,6 +164,34 @@ void main() {
     expect(provisional.canRoutePublicly, isFalse);
   });
 
+  test('full backups require fresh consent to preload paused players',
+      () async {
+    const settings = [
+      preloadPausedMusicSettingName,
+      preloadPausedVideoSettingName
+    ];
+    for (final name in settings) {
+      await source.saveSetting(SettingsValue(name, 'true'));
+    }
+
+    final backup = await source.exportFullBackup();
+    final payload =
+        jsonDecode(jsonEncode(backup.payload)) as Map<String, Object?>;
+    final profiles = payload['profiles'] as List;
+    final exported = profiles.single['stores']['settings'] as List;
+    for (final name in settings) {
+      expect(exported.where((row) => row['key'] == name), isEmpty);
+      exported
+          .add({'key': name, 'value': SettingsValue(name, 'true').toJson()});
+    }
+    final restored =
+        await target.restoreFullBackup(FullBackup.fromPayload(payload));
+    for (final name in settings) {
+      expect(target.forProfile(restored.activeProfileId).getSettings(name),
+          isNull);
+    }
+  });
+
   test('an invalid instance leaves all target profiles and settings intact',
       () async {
     final later = await source.createProfile('Second listener');
@@ -193,6 +221,38 @@ void main() {
     expect(target.profileId, 'default');
     expect(target.getSettings(localeSettingName)?.value, 'fr');
     expect(target.getSettings(restoredLibrarySettingName), isNull);
+  });
+
+  test('restored legacy local playlists acquire distinct stored occurrence IDs',
+      () async {
+    const key = 'local-playlists';
+    final legacy = jsonEncode([
+      {
+        'playlistId': 'local:restored',
+        'title': 'Legacy',
+        'author': '',
+        'videoCount': 2,
+        'videos': [
+          {'videoId': 'repeated', 'indexId': 'repeated'},
+          {'videoId': 'repeated', 'indexId': 'repeated'}
+        ]
+      }
+    ]);
+    final payload = (await source.exportFullBackup()).payload;
+    final profile = (payload['profiles'] as List).single;
+    final rows = profile['stores']['settings'] as List;
+    rows.add({'key': key, 'value': SettingsValue(key, legacy).toJson()});
+    final restored =
+        await target.restoreFullBackup(FullBackup.fromPayload(payload));
+    final imported = target.forProfile(restored.activeProfileId);
+    expect(imported.getSettings(key)?.value, legacy);
+    await target.getProfiles();
+    final saved = jsonDecode(imported.getSettings(key)!.value) as List;
+    final videos = saved.single['videos'] as List;
+    final ids = videos.map((video) => video['indexId']).toSet();
+    expect(ids, hasLength(2));
+    expect(ids, everyElement(startsWith('legacy-')));
+    expect(target.getSettings(key), isNull);
   });
 
   test('a captured profile cannot read or import every person’s data',

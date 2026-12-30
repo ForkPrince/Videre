@@ -4,6 +4,7 @@ import 'package:bloc/bloc.dart';
 import 'package:flutter/material.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:clipious/utils/models/paginated_list.dart';
+import 'package:clipious/utils/states/pagination_scroll_controller.dart';
 
 import '../models/playlist.dart';
 
@@ -12,12 +13,12 @@ part 'playlist_list.freezed.dart';
 const couldNotGetPlaylits = 'could-not-get-playlists';
 
 class PlaylistListCubit extends Cubit<PlaylistListState> {
-  final ScrollController scrollController = ScrollController();
-  Timer? _loadMoreTimer;
+  final scrollController = PaginationScrollController();
   final Listenable? accountChanges;
   Completer<bool>? _loadComplete;
   bool get _loading => _loadComplete != null;
   Future<List<Playlist>> Function()? _failedLoad;
+  Object? _accountSource;
   PlaylistListCubit(super.initialState, {this.accountChanges}) {
     accountChanges?.addListener(_accountChanged);
     onReady();
@@ -27,6 +28,7 @@ class PlaylistListCubit extends Cubit<PlaylistListState> {
     if (isClosed) return;
     // A response holding the previous login may still be in flight.
     _retireLoad();
+    _accountSource = null;
     emit(state.copyWith(
         playlists:
             state.playlists.where((playlist) => playlist.isLocal).toList(),
@@ -41,20 +43,11 @@ class PlaylistListCubit extends Cubit<PlaylistListState> {
   }
 
   void onScrollEvent([ScrollMetrics? metrics]) {
-    if (isClosed ||
-        _loading ||
-        _failedLoad != null ||
-        !state.paginatedList.getHasMore()) {
-      return;
-    }
-    final position = metrics ??
-        (scrollController.hasClients ? scrollController.position : null);
-    if (position == null) return;
-    if (position.pixels >= position.maxScrollExtent * 0.9) {
-      _loadMoreTimer?.cancel();
-      _loadMoreTimer =
-          Timer(const Duration(milliseconds: 500), getMorePlaylists);
-    }
+    final enabled = !isClosed &&
+        !_loading &&
+        _failedLoad == null &&
+        state.paginatedList.getHasMore();
+    scrollController.schedulePage(enabled ? getMorePlaylists : null, metrics);
   }
 
   Future<void> getMorePlaylists() async {
@@ -85,7 +78,7 @@ class PlaylistListCubit extends Cubit<PlaylistListState> {
     if (_loading || isClosed) return Future.value();
     _failedLoad = null;
     final completed = _loadComplete = Completer<bool>();
-    _loadMoreTimer?.cancel();
+    scrollController.cancelPage();
     emit(state.copyWith(error: '', loading: true));
     unawaited(_readPlaylists(refreshFunction, completed));
     return completed.future;
@@ -97,7 +90,25 @@ class PlaylistListCubit extends Cubit<PlaylistListState> {
     try {
       final playlists = await refreshFunction();
       if (current()) {
-        emit(state.copyWith(playlists: playlists, loading: false));
+        if (playlists is AccountPlaylistPage && !playlists.isCurrent()) {
+          _accountSource = null;
+          _failedLoad = refreshFunction;
+          emit(state.copyWith(
+              playlists: [], error: couldNotGetPlaylits, loading: false));
+        } else if (playlists is AccountPlaylistPage && playlists.unavailable) {
+          _failedLoad = refreshFunction;
+          final keepRemote =
+              playlists.source != null && playlists.source == _accountSource;
+          emit(state.copyWith(playlists: [
+            ...playlists.where((playlist) => playlist.isLocal),
+            if (keepRemote)
+              ...state.playlists.where((playlist) => !playlist.isLocal),
+          ], error: couldNotGetPlaylits, loading: false));
+        } else {
+          _accountSource =
+              playlists is AccountPlaylistPage ? playlists.source : null;
+          emit(state.copyWith(playlists: playlists, loading: false));
+        }
       }
     } catch (error) {
       if (current()) {
@@ -126,7 +137,6 @@ class PlaylistListCubit extends Cubit<PlaylistListState> {
   Future<void> close() {
     accountChanges?.removeListener(_accountChanged);
     _retireLoad();
-    _loadMoreTimer?.cancel();
     _failedLoad = null;
     scrollController.dispose();
     return super.close();

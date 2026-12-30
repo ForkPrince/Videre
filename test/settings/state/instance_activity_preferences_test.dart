@@ -25,6 +25,36 @@ const _b = Server(url: 'https://b.example');
 const _c = Server(id: 'c', url: 'https://c.example');
 const _d = Server(id: 'd', url: 'https://d.example');
 
+class _RouteReads extends Fake implements IDbClient {
+  final IDbClient owner;
+  int scans = 0;
+
+  _RouteReads(this.owner);
+
+  @override
+  String get profileId => owner.profileId;
+
+  @override
+  IDbClient forProfile(String id) =>
+      id == profileId ? this : owner.forProfile(id);
+
+  @override
+  SettingsValue? getSettings(String name) => owner.getSettings(name);
+
+  @override
+  Server? getAccount(String accountId) => owner.getAccount(accountId);
+
+  @override
+  Future<Never> upsertServer(Server server) async =>
+      throw StateError('Route resolution must leave saved accounts unchanged.');
+
+  @override
+  Future<List<Server>> getServers() {
+    scans++;
+    return owner.getServers();
+  }
+}
+
 Future<void> _saveAccounts(IDbClient owner, List<Server> accounts) async {
   for (final account in accounts) {
     await owner.upsertServer(account.copyWith(profileId: owner.profileId));
@@ -40,6 +70,26 @@ void main() {
   });
 
   tearDown(() => database.close());
+
+  test('Watch scans saved accounts only for ranked backups', () async {
+    final reads = _RouteReads(database.forProfile(database.profileId));
+    Future<ActivityInstanceRoute> route(List<String> backups) async {
+      await _Preferences.save(
+          database,
+          _video,
+          InstanceActivityPreference(
+              primaryChoice: _Preferences.choiceId(_a), backups: backups));
+      return ActivityInstanceRoute.resolve(reads, _video, publicContent: true);
+    }
+
+    final named =
+        await route([_Preferences.choiceId(_d), _Preferences.choiceId(_b)]);
+    expect(named.backups, [_d, _b]);
+    expect(reads.scans, 0);
+    final ranked = await route([_Preferences.rankedSaved]);
+    expect(ranked.backups, unorderedEquals([_b, _c, _d]));
+    expect(reads.scans, 1);
+  });
 
   test('explicit Music Off cannot fall back to an older playback choice',
       () async {
@@ -226,6 +276,98 @@ void main() {
         [_b]);
   });
 
+  test('multiple automatic backups rank eligible local origins only', () async {
+    final other = await database.createProfile('Other');
+    final owner = database.forProfile(other.id);
+    final shared = Server(
+        id: 'also-shared', profileId: other.id, url: 'https://shared.example');
+    await owner.upsertServer(shared);
+    await PlaybackInstanceFallback.saveSharing(owner, true);
+    final duplicate = _b.copyWith(id: 'alias', url: '${_b.url}/alias');
+    await _saveAccounts(database, [
+      duplicate,
+      _a.copyWith(id: 'duplicate-a', url: '${_a.url}:443/', inUse: false),
+    ]);
+    final changed = Completer<void>();
+    void observe() => changed.complete();
+    PlaybackReliability.revision.addListener(observe);
+    try {
+      PlaybackReliability.record(database, _b, success: true);
+      await changed.future.timeout(const Duration(seconds: 3));
+    } finally {
+      PlaybackReliability.revision.removeListener(observe);
+    }
+
+    final ranked =
+        InstanceActivityPreference(backups: [_Preferences.rankedSaved]);
+    final accounts = [...await database.getServers(), shared];
+    for (final activity in [_video, _music]) {
+      await _Preferences.save(database, activity, ranked);
+      expect(
+          _Preferences.preference(database, activity).backups, ranked.backups);
+      expect(
+          _Preferences.resolveBackups(database, activity, _a, accounts,
+              allowSharedPlayback: true),
+          [_b, _c, _d]);
+      expect(
+          _Preferences.resolveBackups(database, activity, _a, accounts,
+              recentlyFailed: (server) => server == _c),
+          [_b, _d]);
+      expect(
+          _Preferences.revalidateBackup(database, activity, _a, shared,
+              allowSharedPlayback: true),
+          isNull);
+      final private = await ActivityInstanceRoute.resolve(database, activity,
+          publicContent: false, originatingAccount: _a);
+      expect(private.hasBackups, isFalse);
+    }
+    expect(_Preferences.preference(owner, _music).backups, isEmpty);
+    await expectLater(
+        _Preferences.save(database, _downloads, ranked), throwsStateError);
+    expect(
+        _Preferences.resolveBackups(database, _downloads, _a, accounts,
+            preference: ranked),
+        isEmpty);
+    await expectLater(
+        _Preferences.save(
+            database,
+            _music,
+            InstanceActivityPreference(backups: [
+              _Preferences.rankedSaved,
+              _Preferences.choiceId(_b),
+            ])),
+        throwsStateError);
+  });
+
+  test('ranked routes skip late holds, retain the budget and respect opt-out',
+      () async {
+    await _Preferences.save(database, _music,
+        InstanceActivityPreference(backups: [_Preferences.rankedSaved]));
+    final route = await ActivityInstanceRoute.resolve(database, _music,
+        publicContent: true);
+    expect(route.usesRankedBackup, isTrue);
+    expect(route.backups, [_c, _d, _b]);
+    for (var i = 0; i < 4; i++) {
+      expect(route.reserveSameInstanceRetry(), isTrue);
+    }
+    expect(route.reserveSameInstanceRetry(), isFalse);
+    expect(route.acquireInstanceRecovery(), isTrue);
+    expect(route.takeNextBackup(), _c);
+    route.releaseUndispatchedBackup();
+    expect(route.takeNextBackup(), _d);
+    expect(route.accountIsCurrent(_d), isTrue);
+    expect(route.takeNextBackup(), _b);
+    expect(route.hasAttempt, isFalse);
+    route.releaseInstanceRecovery();
+    final restarted = route.restart();
+    expect(restarted.takeNextBackup(), _c);
+    await restarted.refreshUnavailableRankedBackup((server) => server != _d);
+    expect(restarted.peekNextBackup(), _b);
+    await _Preferences.save(database, _music, InstanceActivityPreference());
+    expect(restarted.takeNextBackup(), isNull);
+    expect(restarted.accountIsCurrent(_c), isFalse);
+  });
+
   test('shared legacy backup stops immediately after grant revocation',
       () async {
     final other = await database.createProfile('Other');
@@ -319,6 +461,10 @@ void main() {
 
   test('an unavailable preference is repairable without widening access',
       () async {
+    await database
+        .saveSetting(SettingsValue(_legacyKey, _Preferences.rankedSaved));
+    expect(
+        _Preferences.resolveBackups(database, _music, _a, [_b, _c]), isEmpty);
     await database.saveSetting(SettingsValue(_legacyKey, '@profile:invalid'));
     expect(_Preferences.preference(database, _video).backups,
         ['@profile:invalid']);

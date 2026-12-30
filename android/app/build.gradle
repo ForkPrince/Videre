@@ -63,10 +63,12 @@ android {
 
     sourceSets {
         main.java.srcDirs += 'src/main/kotlin'
+        androidTest.assets.srcDir '../../test/fixtures/music_playability'
     }
 
     defaultConfig {
         applicationId "com.github.dvbeckwitt.videre"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         minSdkVersion 24
         targetSdkVersion 36
         versionCode versionCodeBase
@@ -93,11 +95,18 @@ android {
 }
 
 dependencies {
-    implementation 'androidx.media3:media3-extractor:1.4.1'
+    implementation 'androidx.media3:media3-extractor:1.5.1'
     // Keep this in step with the pinned audio_service Android dependency.
     implementation 'androidx.media:media:1.7.0'
+    implementation 'androidx.browser:browser:1.8.0'
     implementation 'androidx.webkit:webkit:1.12.1'
+    // Match the WorkManager version used by workmanager_android.
+    implementation 'androidx.work:work-runtime:2.10.2'
+    implementation 'androidx.concurrent:concurrent-futures:1.1.0'
+    implementation 'com.google.android.gms:play-services-cast-framework:22.1.0'
     testImplementation 'junit:junit:4.13.2'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
 }
 
 flutter {

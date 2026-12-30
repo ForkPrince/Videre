@@ -58,21 +58,15 @@ Future<void> showMusicPassageBookmarksSheet(
 }
 
 Widget _activateWithRemote(Widget child) => Shortcuts(
-      shortcuts: {
-        for (final key in selectKeys)
-          SingleActivator(key): const ActivateIntent(),
-      },
+      shortcuts: selectKeyShortcuts,
       child: child,
     );
 
 String _positionLabel(Duration position) {
-  final hours = position.inHours > 0 ? '${position.inHours}:' : '';
-  final minutes = (position.inMinutes % 60).toString().padLeft(2, '0');
-  final seconds = (position.inSeconds % 60).toString().padLeft(2, '0');
   final milliseconds = position.inMilliseconds % Duration.millisecondsPerSecond;
   final fraction =
       milliseconds == 0 ? '' : '.${milliseconds.toString().padLeft(3, '0')}';
-  return '$hours$minutes:$seconds$fraction';
+  return '${prettyDurationCustom(position)}$fraction';
 }
 
 class _PassageBookmarksSheet extends StatefulWidget {

@@ -20,12 +20,17 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../podcasts/fake_podcast_player.dart';
+import '../test_settings_cubit.dart';
+import '../home/regional_feeds.dart';
 
 class _Player extends Cubit<PlayerState> implements PlayerCubit {
   _Player() : super(PlayerState.init(null));
 
   @override
   final podcasts = FakePodcastPlayer();
+
+  @override
+  bool canPlayVideoOnInstance(Video video) => false;
 
   @override
   Future<void> close() async {
@@ -49,22 +54,17 @@ class _App extends Cubit<AppState> implements AppCubit {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _Settings extends Cubit<SettingsState> implements SettingsCubit {
-  _Settings() : super(SettingsState.init());
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
 class _Service extends Service {
   @override
   Future<bool> isLoggedIn() async => false;
 
   @override
-  Future<List<Video>> getTrending({String? type}) async => [];
+  Future<List<Video>> getTrending(
+          {String? type, bool enrichResults = true}) async =>
+      [];
 
   @override
-  Future<List<Video>> getPopular() async => [];
+  Future<List<Video>> getPopular({bool enrichResults = true}) async => [];
 }
 
 void main() {
@@ -72,7 +72,7 @@ void main() {
   late Service originalService;
   late bool originalIsTv;
   late _App appCubit;
-  late _Settings settings;
+  late TestSettingsCubit settings;
   late _Player player;
 
   setUp(() async {
@@ -85,7 +85,7 @@ void main() {
     app.isTv = true;
     db = await SembastSqfDb.createInMemory();
     appCubit = _App();
-    settings = _Settings();
+    settings = TestSettingsCubit(SettingsState.init(), appCubit);
     player = _Player();
   });
 
@@ -145,6 +145,37 @@ void main() {
     }
   }
 
+  testWidgets(
+      'TV Home refreshes only Trending when the browsing country changes',
+      (tester) async {
+    final feeds = RegionalFeeds();
+    service = feeds;
+    await mount(tester, const Size(1280, 720));
+    expect(find.text('Trending in US'), findsOneWidget);
+
+    await tester.runAsync(() => settings.selectCountry('Canada'));
+    await tester.pump();
+    expect(feeds.countries, ['US', 'CA']);
+    expect(find.text('Trending in US'), findsNothing);
+
+    await tester.runAsync(() => settings.selectCountry('Germany'));
+    await tester.pumpAndSettle();
+    expect(find.text('Trending in DE'), findsOneWidget);
+    feeds.canada.complete(const [
+      Video(videoId: 'trending-CA', title: 'Trending in CA', author: 'Creator'),
+    ]);
+    await tester.pumpAndSettle();
+    expect(find.text('Trending in CA'), findsNothing);
+    expect(find.text('Trending in DE'), findsOneWidget);
+
+    await tester.runAsync(() => settings.setRememberVideoQuality(true));
+    await tester.pumpAndSettle();
+    expect(feeds.countries, ['US', 'CA', 'DE']);
+    expect(feeds.popularRequests, 1);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('TV remote opens History and Back returns to its menu item',
       (tester) async {
     await mount(tester, const Size(1280, 720));
@@ -169,8 +200,14 @@ void main() {
       (tester) async {
     await mount(tester, const Size(1280, 720));
     final forYouIcon = find.byIcon(Icons.auto_awesome_outlined);
-    Focus.of(tester.element(forYouIcon)).requestFocus();
+    final forYouFocus = Focus.of(tester.element(forYouIcon));
+    forYouFocus.requestFocus();
     await tester.pumpAndSettle();
+    final forYou =
+        tester.getRect(find.byKey(const ValueKey('tv-home-for-you')));
+    final profiles =
+        tester.getRect(find.byKey(const ValueKey('tv-home-profiles')));
+    expect(profiles.top - forYou.bottom, 8);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await tester.pumpAndSettle();
     expect(find.byType(FlowVideoHome), findsOneWidget);
@@ -182,7 +219,8 @@ void main() {
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(find.byType(FlowVideoHome), findsNothing);
-    expect(Focus.of(tester.element(forYouIcon)).hasFocus, isTrue);
+    expect(Focus.of(tester.element(forYouIcon)), same(forYouFocus));
+    expect(forYouFocus.hasFocus, isTrue);
     expect(tester.takeException(), isNull);
   });
 
@@ -212,6 +250,51 @@ void main() {
     final settingsIcon = find.byIcon(Icons.settings);
     expect(Focus.of(tester.element(settingsIcon)).hasFocus, isTrue);
     expect(tester.getRect(settingsIcon).bottom, lessThanOrEqualTo(540));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('touch and remote can leave the forced TV interface',
+      (tester) async {
+    final router = AppRouter(hasServer: true);
+    addTearDown(router.dispose);
+    await tester.runAsync(() async {
+      await db.upsertServer(const Server(url: 'https://focus.example'));
+      await settings.setForceTvUi(true);
+    });
+    await mount(tester, const Size(1280, 720), router: router);
+    final gear = find.byKey(const ValueKey('tv-home-settings'));
+    await tester.ensureVisible(gear);
+    await tester.pumpAndSettle();
+    await tester.tap(gear);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('open-settings-search')), findsOneWidget);
+
+    final label = find.text('Force TV interface');
+    final tile = find.ancestor(of: label, matching: find.byType(ListTile));
+    await tester.scrollUntilVisible(label, 340,
+        scrollable: find.byType(Scrollable).first);
+    await tester.ensureVisible(tile);
+    await tester.pumpAndSettle();
+    final toggle = find.descendant(of: tile, matching: find.byType(Switch));
+    Future<void> verify(bool enabled, Future<void> Function() action) async {
+      await tester.runAsync(() async {
+        final update =
+            settings.stream.firstWhere((state) => state.forceTvUi == enabled);
+        await action();
+        await update.timeout(const Duration(seconds: 5));
+      });
+      await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(toggle).value, enabled);
+      expect(SettingsState.init().forceTvUi, enabled);
+    }
+
+    await verify(false, () => tester.tap(label));
+    await verify(true, () => tester.tap(toggle));
+    Focus.of(tester.element(tile)).requestFocus();
+    await tester.pumpAndSettle();
+    await verify(false, () async {
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    });
     expect(tester.takeException(), isNull);
   });
 

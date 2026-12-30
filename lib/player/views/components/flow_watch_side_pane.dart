@@ -71,8 +71,8 @@ class FlowWatchSidePane extends StatelessWidget {
         ),
       );
     }
-    final distractionFree = context
-        .select((SettingsCubit settings) => settings.state.distractionFreeMode);
+    final showSuggestions = context
+        .select((SettingsCubit settings) => settings.state.showSuggestedVideos);
     return FlowWatchQueue(
       builder: (context, visible, next) => SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(0, 12, 12, 16),
@@ -89,11 +89,15 @@ class FlowWatchSidePane extends StatelessWidget {
               ),
               const SizedBox(height: 16),
             ],
-            if (!distractionFree && video.recommendedVideos.isNotEmpty) ...[
+            if (showSuggestions && video.recommendedVideos.isNotEmpty) ...[
               Text(locals.recommended, style: theme.textTheme.titleMedium),
               const SizedBox(height: 8),
-              RecommendedVideos(
-                  video: video, watchStyle: true, activeWatch: true),
+              WatchPlaybackExtras(
+                key: ValueKey(video.videoId),
+                videoId: video.videoId,
+                child: RecommendedVideos(
+                    video: video, watchStyle: true, activeWatch: true),
+              ),
             ],
           ],
         ),

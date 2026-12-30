@@ -206,6 +206,41 @@ than 41 seconds of audible output after its seek. The original Music loop
 report supplied no recording ID or audio sample, so these public controls
 and the controlled recovery failure bound the result.
 
+## Local replay checks on December 26, 2026
+
+An Android 16 emulator reproduced a repeat at 11 seconds with a deliberately
+incorrect disk entry. The position advanced through the affected interval.
+The test put the opening tone at a later offset using the previous cache
+format (`r5`). It counted positive crossings in one second of decoded audio
+starting at 11.25 seconds.
+
+| Ordinary playback | Previous cache | Fresh profile |
+| --- | ---: | ---: |
+| Before separating the cache formats | 200 Hz | 1,000 Hz |
+| After separating the cache formats | 1,000 Hz | 1,000 Hz |
+
+Online playback now reads and writes the new format. Older complete songs
+remain available for explicit offline selection. A listener can still hear
+an error already present in an old offline copy. The separate HTTP fixture
+tests shortened responses labeled `application/mp4` and `application/webm`
+on resume. It requires the requested four bytes after revalidation.
+[Disk and decoder test](../../packages/videre_proxy/android/src/androidTest/kotlin/com/github/dvbeckwitt/videre/proxy/PlaybackCacheDeviceTest.kt) ·
+[Range test](../../packages/videre_proxy/android/src/androidTest/kotlin/com/github/dvbeckwitt/videre/proxy/MediaRangePlaybackDeviceTest.kt)
+
+In a separate Music run, the [local fixture](audio-loop.md) produced 619.9
+seconds of samples accepted by the Media3 audio sink. The checker identified
+615.4 seconds of markers. The only whole-second jumps matched deliberate
+seeks from about 26 seconds to zero and from 41 seconds to 120. During AAC
+decoder recovery, the final and replacement buffers started at 343.595
+seconds, a possible one-frame overlap. The animated clock briefly reached
+349.267 seconds. A regression now checks that a confirmed decoder error
+corrects the displayed time without issuing a seek.
+
+The independent player control had gaps in the emulator's output recording.
+The sample comparison therefore covers the decoder before Android mixes
+the sound. It cannot establish continuous speaker output or identify which
+failure occurred on the reported phone.
+
 ## US and EU Music regression pass
 
 On December 10, 2026, Android API 36 ran Dart `4fe54be4` with the installed
@@ -229,3 +264,48 @@ unintended jump back to earlier audio in the matched portions. This pass
 exercised the Music player. The Watch follow-up used Flutter regression
 tests for same-instance comment pagination, comment avatar routing, and
 artwork approval changes while a pinned Watch remained open.
+
+## December 18, 2026 companion routing review
+
+ChocolateMoo's operator lists Videre as a supported public API client,
+subject to the service's rate limits, and suggests changing backend or
+trying later when playback fails. Invidious distinguishes its private
+companion connection from the public address serving media. Its
+metadata cache can retain the selected companion until expiry. ChocolateMoo's
+fork honors a valid one-based `companion` parameter on API requests as an
+explicit selection. Ordinary selection instead consults the working-companion
+list and can switch a failed backend. Its health check tests a configured
+backend endpoint and reported status, so a working backend does not establish
+that an individual recording's audio URL returns media. The DASH and
+latest-version routes can redirect to the selected public companion, and the
+companion proxy passes through upstream responses. Videre should preserve
+the signed media URLs from the selected response and respect approved media
+hosts, access refusals and server retry delays when refreshing playback.
+[Operator FAQ](https://www.chocolatemoo53.com/faq/) ·
+[Upstream companion configuration](https://github.com/iv-org/invidious/blob/1ee5530ccedf75aa52080643df472249d0807105/config/config.example.yml#L56-L74) ·
+[Explicit API selection](https://github.com/chocolatemoo53/invidious/blob/dd7f4dfaaeaa1955f677a4b825f8c28528375add/src/invidious/routes/before_all.cr#L185-L235) ·
+[Health-aware selection](https://github.com/chocolatemoo53/invidious/blob/dd7f4dfaaeaa1955f677a4b825f8c28528375add/src/invidious/routes/before_all.cr#L294-L334) ·
+[Companion health check](https://github.com/chocolatemoo53/invidious/blob/dd7f4dfaaeaa1955f677a4b825f8c28528375add/src/invidious/helpers/companion_status.cr#L107-L140) ·
+[DASH route](https://github.com/chocolatemoo53/invidious/blob/dd7f4dfaaeaa1955f677a4b825f8c28528375add/src/invidious/routes/api/manifest.cr#L2-L14) ·
+[Latest-version route](https://github.com/chocolatemoo53/invidious/blob/dd7f4dfaaeaa1955f677a4b825f8c28528375add/src/invidious/routes/video_playback.cr#L270-L281) ·
+[Companion proxy](https://github.com/chocolatemoo53/invidious/blob/dd7f4dfaaeaa1955f677a4b825f8c28528375add/src/invidious/routes/companion.cr#L30-L42)
+
+Two anonymous EU `local=true` metadata requests with automatic companion
+selection returned HTTP 200 JSON. The returned audio URL (itag 251) was
+requested with `Range: bytes=0-1023`, with at most one permitted HTTPS
+redirect and a 1,024-byte media read limit.
+
+| UTC | Public recording | Audio response | Watch manifest sample |
+| --- | --- | --- | --- |
+| 14:40:06 | Rick Astley, `dQw4w9WgXcQ` | Frontend 307 to Companion 3, then HTTP 206 `audio/webm`, range 0–1023 of 3,433,755 bytes. The sampled bytes had a WebM header. | EU HLS HTTP 200, recognizable playlist. |
+| 14:40:11 | Big Buck Bunny, `aqz-KE-bpKQ` | Companion 1 HTTP 200 `audio/webm`, range ignored. The sampled 1,024 bytes had a WebM header. | EU DASH 302 to Companion 1, then HTTP 200, recognizable MPD. |
+
+Neither response advertised a combined progressive stream in the metadata.
+No `Retry-After` header was observed. The checks sampled manifest text and
+audio prefixes; no manifest segments were read. Compared with the earlier
+HTTP 403 observations in this document, the two controls establish that some
+audio delivery succeeded at the time of this check. They do not establish
+uninterrupted playback, request-specific causes of the earlier failures, or an
+instance-wide success rate. The sanitized local receipt, transcribed from
+the probe outputs, is `chocolatemoo-eu-bounded-probe-20261218.json` (SHA-256
+`57af0de6beb678a48b3c1b8da98b06e899dd6f3e13fb4ad4fe1e1521532b2c19`).

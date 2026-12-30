@@ -21,18 +21,25 @@ import 'package:clipious/main.dart' as app_globals;
 import 'package:clipious/music/models/music_card_origin.dart';
 import 'package:clipious/music/models/music_library_entry.dart';
 import 'package:clipious/music/models/music_track.dart';
+import 'package:clipious/music/models/ranked_music_chart.dart';
 import 'package:clipious/music/services/music_catalog_service.dart';
+import 'package:clipious/music/services/music_chart_playback.dart';
 import 'package:clipious/music/services/music_library_service.dart';
 import 'package:clipious/music/services/music_listening_history.dart';
+import 'package:clipious/music/services/music_recommendation_playability.dart';
 import 'package:clipious/music/views/components/music_library_actions.dart';
 import 'package:clipious/music/views/components/music_player.dart';
 import 'package:clipious/music/views/components/music_playback_artwork.dart';
+import 'package:clipious/music/views/components/music_ranked_chart.dart';
 import 'package:clipious/music/views/components/music_recommendation_collection.dart';
 import 'package:clipious/music/views/components/music_song_selection_bar.dart';
 import 'package:clipious/music/views/components/suspended_music_controls.dart';
 import 'package:clipious/music/views/screens/music.dart';
 import 'package:clipious/music/views/screens/music_automatic_collections.dart';
+import 'package:clipious/network/network_proxy.dart';
 import 'package:clipious/player/models/media_event.dart';
+import 'package:clipious/player/models/music_selection_feedback.dart';
+import 'package:clipious/player/models/music_startup_priority.dart';
 import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/models/playback_queue.dart';
 import 'package:clipious/player/models/playback_session_persistence.dart';
@@ -41,10 +48,13 @@ import 'package:clipious/player/states/player.dart';
 import 'package:clipious/player/views/components/player.dart';
 import 'package:clipious/playlists/models/playlist.dart';
 import 'package:clipious/playlists/models/playlist_reference.dart';
+import 'package:clipious/recommendations/music_playlist_recommendation_exclusions.dart';
 import 'package:clipious/recommendations/recommendation_service.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/settings.dart';
 import 'package:clipious/settings/models/db/server.dart';
+import 'package:clipious/settings/models/errors/invidious_service_error.dart';
+import 'package:clipious/settings/models/instance_activity_preferences.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils/interfaces/db.dart';
 import 'package:clipious/utils/models/image_object.dart';
@@ -53,6 +63,7 @@ import 'package:clipious/videos/models/db/history_video_cache.dart';
 import 'package:clipious/videos/models/adaptive_format.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/video.dart';
+import 'package:clipious/videos/models/watch_video_selection.dart';
 import 'package:clipious/videos/views/components/compact_video.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -64,6 +75,7 @@ import 'package:just_audio_platform_interface/just_audio_platform_interface.dart
 
 import '../test_player_cubit.dart';
 import '../test_settings_cubit.dart';
+import 'music_recommendation_playability_fixture.dart';
 
 class _App extends AppCubit {
   _App() : super(AppState(0, null, HomeLayout())) {
@@ -86,7 +98,7 @@ class _PausedLibrary extends Service {
   final release = Completer<void>();
 
   @override
-  Future<int> appendLocalPlaylistEntries(
+  Future<({int changed, int appended})> appendLocalPlaylistEntriesWithResult(
     String playlistId,
     List<Video> videos, {
     bool allowDuplicates = false,
@@ -96,7 +108,7 @@ class _PausedLibrary extends Service {
   }) async {
     appendStarted.complete();
     await release.future;
-    return super.appendLocalPlaylistEntries(
+    return super.appendLocalPlaylistEntriesWithResult(
       playlistId,
       videos,
       allowDuplicates: allowDuplicates,
@@ -158,6 +170,28 @@ class _Downloads implements DownloadManagerCubit {
 
   @override
   Future<bool> verifyPlaybackFile(DownloadedVideo video) async => true;
+
+  @override
+  bool Function() captureDownloadControl(DownloadedVideo video) {
+    expect(video.downloadComplete, isFalse);
+    expect(state.videos, contains(video));
+    return () => fail('Opening song actions must not change the download.');
+  }
+
+  @override
+  Future<bool> Function() captureVideoDeletion(DownloadedVideo video) {
+    expect(state.videos, contains(video));
+    return () => fail('Opening song actions must not delete the download.');
+  }
+
+  final verified = <DownloadedVideo>[];
+
+  @override
+  Future<List<DownloadedVideo>> availableForPlayback(
+      Iterable<DownloadedVideo> rows) async {
+    verified.addAll(rows);
+    return rows.toList();
+  }
 
   @override
   Future<bool> addDownload(String videoId,
@@ -341,14 +375,68 @@ class _SongOperationCatalog extends MusicCatalogService {
   }
 }
 
+class _ChartPlayer extends _PlaybackPlayer {
+  _ChartPlayer(super.initialState, super.settings);
+
+  final mixes = <(String, String?, String)>[];
+  int selectionRevision = 0;
+
+  @override
+  bool get ownsAudioDecoder => true;
+
+  @override
+  int get musicSelectionRequestRevision =>
+      super.musicSelectionRequestRevision + selectionRevision;
+
+  @override
+  Future<bool?> playMusicMix(Video seed,
+      {required String queueTitle,
+      bool keepMountedSeed = false,
+      MusicCatalogService? catalog,
+      required Future<List<MusicTrack>> Function(bool Function() isCurrent)
+          loadCandidates,
+      required bool Function() isCurrent}) async {
+    if (!isCurrent()) return null;
+    selectionRevision++;
+    if (!isCurrent()) return null;
+    mixes.add((seed.videoId, seed.queueEntryId, queueTitle));
+    await loadCandidates(isCurrent);
+    return true;
+  }
+}
+
+class _ChartCatalog extends _SongOperationCatalog {
+  final searches = <String>[];
+  List<MusicTrack> candidates = const [];
+  final pendingSearches = <String, Completer<void>>{};
+  Completer<void>? pending;
+  Object? error;
+
+  @override
+  Future<List<MusicTrack>> searchRankedChartCandidates(
+      String query, bool Function() isCurrent,
+      {required bool Function(MusicTrack) isPlausible,
+      MusicChartSearchPage? listings,
+      bool Function(MusicTrack)? isPreferred,
+      required Comparator<MusicTrack> compare}) async {
+    searches.add(query);
+    await (pendingSearches[query] ?? pending)?.future;
+    if (error case final failure?) throw failure;
+    return candidates.where(isPlausible).toList()..sort(compare);
+  }
+}
+
 class _PreviewPlatform extends JustAudioPlatform {
   final disposing = Completer<void>();
   final release = Completer<void>();
-  late final _PreviewDecoder decoder;
+  final decoders = <String, _PreviewDecoder>{};
+  Future<void> Function(LoadRequest)? beforeLoad;
+  Future<void> Function(_PreviewDecoder)? beforePlay;
 
   @override
   Future<AudioPlayerPlatform> init(InitRequest request) async =>
-      decoder = _PreviewDecoder(request.id);
+      decoders[request.id] =
+          _PreviewDecoder(request.id, beforeLoad, beforePlay);
 
   @override
   Future<DisposeAllPlayersResponse> disposeAllPlayers(
@@ -360,13 +448,15 @@ class _PreviewPlatform extends JustAudioPlatform {
       DisposePlayerRequest request) async {
     if (!disposing.isCompleted) disposing.complete();
     await release.future;
-    await decoder.events.close();
+    await decoders.remove(request.id)?.events.close();
     return DisposePlayerResponse();
   }
 }
 
 class _PreviewDecoder extends AudioPlayerPlatform {
-  _PreviewDecoder(super.id);
+  final Future<void> Function(LoadRequest)? beforeLoad;
+  final Future<void> Function(_PreviewDecoder)? beforePlay;
+  _PreviewDecoder(super.id, this.beforeLoad, this.beforePlay);
 
   final events = StreamController<PlaybackEventMessage>.broadcast();
 
@@ -375,6 +465,7 @@ class _PreviewDecoder extends AudioPlayerPlatform {
 
   @override
   Future<LoadResponse> load(LoadRequest request) async {
+    await beforeLoad?.call(request);
     const duration = Duration(seconds: 15);
     events.add(PlaybackEventMessage(
       processingState: ProcessingStateMessage.ready,
@@ -390,7 +481,11 @@ class _PreviewDecoder extends AudioPlayerPlatform {
   }
 
   @override
-  Future<PlayResponse> play(PlayRequest request) async => PlayResponse();
+  Future<PlayResponse> play(PlayRequest request) async {
+    await beforePlay?.call(this);
+    return PlayResponse();
+  }
+
   @override
   Future<SetVolumeResponse> setVolume(SetVolumeRequest request) async =>
       SetVolumeResponse();
@@ -406,7 +501,14 @@ class _PreviewDecoder extends AudioPlayerPlatform {
       SetShuffleModeResponse();
 }
 
-enum _HandoffOutcome { play, profileChanged, cancelled }
+enum _HandoffOutcome {
+  play,
+  back,
+  profileChanged,
+  newerTap,
+  newerPreview,
+  proxyChanged
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -439,6 +541,7 @@ void main() {
     app_globals.isTv = false;
     service = Service();
     db = await SembastSqfDb.createInMemory();
+    usePlayableMusicFixtures(db);
     // Run the profile's queue setup on the real database clock.
     await db.saveSetting(SettingsValue(
         namedMusicQueuesSetting, NamedMusicQueue.encodeAll(const [])));
@@ -459,8 +562,7 @@ void main() {
     app_globals.isTv = previousTv;
   });
 
-  test('explicit song saves learn while bulk saves and paused learning do not',
-      () async {
+  List<Map> recordRecommendationEvents() {
     final events = <Map>[];
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(const MethodChannel('videre/recommendations'),
@@ -473,22 +575,120 @@ void main() {
         'summary': <String, Object?>{}
       };
     });
+    return events;
+  }
+
+  test('explicit song saves learn while bulk saves and paused learning do not',
+      () async {
+    final events = recordRecommendationEvents();
     await MusicLibrarySession(app)
         .setBookmark(MusicLibraryEntry.song(first), saved: true);
     await RecommendationService.flushPending();
     expect(events.map((event) => event['type']), ['save']);
+    final session = MusicLibrarySession(app);
+    await session.saveToPlaylist(localWatchLaterId, [first]);
+    await session.saveToPlaylist(localWatchLaterId, [first]);
+    await RecommendationService.flushPending();
+    expect(events.map((event) => event['type']), ['save', 'playlistAdd']);
+    final source = PlaylistReference(
+        kind: PlaylistSourceKind.local,
+        playlistId: localWatchLaterId,
+        profileId: db.profileId);
+    await MusicPlaylistRecommendationExclusions.forDatabase(db)
+        .setExcluded(source, excluded: true, isCurrent: () => true);
+    expect(await session.saveToPlaylist(localWatchLaterId, [second]), 1);
+    expect(
+        await MusicLibrarySession(app, recommendationSource: source)
+            .createPlaylist('Copy from excluded playlist', [first]),
+        isTrue);
+    await RecommendationService.flushPending();
+    expect(events, hasLength(2));
+    await MusicPlaylistRecommendationExclusions.forDatabase(db)
+        .setExcluded(source, excluded: false, isCurrent: () => true);
     await MusicLibrarySession(app)
         .saveToPlaylist(localWatchLaterId, [first, second]);
     await RecommendationService.flushPending();
-    expect(events, hasLength(1));
+    expect(events, hasLength(2));
     await RecommendationService.forProfile(db, db.profileId)
         .setLearningEnabled(RecommendationDomain.music, false);
     await MusicLibrarySession(app)
         .setBookmark(MusicLibraryEntry.song(second), saved: true);
     await RecommendationService.flushPending();
-    expect(events, hasLength(1));
+    expect(events, hasLength(2));
     expect(
         MusicLibraryService.forProfile(db, db.profileId).entries, hasLength(2));
+  });
+
+  for (final insertFirst in [true, false]) {
+    test(
+        'single-song save learns from the committed membership (concurrent '
+        '${insertFirst ? 'insert' : 'removal'})', () async {
+      final events = recordRecommendationEvents();
+      final writer = service;
+      if (!insertFirst) {
+        await writer.appendLocalPlaylistEntries(localWatchLaterId, [first]);
+      }
+      final paused = _PausedLibrary();
+      service = paused;
+      final saving =
+          MusicLibrarySession(app).saveToPlaylist(localWatchLaterId, [first]);
+      await paused.appendStarted.future;
+      if (insertFirst) {
+        await writer.appendLocalPlaylistEntries(
+            localWatchLaterId, [first.copyWith(musicMetadata: null)]);
+      } else {
+        await writer.deleteUserPlaylistVideo(localWatchLaterId, first.videoId);
+      }
+      paused.release.complete();
+
+      expect(await saving, 1);
+      final saved = writer.getLocalPlaylists().single.videos.single;
+      expect(saved.videoId, first.videoId);
+      expect(saved.musicMetadata?.toJson(), first.musicMetadata!.toJson());
+      await RecommendationService.flushPending();
+      expect(events.map((event) => event['type']),
+          insertFirst ? isEmpty : ['playlistAdd']);
+    });
+  }
+
+  test('ambiguous playlist memberships are skipped without editing either copy',
+      () async {
+    const shared = Playlist(
+        title: 'First',
+        author: '',
+        playlistId: 'local:ambiguous',
+        videoCount: 0);
+    final other =
+        shared.copyWith(title: 'Second', videos: [first], videoCount: 1);
+    await db.saveSetting(
+        SettingsValue(localPlaylistsSetting, jsonEncode([shared, other])));
+    final before = service
+        .getLocalPlaylists()
+        .where((p) => p.playlistId == shared.playlistId)
+        .toList();
+    final result = await service.updateLocalPlaylistMemberships(
+        first,
+        {
+          shared.playlistId: true,
+          localWatchLaterId: true,
+        },
+        database: db,
+        isCurrent: () => true);
+    expect(result.changed, 1);
+    expect(result.skipped, 1);
+    expect(result.added, {localWatchLaterId});
+    final after = service.getLocalPlaylists();
+    expect(
+        jsonEncode(
+            after.where((p) => p.playlistId == shared.playlistId).toList()),
+        jsonEncode(before));
+    expect(
+        after
+            .singleWhere((p) => p.playlistId == localWatchLaterId)
+            .videos
+            .single
+            .videoId,
+        first.videoId);
   });
 
   test('collection save preserves order, metadata and deduplicates all songs',
@@ -639,6 +839,7 @@ void main() {
 
   Widget songRow(Video video,
           {Future<void> Function()? onPlay,
+          VoidCallback? onMenuDone,
           MusicSongRecommendation? recommendation,
           PlaylistReference? recommendationSource}) =>
       Builder(
@@ -646,10 +847,13 @@ void main() {
           key: const ValueKey('song-long-press-row'),
           title: Text(video.musicMetadata!.title),
           onTap: onPlay ?? () => MusicScreen.playTracks(context, [video]),
-          onLongPress: () => MusicLibraryActions.showSongMenu(context, video,
-              onPlay: onPlay,
-              recommendation: recommendation,
-              recommendationSource: recommendationSource),
+          onLongPress: () async {
+            await MusicLibraryActions.showSongMenu(context, video,
+                onPlay: onPlay,
+                recommendation: recommendation,
+                recommendationSource: recommendationSource);
+            onMenuDone?.call();
+          },
           trailing: MusicLibraryActions(
               videos: [video], recommendationSource: recommendationSource),
         ),
@@ -1036,6 +1240,812 @@ void main() {
     return next;
   }
 
+  testWidgets(
+      'a regular song mix cannot follow a Music override change while its menu is open',
+      (tester) async {
+    const global =
+        Server(url: 'https://default.example', id: 'default', inUse: true);
+    const original = Server(url: 'https://first.example', id: 'first-music');
+    const updated = Server(url: 'https://second.example', id: 'next-music');
+    Future<void> choose(Server server) => InstanceActivityPreferences.save(
+        db,
+        InstanceActivity.music,
+        InstanceActivityPreference(
+            primaryChoice: InstanceActivityPreferences.choiceId(server)));
+    await tester.runAsync(() async {
+      for (final server in [global, original, updated]) {
+        await db.upsertServer(server);
+      }
+      await choose(original);
+    });
+    app.useServer(global);
+    final catalog = useSongOperationCatalog();
+    settings = TestSettingsCubit(SettingsState.init(), app);
+    final current = _ChartPlayer(PlayerState.init(null), settings!);
+    player = current;
+    await show(tester,
+        body: BlocProvider<PlayerCubit>.value(
+            value: current, child: songRow(first.copyWith(isListed: true))));
+    await openSongMenu(tester);
+    final mix = find.byKey(const ValueKey('music-song-start-mix'));
+    expect(mix, findsOneWidget);
+    await tester.runAsync(() => choose(updated));
+    expect(app.state.server, global);
+    expect(
+        InstanceActivityPreferences.resolvePrimary(
+                db, InstanceActivity.music, app.state.server)
+            ?.accountId,
+        updated.accountId);
+    catalog.related.complete(const []);
+    await tester.tap(mix);
+    await tester.pumpAndSettle();
+    expect(current.mixes, isEmpty);
+    expect(catalog.seeds, isNull);
+
+    await openSongMenu(tester);
+    await tester.tap(mix);
+    await tester.pumpAndSettle();
+    expect(current.mixes, [(first.videoId, null, 'Mix from First song')]);
+    expect(catalog.seeds, [first.videoId]);
+  });
+
+  group('chart song hold', () {
+    MusicTrack chartRecording(String videoId, {String title = 'First song'}) =>
+        MusicTrack(
+            videoId: videoId,
+            title: title,
+            artists: const ['Artist'],
+            uploaderName: 'Artist - Topic',
+            isArtTrack: true,
+            isListed: true,
+            verifiedRecordingPublisher: true,
+            hasChartAudioSource: true);
+    final song = chartRecording(first.videoId);
+    final chartSongs = [
+      song,
+      chartRecording(second.videoId, title: 'Second song'),
+      chartRecording('thirdsong03', title: 'Third song'),
+    ];
+    final row = find.byKey(const ValueKey('music-ranked-chart-5'));
+    final mix = find.byKey(const ValueKey('music-song-start-mix'));
+    late _ChartCatalog catalog;
+    late _ChartPlayer current;
+
+    setUp(() {
+      final previous = musicCatalogService;
+      catalog = _ChartCatalog()..candidates = [song];
+      musicCatalogService = catalog;
+      addTearDown(() => musicCatalogService = previous);
+    });
+
+    Future<void> display(WidgetTester tester,
+        {Video? recording,
+        bool globalServer = true,
+        int count = 1,
+        bool supplement = false,
+        bool open = false,
+        bool Function()? isCurrent}) async {
+      if (globalServer) {
+        app.useServer(const Server(url: 'https://music.example'));
+      }
+      settings = TestSettingsCubit(SettingsState.init(), app);
+      current = _ChartPlayer(PlayerState.init(null), settings!);
+      player = current;
+      final direct = recording != null;
+      final selection = MusicChartSelection();
+      MusicRankedChartRows section(int start, int end, {bool linked = false}) =>
+          MusicRankedChartRows(
+            entries: [
+              for (var i = start; i < end; i++)
+                MusicChartEntry(
+                    rank: i + 5,
+                    title: chartSongs[i].title,
+                    artist: 'Artist',
+                    id: linked ? chartSongs[i].videoId : 'external-$i'),
+            ],
+            database: db,
+            profileId: db.profileId,
+            chartId: linked
+                ? 'youtube:US'
+                : start == 0
+                    ? 'spotify:US'
+                    : 'appleMusic:US',
+            title: start == 0 ? 'Top 50' : 'Apple Music',
+            isCurrent: isCurrent ?? () => true,
+            selection: selection,
+            catalogRecordings: {
+              if (linked)
+                for (var i = start; i < end; i++)
+                  chartSongs[i].videoId:
+                      i == 0 ? recording! : chartSongs[i].toVideo(),
+            },
+            sliver: true,
+          );
+      final rows = section(0, count, linked: direct);
+      final nested = GlobalKey<NavigatorState>();
+      await show(tester,
+          body: BlocProvider<PlayerCubit>.value(
+              value: current,
+              child: open
+                  ? Navigator(
+                      key: nested,
+                      onGenerateRoute: (_) => MaterialPageRoute<void>(
+                          builder: (_) => const SizedBox.shrink()))
+                  : CustomScrollView(slivers: [rows])));
+      if (open) {
+        unawaited(nested.currentState!.push(MaterialPageRoute<void>(
+            builder: (_) => MusicRankedChartPage(
+                attribution: 'Top 50',
+                market: 'US',
+                rows: rows,
+                appleRows:
+                    supplement ? section(count, chartSongs.length) : null))));
+        await tester.pumpAndSettle();
+      }
+    }
+
+    void expectRootPopup(WidgetTester tester) {
+      final context = tester.element(row);
+      final root = Navigator.of(context, rootNavigator: true);
+      expect(ModalRoute.of(context)!.isCurrent, isTrue);
+      expect(Navigator.of(context), isNot(same(root)));
+      expect(Navigator.of(tester.element(mix)), same(root));
+    }
+
+    void expectIdle() {
+      expect(current.calls, isEmpty);
+      expect(current.resultSongs, isEmpty);
+      expect(current.state.currentlyPlaying, isNull);
+      expect(current.mixes, isEmpty);
+      expect(catalog.seeds, isNull);
+    }
+
+    for (final open in [false, true]) {
+      for (final direct in [false, true]) {
+        testWidgets(
+            '${open ? 'Open chart' : 'Music Home'} offers normal actions and seeds a mix from the ${direct ? 'linked' : 'matched'} song',
+            (tester) async {
+          if (!open && !direct) catalog.pending = Completer<void>();
+          await display(tester,
+              open: open, recording: direct ? song.toVideo() : null);
+          final revision = current.musicSelectionRequestRevision;
+          if (open && !direct) {
+            await tester.pumpAndSettle();
+            await tester
+                .longPress(find.byTooltip('YouTube Music · Official audio'));
+          } else {
+            await tester.longPress(find.text(song.title));
+          }
+          if (catalog.pending case final pending?) {
+            await tester.pump();
+            expect(find.byType(CircularProgressIndicator), findsOneWidget);
+            expect(mix, findsNothing);
+            expectIdle();
+            pending.complete();
+          }
+          await tester.pumpAndSettle();
+          expectIdle();
+          expect(mix, findsOneWidget);
+          expect(current.musicSelectionRequestRevision, revision);
+          if (open) expectRootPopup(tester);
+          for (final action in ['play', 'play-next', 'add-to-queue']) {
+            expect(find.byKey(ValueKey('music-song-$action')), findsOneWidget);
+          }
+          expect(find.text('Preview song'), findsOneWidget);
+          expect(find.text('Start related radio'), findsOneWidget);
+          expect(catalog.searches, direct ? isEmpty : isNotEmpty);
+
+          catalog.related.complete(const []);
+          await tester.ensureVisible(mix);
+          await tester.tap(mix);
+          await tester.pumpAndSettle();
+          expect(current.mixes, [(song.videoId, null, 'Mix from First song')]);
+          expect(catalog.seeds, [song.videoId]);
+          expect(current.calls, isEmpty);
+          expect(current.resultSongs, isEmpty);
+        });
+      }
+    }
+
+    for (final action in ['Retry', 'Other versions']) {
+      testWidgets(
+          '$action after a missing match reopens actions without playing',
+          (tester) async {
+        catalog.candidates = const [];
+        await display(tester);
+        await tester.longPress(row);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('music-chart-recovery-5')),
+            findsOneWidget);
+        expect(mix, findsNothing);
+        expectIdle();
+
+        catalog.candidates = [song];
+        await tester.tap(find.text(action));
+        await tester.pumpAndSettle();
+        if (action == 'Other versions') {
+          final choice = find.descendant(
+              of: find.byType(AlertDialog), matching: find.byType(ListTile));
+          await tester.tap(choice);
+          await tester.pumpAndSettle();
+        }
+        expect(mix, findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(mix, findsNothing);
+        expectIdle();
+      });
+    }
+
+    group('Select song', () {
+      final next = find.byKey(const ValueKey('music-ranked-chart-6'));
+      final third = find.byKey(const ValueKey('music-ranked-chart-7'));
+      final bar = find.byType(MusicSongSelectionBar);
+      final close = find.descendant(of: bar, matching: find.byTooltip('Close'));
+
+      Future<void> selectFirst(WidgetTester tester,
+          {bool direct = false, int count = 2, bool supplement = false}) async {
+        catalog.candidates = chartSongs;
+        await display(tester,
+            recording: direct ? song.toVideo() : null,
+            open: direct,
+            count: count,
+            supplement: supplement);
+        await tester.longPress(row);
+        await tester.pumpAndSettle();
+        expect(bar, findsNothing);
+        expect(mix, findsOneWidget);
+        await tester.tap(find.text('Select song'));
+        await tester.pumpAndSettle();
+        expect(mix, findsNothing);
+        expect(find.text('1 selected'), findsOneWidget);
+        expect(
+            tester.widget<MusicSongSelectionBar>(bar).selected.single.videoId,
+            song.videoId);
+        expectIdle();
+      }
+
+      bool? checked(WidgetTester tester, Finder target) => tester
+          .widget<Checkbox>(
+              find.descendant(of: target, matching: find.byType(Checkbox)))
+          .value;
+
+      for (final direct in [false, true]) {
+        testWidgets(
+            'selects both ${direct ? 'linked' : 'matched'} rows without playing and restores actions',
+            (tester) async {
+          await selectFirst(tester, direct: direct);
+          expect(checked(tester, row), isTrue);
+          expect(checked(tester, next), isFalse);
+          await tester.tap(next);
+          await tester.pumpAndSettle();
+          expect(find.text('2 selected'), findsOneWidget);
+          expect(checked(tester, next), isTrue);
+          final selection = tester.widget<MusicSongSelectionBar>(bar);
+          expect(selection.selected.map((video) => video.videoId),
+              [song.videoId, second.videoId]);
+          expect(selection.isCurrent(), isTrue);
+          expectIdle();
+
+          if (direct) {
+            await tester.tap(close);
+          } else {
+            await tester.binding.handlePopRoute();
+          }
+          await tester.pumpAndSettle();
+          expect(bar, findsNothing);
+          expect(find.byType(Checkbox), findsNothing);
+          expect(selection.isCurrent(), isFalse);
+          await tester.longPress(next);
+          await tester.pumpAndSettle();
+          expect(mix, findsOneWidget);
+          expect(find.text('Select song'), findsOneWidget);
+          expectIdle();
+        });
+      }
+
+      testWidgets('Select all includes prelinked public chart songs',
+          (tester) async {
+        await selectFirst(tester, direct: true, count: 3);
+        expect(
+            tester.widget<MusicSongSelectionBar>(bar).onToggleAll, isNotNull);
+        await tester.tap(find.byTooltip('Select all'));
+        await tester.pumpAndSettle();
+        expect(
+            tester
+                .widget<MusicSongSelectionBar>(bar)
+                .selected
+                .map((v) => v.videoId),
+            chartSongs.map((song) => song.videoId));
+        expect(catalog.searches, isEmpty);
+        expectIdle();
+      });
+
+      for (final uncheck in [false, true]) {
+        testWidgets(
+            uncheck
+                ? 'unchecking a song preserves another pending selection'
+                : 'rapid selection resolves both pending rows without playing',
+            (tester) async {
+          final owner = Object();
+          final request = Object();
+          MusicStartupPriority.begin(owner, request);
+          try {
+            await selectFirst(tester, count: 3);
+            if (uncheck) {
+              await tester.tap(next);
+              await tester.pumpAndSettle();
+              expect(find.text('2 selected'), findsOneWidget);
+            }
+
+            final waiting = catalog.pending = Completer<void>();
+            await tester.tap(uncheck ? third : next);
+            await tester.pump();
+            expect(catalog.searches.last,
+                uncheck ? 'Third song Artist' : 'Second song Artist');
+            await tester.tap(uncheck ? row : third);
+            await tester.pump();
+            waiting.complete();
+            await tester.pumpAndSettle();
+
+            expect(checked(tester, row), !uncheck);
+            expect(checked(tester, next), isTrue);
+            expect(checked(tester, third), isTrue);
+            expect(
+                tester
+                    .widget<MusicSongSelectionBar>(bar)
+                    .selected
+                    .map((v) => v.videoId),
+                chartSongs.skip(uncheck ? 1 : 0).map((song) => song.videoId));
+            expectIdle();
+          } finally {
+            MusicStartupPriority.end(owner, request);
+          }
+        });
+      }
+
+      testWidgets(
+          'Open chart selection prevents playback in a supplemental section',
+          (tester) async {
+        await selectFirst(tester, direct: true, supplement: true);
+        expect(find.byKey(const ValueKey('music-chart-apple-section')),
+            findsOneWidget);
+        await tester.tap(third);
+        await tester.pumpAndSettle();
+        expectIdle();
+        expect(bar, findsOneWidget);
+        expect(mix, findsNothing);
+      });
+
+      for (final closeEarly in [false, true]) {
+        testWidgets(
+            'rapid supplemental taps preserve the new section selection (close early: $closeEarly)',
+            (tester) async {
+          final owner = Object();
+          final request = Object();
+          MusicStartupPriority.begin(owner, request);
+          try {
+            await selectFirst(tester, direct: true, count: 1, supplement: true);
+            final firstMatch = Completer<void>();
+            final lastMatch = Completer<void>();
+            catalog.pendingSearches.addAll({
+              'Second song Artist': firstMatch,
+              'Third song Artist': lastMatch,
+            });
+            await tester.tap(next);
+            await tester.pump();
+            await tester.tap(third);
+            await tester.pump();
+            expect(find.byType(CircularProgressIndicator), findsNWidgets(2));
+            firstMatch.complete();
+            await tester.pump();
+            await tester.pump();
+            expect(
+                tester
+                    .widget<MusicSongSelectionBar>(bar)
+                    .selected
+                    .single
+                    .videoId,
+                second.videoId);
+            expect(checked(tester, next), isTrue);
+            if (closeEarly) {
+              await tester.tap(close);
+              await tester.pump();
+            }
+            lastMatch.complete();
+            await tester.pumpAndSettle();
+            if (closeEarly) {
+              expect(bar, findsNothing);
+              expect(find.byType(Checkbox), findsNothing);
+            } else {
+              expect(checked(tester, next), isTrue);
+              expect(checked(tester, third), isTrue);
+              expect(
+                  tester
+                      .widget<MusicSongSelectionBar>(bar)
+                      .selected
+                      .map((v) => v.videoId),
+                  [second.videoId, chartSongs.last.videoId]);
+            }
+            expectIdle();
+          } finally {
+            MusicStartupPriority.end(owner, request);
+          }
+        });
+      }
+
+      testWidgets('closing selection drops a pending second match',
+          (tester) async {
+        final owner = Object();
+        final request = Object();
+        MusicStartupPriority.begin(owner, request);
+        try {
+          await selectFirst(tester);
+          final waiting = catalog.pending = Completer<void>();
+          await tester.tap(next);
+          await tester.pump();
+          expect(catalog.searches, contains('Second song Artist'));
+          await tester.tap(close);
+          await tester.pump();
+          waiting.complete();
+          await tester.pumpAndSettle();
+          expect(bar, findsNothing);
+          expect(find.byType(Checkbox), findsNothing);
+          expect(mix, findsNothing);
+          expectIdle();
+        } finally {
+          MusicStartupPriority.end(owner, request);
+        }
+      });
+    });
+
+    group('metadata only', () {
+      MusicTrack metadata({
+        String title = 'First song',
+        String artist = 'Artist',
+        bool verified = true,
+        bool artTrack = false,
+        bool? listed = true,
+        bool filtered = false,
+        WatchVideoAccount? source,
+      }) =>
+          MusicTrack(
+              videoId: first.videoId,
+              title: title,
+              artists: [artist],
+              uploaderName: artTrack ? '$artist - Topic' : artist,
+              verifiedRecordingPublisher: verified,
+              isArtTrack: artTrack,
+              isListed: listed,
+              filtered: filtered,
+              watchSource: source);
+
+      final play = find.byKey(const ValueKey('music-song-play'));
+      final recovery = find.byKey(const ValueKey('music-chart-recovery-5'));
+      late List<String> probes;
+      late MusicRecommendationPlayability proof;
+      Completer<bool?>? pendingProbe;
+      bool? playable;
+
+      setUp(() {
+        catalog.candidates = [metadata()];
+        probes = [];
+        pendingProbe = null;
+        playable = null;
+        proof = MusicRecommendationPlayability.installForTesting(db,
+            respectStartupPriority: false, preflight: (video, _, __) async {
+          probes.add(video.videoId);
+          if (pendingProbe case final pending?) return pending.future;
+          return playable;
+        });
+      });
+
+      Future<void> holdCold(WidgetTester tester) async {
+        final owner = Object();
+        final request = Object();
+        MusicStartupPriority.begin(owner, request);
+        try {
+          await display(tester);
+          expect(catalog.searches, isEmpty);
+          await tester.longPress(row);
+          await tester.pumpAndSettle();
+        } finally {
+          MusicStartupPriority.end(owner, request);
+        }
+      }
+
+      void expectUnprovedMenu(WidgetTester tester) {
+        expect(mix, findsOneWidget);
+        expect(play, findsOneWidget);
+        expect(recovery, findsNothing);
+        expectIdle();
+        final entry = tester
+            .widget<MusicRankedChartRows>(find.byType(MusicRankedChartRows))
+            .entries
+            .single;
+        final result =
+            MusicChartPreparation.forProfile(db, db.profileId, catalog)
+                .resultFor(entry);
+        expect(result?.preferred, isNull);
+        expect(result?.directRecordingIds ?? const <String>{}, isEmpty);
+        expect(proof.isKnownPlayable(song.toVideo()), isFalse);
+      }
+
+      for (final artTrack in [false, true]) {
+        testWidgets(
+            'a cold hold opens a mix without an audio probe (art track: $artTrack)',
+            (tester) async {
+          catalog.candidates = [
+            metadata(artTrack: artTrack, verified: !artTrack)
+          ];
+          await holdCold(tester);
+          expectUnprovedMenu(tester);
+          expect(probes, isEmpty);
+          catalog.related.complete(const []);
+          await tester.tap(mix);
+          await tester.pumpAndSettle();
+          expect(catalog.seeds, [song.videoId]);
+          expect(current.mixes, [(song.videoId, null, 'Mix from First song')]);
+        });
+      }
+
+      for (final verified in [false, true]) {
+        testWidgets('Play still requires audio admission (playable: $verified)',
+            (tester) async {
+          await holdCold(tester);
+          expectUnprovedMenu(tester);
+          expect(probes, isEmpty);
+          playable = verified;
+          await tester.tap(play);
+          await tester.pumpAndSettle();
+          expect(probes, contains(song.videoId));
+          if (verified) {
+            final selected = current.resultSongs.single;
+            expect(selected.videoId, song.videoId);
+            expect(selected.queueEntryId, startsWith('music-chart:'));
+          } else {
+            expect(recovery, findsOneWidget);
+            expectIdle();
+          }
+        });
+      }
+
+      for (final pending in [false, true]) {
+        testWidgets(
+            'a hold uses verified metadata while the warm check is ${pending ? 'pending' : 'inconclusive'}',
+            (tester) async {
+          if (pending) pendingProbe = Completer<bool?>();
+          await display(tester);
+          await tester.pumpAndSettle();
+          expect(probes, [song.videoId]);
+          final searches = List.of(catalog.searches);
+          try {
+            await tester.longPress(row);
+            await tester.pump();
+            await tester.pump();
+            expectUnprovedMenu(tester);
+            expect(probes, [song.videoId]);
+            expect(catalog.searches, searches);
+          } finally {
+            pendingProbe?.complete(null);
+            await tester.pumpAndSettle();
+          }
+          expectUnprovedMenu(tester);
+        });
+      }
+
+      testWidgets('a known unavailable recording stays unavailable',
+          (tester) async {
+        playable = false;
+        await display(tester);
+        await tester.pumpAndSettle();
+        expect(proof.isKnownUnplayable(song.toVideo()), isTrue);
+        await tester.longPress(row);
+        await tester.pumpAndSettle();
+        expect(mix, findsNothing);
+        expect(recovery, findsOneWidget);
+        expectIdle();
+      });
+
+      final provisional = WatchVideoSelection.bindProvisionalPlaylistMember(
+          song.toVideo().copyWith(isListed: null),
+          const Server(url: 'https://music.example'));
+      testWidgets('a direct provisional playlist ID cannot start a chart mix',
+          (tester) async {
+        expect(provisional.watchSource?.isProvisionalPlaylistOrigin, isTrue);
+        await display(tester, recording: provisional);
+        await tester.longPress(row);
+        await tester.pumpAndSettle();
+        expect(mix, findsNothing);
+        expect(play, findsNothing);
+        expect(catalog.searches, isEmpty);
+        expect(probes, isEmpty);
+        expectIdle();
+      });
+
+      for (final (reason, candidate) in [
+        ('the wrong artist', metadata(artist: 'Another performer')),
+        ('a different version', metadata(title: 'First song (Live)')),
+        ('an unverified publisher', metadata(verified: false)),
+        ('a private upload', metadata(listed: false)),
+        ('an unknown listing', metadata(listed: null)),
+        (
+          'a provisional account source',
+          metadata(source: provisional.watchSource)
+        ),
+        ('a filtered song', metadata(filtered: true)),
+      ]) {
+        testWidgets('does not open a menu for $reason', (tester) async {
+          catalog.candidates = [candidate];
+          await holdCold(tester);
+          expect(mix, findsNothing);
+          expect(play, findsNothing);
+          expect(recovery, findsOneWidget);
+          expectIdle();
+        });
+      }
+
+      for (final (reason, error) in [
+        ('ambiguous results', const MusicChartRecordingAmbiguous()),
+        (
+          'an instance refusal',
+          InvidiousServiceError('Forbidden', statusCode: 403)
+        ),
+      ]) {
+        testWidgets('does not bypass $reason', (tester) async {
+          catalog.error = error;
+          await holdCold(tester);
+          expect(mix, findsNothing);
+          expect(play, findsNothing);
+          expect(probes, isEmpty);
+          expect(recovery, findsOneWidget);
+          expectIdle();
+        });
+      }
+    });
+
+    testWidgets('only explicit Play starts the matched chart occurrence',
+        (tester) async {
+      await display(tester, open: true);
+      await tester.longPress(row);
+      await tester.pumpAndSettle();
+      expectIdle();
+      expectRootPopup(tester);
+      await tester.tap(find.byKey(const ValueKey('music-song-play')));
+      await tester.pumpAndSettle();
+      final selected = current.resultSongs.single;
+      expect(selected.videoId, song.videoId);
+      expect(selected.queueEntryId, startsWith('music-chart:'));
+      expect(current.mixes, isEmpty);
+    });
+
+    testWidgets('Play asks before substituting a refreshed recording',
+        (tester) async {
+      var now = DateTime.utc(2026);
+      MusicChartPreparation.installClockForTesting(db, () => now);
+      await display(tester);
+      await tester.longPress(row);
+      await tester.pumpAndSettle();
+      expect(mix, findsOneWidget);
+      catalog.candidates = [chartRecording(second.videoId)];
+      now = now.add(const Duration(hours: 1));
+
+      await tester.tap(find.byKey(const ValueKey('music-song-play')));
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(AlertDialog, 'Versions'), findsOneWidget);
+      expectIdle();
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+      expectIdle();
+    });
+
+    for (final hasMusicInstance in [false, true]) {
+      testWidgets(
+          'mix availability without a global instance follows the Music override ($hasMusicInstance)',
+          (tester) async {
+        const music =
+            Server(id: 'music-only', url: 'https://music-only.example');
+        if (hasMusicInstance) {
+          await tester.runAsync(() async {
+            await db.upsertServer(music);
+            await InstanceActivityPreferences.save(
+                db,
+                InstanceActivity.music,
+                InstanceActivityPreference(
+                    primaryChoice:
+                        InstanceActivityPreferences.choiceId(music)));
+          });
+        }
+        await display(tester, recording: song.toVideo(), globalServer: false);
+        expect(app.state.server, isNull);
+        expect(
+            InstanceActivityPreferences.resolvePrimary(
+                    db, InstanceActivity.music, app.state.server)
+                ?.accountId,
+            hasMusicInstance ? music.accountId : null);
+        await tester.longPress(row);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('music-song-play')), findsOneWidget);
+        expect(mix, hasMusicInstance ? findsOneWidget : findsNothing);
+        expectIdle();
+        if (hasMusicInstance) {
+          catalog.related.complete(const []);
+          await tester.tap(mix);
+          await tester.pumpAndSettle();
+          expect(catalog.seeds, [song.videoId]);
+        }
+      });
+    }
+
+    for (final (reason, recording) in [
+      ('a different upload', song.toVideo().copyWith(videoId: second.videoId)),
+      ('a private upload', song.toVideo().copyWith(isListed: false)),
+    ]) {
+      testWidgets('rejects a direct chart mapping to $reason', (tester) async {
+        await display(tester, recording: recording);
+        await tester.longPress(row);
+        await tester.pumpAndSettle();
+        expect(mix, findsNothing);
+        expect(find.byKey(const ValueKey('music-song-play')), findsNothing);
+        expect(catalog.searches, isEmpty);
+        expectIdle();
+      });
+    }
+
+    testWidgets('a chart change retires an already open mix action',
+        (tester) async {
+      var active = true;
+      await display(tester, recording: song.toVideo(), isCurrent: () => active);
+      await tester.longPress(row);
+      await tester.pumpAndSettle();
+      expect(mix, findsOneWidget);
+      active = false;
+      catalog.related.complete(const []);
+      await tester.tap(mix);
+      await tester.pumpAndSettle();
+      expectIdle();
+    });
+
+    for (final leaveChart in [true, false]) {
+      testWidgets(
+          'a late match cannot open actions after ${leaveChart ? 'leaving the chart' : 'a newer selection'}',
+          (tester) async {
+        var active = true;
+        final waiting = catalog.pending = Completer<void>();
+        await display(tester, open: true, isCurrent: () => active);
+        final revision = current.musicSelectionRequestRevision;
+        await tester.longPress(row);
+        await tester.pump();
+        expect(find.byType(CircularProgressIndicator), findsOneWidget);
+        expect(catalog.searches, isNotEmpty);
+        expect(current.musicSelectionRequestRevision, revision);
+        if (leaveChart) {
+          active = false;
+        } else {
+          current.selectionRevision++;
+        }
+        waiting.complete();
+        await tester.pumpAndSettle();
+        expect(mix, findsNothing);
+        expectIdle();
+      });
+    }
+
+    testWidgets('held Select on TV opens actions without playing',
+        (tester) async {
+      app_globals.isTv = true;
+      await display(tester, recording: song.toVideo(), open: true);
+      Focus.of(tester.element(find.text(song.title))).requestFocus();
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.select);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(mix, findsOneWidget);
+      expectIdle();
+    });
+  });
+
   Future<void> openPreview(WidgetTester tester, {bool menuOpen = false}) async {
     if (!menuOpen) await openSongMenu(tester);
     await tester.tap(find.text('Preview song'));
@@ -1227,6 +2237,12 @@ void main() {
       (tester) async {
     final catalog = useSongOperationCatalog();
     final current = await showSongActions(tester, initial: playingPlaylist());
+    final laterProof = Completer<bool?>();
+    const later = MusicTrack(videoId: 'laterproof3', title: 'Later song');
+    usePlayableMusicFixtures(db,
+        verify: (video) => video.videoId == later.videoId
+            ? laterProof.future
+            : Future.value(true));
     await openPreview(tester);
     final seed = catalog.previews.single;
     const related = MusicTrack(
@@ -1234,6 +2250,7 @@ void main() {
     catalog.related.complete(const [
       MusicTrack(videoId: 'firstsong01', title: 'Duplicate seed'),
       MusicTrack(videoId: 'not-online', title: 'Ineligible'),
+      later,
       related,
       related,
     ]);
@@ -1251,6 +2268,10 @@ void main() {
     await tester.pump();
     expect(find.text('Related song'), findsOneWidget);
     expect(tester.widget<IconButton>(next).onPressed, isNull);
+    laterProof.complete(true);
+    await tester.pump();
+    expect(tester.widget<IconButton>(next).onPressed, isNotNull);
+    expect(find.text('Related song'), findsOneWidget);
     final abandoned = catalog.previews.last;
     expect(abandoned.id, related.videoId);
     expect(seed.observer.isCurrent(), isFalse);
@@ -1611,10 +2632,16 @@ void main() {
       ...matches,
     ]);
     await tester.pumpAndSettle();
+    // The fixture repeats the same nine songs for every anchor. Let the
+    // station finish checking those anchors after the source page is gone.
+    for (var i = 0; i < matches.length && !current.playlistComplete; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(current.playlistComplete, isTrue);
     expect(current.calls, isEmpty);
     expect(current.state.currentlyPlaying, same(initial.currentlyPlaying));
-    expect(
-        current.state.playQueue, matches.take(6).map((track) => track.videoId));
+    expect(find.text('Music library'), findsOneWidget);
+    expect(current.state.playQueue, matches.map((track) => track.videoId));
   });
 
   testWidgets('radio keeps manual Play Next entries and skips duplicates',
@@ -1791,7 +2818,20 @@ void main() {
       JustAudioPlatform.instance = originalPlatform;
     });
     final catalog = useSongOperationCatalog();
-    final current = await showSongActions(tester, initial: playingPlaylist());
+    final finished = Completer<void>();
+    final secondFinished = Completer<void>();
+    final showRow = ValueNotifier<Video?>(first);
+    addTearDown(showRow.dispose);
+    final current = await showSongActions(tester,
+        initial: playingPlaylist(),
+        body: (_) => ValueListenableBuilder(
+              valueListenable: showRow,
+              builder: (_, visible, __) => visible == null
+                  ? const SizedBox.shrink()
+                  : songRow(visible,
+                      onMenuDone: (visible == first ? finished : secondFinished)
+                          .complete),
+            ));
     current.acknowledgePause = true;
     final originalTransport = current.transportIntentRevision;
     await openPreview(tester);
@@ -1830,40 +2870,227 @@ void main() {
     await pumpUntil(() => platform.disposing.isCompleted);
     expect(platform.disposing.isCompleted, isTrue);
     expect(current.calls, isEmpty);
+    final dialog = find.byType(AlertDialog);
+    if (outcome != _HandoffOutcome.play) {
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(dialog, findsNothing);
+      expect(current.calls, isEmpty);
+      showRow.value = null;
+      await tester.pump();
+      expect(find.byKey(const ValueKey('song-long-press-row')), findsNothing);
+    }
     switch (outcome) {
-      case _HandoffOutcome.play:
+      case _HandoffOutcome.play || _HandoffOutcome.back:
         break;
       case _HandoffOutcome.profileChanged:
         app.profileChanged('other-profile');
-      case _HandoffOutcome.cancelled:
-        await tester.binding.handlePopRoute();
+      case _HandoffOutcome.proxyChanged:
+        await NetworkProxy.instance
+            .initialize(saved: '{}', configureNative: false);
+      case _HandoffOutcome.newerTap:
+        await current.selectMusicOccurrence(
+            const MusicSelectionOccurrence(
+                source: 'other row',
+                id: 'secondsong2',
+                title: 'Second song',
+                entry: second),
+            (_) => current.playVideo([second], audio: true, fromMusic: true));
+      case _HandoffOutcome.newerPreview:
+        showRow.value = second;
+        await tester.pump();
+        await openPreview(tester);
+        await tester.tap(find.text('Play full song'));
+        await tester.pump();
+        expect(current.calls, isEmpty);
     }
     await tester.pump();
     platform.release.complete();
-    final dialog = find.byType(AlertDialog);
-    await pumpUntil(() => dialog.evaluate().isEmpty);
+    await pumpUntil(() =>
+        finished.isCompleted &&
+        (outcome != _HandoffOutcome.newerPreview ||
+            secondFinished.isCompleted) &&
+        dialog.evaluate().isEmpty);
+    expect(finished.isCompleted, isTrue);
     expect(dialog, findsNothing);
     await tester.pumpAndSettle();
-    if (outcome == _HandoffOutcome.play) {
+    if (outcome == _HandoffOutcome.play || outcome == _HandoffOutcome.back) {
       expect(current.calls.single.videos, [first]);
+      expect(current.calls.single.startAt, Duration.zero);
+      if (outcome == _HandoffOutcome.back) expect(current.state.isMini, isTrue);
+    } else if (outcome == _HandoffOutcome.newerTap ||
+        outcome == _HandoffOutcome.newerPreview) {
+      expect(current.calls.single.videos, [second]);
     } else {
       expect(current.calls, isEmpty);
       expect(current.state.playQueue.toList(), [second.videoId]);
     }
-    final cancelled = outcome == _HandoffOutcome.cancelled;
-    expect(current.transportIntentRevision,
-        originalTransport + (cancelled ? 2 : 1));
-    expect(current.requestedPlaying, cancelled);
+    expect(current.transportIntentRevision, originalTransport + 1);
+    expect(current.requestedPlaying, isFalse);
   }
 
   testWidgets('Play full song waits for the preview decoder to shut down',
       (tester) => verifyPreviewHandoff(tester, _HandoffOutcome.play));
 
+  for (final failure in [
+    'renditionUnplayable',
+    'hasInstanceCooldown',
+    'playRendition',
+    'nativeRendition',
+    'nativeCooldown',
+    'cancelled'
+  ]) {
+    testWidgets('preview handles $failure within the chosen recording',
+        (tester) async {
+      const server = Server(url: 'https://preview.example');
+      await tester.runAsync(() async {
+        await db.upsertServer(server);
+        await db.useServer(server);
+      });
+      final loads = <String>[];
+      final firstLoad = Completer<void>();
+      final firstPlay = Completer<void>();
+      final positions = <Duration>[];
+      final postOpen =
+          failure.startsWith('native') || failure == 'playRendition';
+      final platform = _PreviewPlatform()..release.complete();
+      platform.beforePlay = (decoder) async {
+        if (loads.length != 1 || !postOpen) return;
+        firstPlay.complete();
+        await firstLoad.future;
+        final error =
+            PlatformException(code: '0', message: 'Preview error', details: {
+          'index': 0,
+          'renditionUnplayable': true,
+          if (failure == 'nativeCooldown') 'hasInstanceCooldown': true,
+        });
+        if (failure == 'playRendition') throw error;
+        // Android sends typed transport details followed by the final native
+        // playhead, regardless of whether the play method has returned.
+        decoder.events.addError(error);
+        decoder.events.add(PlaybackEventMessage(
+          processingState: ProcessingStateMessage.idle,
+          errorCode: 0,
+          errorMessage: error.message,
+          updateTime: DateTime.now(),
+          updatePosition: const Duration(seconds: 2),
+          bufferedPosition: const Duration(seconds: 5),
+          duration: const Duration(seconds: 15),
+          icyMetadata: null,
+          currentIndex: 0,
+          androidAudioSessionId: null,
+        ));
+      };
+      platform.beforeLoad = (request) async {
+        AudioSourceMessage source = request.audioSourceMessage;
+        if (source is ConcatenatingAudioSourceMessage) {
+          source = source.children.single;
+        }
+        final clipped = source as ClippingAudioSourceMessage;
+        loads.add(clipped.child.uri);
+        positions.add(request.initialPosition ?? Duration.zero);
+        expect(clipped.end, const Duration(seconds: 15));
+        if (loads.length == 1 && !postOpen) {
+          await firstLoad.future;
+          throw PlatformException(code: '0', details: {
+            'index': 0,
+            failure == 'cancelled' ? 'renditionUnplayable' : failure: true,
+          });
+        }
+      };
+      final original = JustAudioPlatform.instance;
+      JustAudioPlatform.instance = platform;
+      addTearDown(() => JustAudioPlatform.instance = original);
+      final catalog = useSongOperationCatalog();
+      final current = await showSongActions(tester, initial: playingPlaylist());
+      current.acknowledgePause = true;
+      final before = current.transportIntentRevision;
+      await openPreview(tester);
+      const signed = '&sig=a%2fb%2Bc&part=1&part=2';
+      catalog.previews.single.result.complete(MusicTrack(
+          videoId: first.videoId,
+          title: first.musicMetadata!.title,
+          playbackVideo: first.copyWith(lengthSeconds: 180, adaptiveFormats: [
+            for (final itag in [251, 140])
+              AdaptiveFormat.fromJson({
+                'url': '/videoplayback?itag=$itag$signed',
+                'type': itag == 251 ? 'audio/webm' : 'audio/mp4',
+                'itag': itag,
+                'bitrate': itag * 1000,
+              }),
+          ])));
+      Future<void> waitFor(bool Function() condition) async {
+        for (var i = 0; i < 30 && !condition(); i++) {
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await tester.pump(const Duration(milliseconds: 20));
+        }
+        expect(condition(), isTrue);
+      }
+
+      await waitFor(() => postOpen ? firstPlay.isCompleted : loads.isNotEmpty);
+      expect(current.state.isPlaying, !postOpen);
+      expect(current.transportIntentRevision, before + (postOpen ? 1 : 0));
+      if (failure == 'cancelled') {
+        await tester.binding.handlePopRoute();
+        await tester.pump();
+      }
+      firstLoad.complete();
+      final recovered = {
+        'renditionUnplayable',
+        'nativeRendition',
+        'playRendition'
+      }.contains(failure);
+      final status = recovered
+          ? find.textContaining('Playing up to 15 seconds')
+          : find.text('This song couldn’t be previewed.');
+      await waitFor(() => failure == 'cancelled'
+          ? find.byType(AlertDialog).evaluate().isEmpty
+          : status.evaluate().isNotEmpty && (!recovered || loads.length == 2));
+      expect(loads, [
+        '${server.url}/videoplayback?itag=251$signed',
+        if (recovered) '${server.url}/videoplayback?itag=140$signed',
+      ]);
+      expect(catalog.previews.map((row) => row.id), [first.videoId]);
+      expect(current.calls, isEmpty);
+      expect(current.state.playQueue.toList(), [second.videoId]);
+      expect(positions, [
+        Duration.zero,
+        if (recovered)
+          failure == 'nativeRendition'
+              ? const Duration(seconds: 2)
+              : Duration.zero,
+      ]);
+      if (failure == 'nativeCooldown') {
+        await waitFor(() => current.transportIntentRevision == before + 2);
+        expect(current.requestedPlaying, isTrue);
+      } else {
+        expect(current.transportIntentRevision, before + (recovered ? 1 : 0));
+      }
+      expect(
+          MusicListeningHistory.forProfile(db, db.profileId).events(), isEmpty);
+      expect(db.getPlaybackHistory(PlaybackHistoryOrigin.music), isEmpty);
+      if (failure != 'cancelled') await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+    });
+  }
+
   testWidgets('Play full song cancels the handoff when the profile changes',
       (tester) => verifyPreviewHandoff(tester, _HandoffOutcome.profileChanged));
 
-  testWidgets('Back cancels Play full song and restores the previous track',
-      (tester) => verifyPreviewHandoff(tester, _HandoffOutcome.cancelled));
+  testWidgets('Back dismisses the preview while Play full song keeps loading',
+      (tester) => verifyPreviewHandoff(tester, _HandoffOutcome.back));
+
+  testWidgets('a newer tap supersedes Play full song after Back',
+      (tester) => verifyPreviewHandoff(tester, _HandoffOutcome.newerTap));
+
+  testWidgets(
+      'two Play full song handoffs waiting on a decoder keep the newest song',
+      (tester) => verifyPreviewHandoff(tester, _HandoffOutcome.newerPreview));
+
+  testWidgets('a proxy change after Back invalidates Play full song',
+      (tester) => verifyPreviewHandoff(tester, _HandoffOutcome.proxyChanged));
 
   testWidgets('Play full song preserves the original row playback queue',
       (tester) async {
@@ -2434,6 +3661,7 @@ void main() {
         final tail = saved.copyWith(videoId: 'later-file');
         await tester.runAsync(() => db.upsertDownload(saved));
         final initial = PlayerState.init(null);
+        final manager = _Downloads();
         final current = await showSongActions(tester,
             initial: active
                 ? initial.copyWith(
@@ -2445,7 +3673,9 @@ void main() {
                     playQueue: ListQueue.of([tail.videoId]),
                     position: const Duration(seconds: 21))
                 : initial,
-            body: (_) => Builder(builder: (context) {
+            body: (_) => BlocProvider<DownloadManagerCubit>.value(
+                value: manager,
+                child: Builder(builder: (context) {
                   return TextButton(
                       onPressed: () => MusicLibraryActions.showSongMenu(
                           context, first,
@@ -2453,7 +3683,7 @@ void main() {
                           resolveDownload: () =>
                               db.getDownloadByVideoId(first.videoId)),
                       child: const Text('Song actions'));
-                }));
+                })));
         if (active) {
           current.enqueueZone = await tester.runAsync(() async => Zone.current);
         }
@@ -2474,6 +3704,7 @@ void main() {
         await tester.runAsync(() => db.upsertDownload(replacement));
         await tester.tap(find.text(label));
         await tester.pumpAndSettle();
+        expect(manager.verified.single.storageUri, replacement.storageUri);
         expect(current.calls, isEmpty);
         if (active) {
           expect(current.offlineCalls, isEmpty);
@@ -2702,6 +3933,8 @@ void main() {
       await tester.tap(find.byTooltip('Downloads'));
       await tester.pumpAndSettle();
       expect(find.widgetWithText(ListTile, 'Delete'), findsOneWidget);
+      expect(find.widgetWithText(ListTile, 'Pause download'),
+          complete ? findsNothing : findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   }
@@ -3577,6 +4810,54 @@ void main() {
     ]);
     expect(entries.map((video) => video.indexId).toSet(), hasLength(3));
   });
+
+  for (final switchProfile in [false, true]) {
+    testWidgets(
+        'covered save closes only its own dialog (profile change=$switchProfile)',
+        (tester) async {
+      final paused = _PausedLibrary();
+      service = paused;
+      await show(tester,
+          body: Navigator(
+              onGenerateRoute: (_) => MaterialPageRoute<void>(
+                  builder: (_) =>
+                      const Scaffold(body: Text('Nested library')))));
+      final page = tester.element(find.text('Nested library'));
+      final navigator = Navigator.of(page);
+      bool? saved;
+      unawaited(MusicLibraryActions.save(page, [first, second])
+          .then<void>((result) => saved = result));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() => tester.tap(find.text('Watch Later')));
+      await tester.pump();
+      expect(paused.appendStarted.isCompleted, isTrue);
+
+      final newer = showDialog<Object?>(
+          context: page,
+          useRootNavigator: false,
+          builder: (_) => const AlertDialog(title: Text('New dialog')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final cover = ModalRoute.of(tester.element(find.text('New dialog')))!;
+      if (switchProfile) {
+        final next = (await tester.runAsync(() => db.createProfile('Other')))!;
+        await tester.runAsync(() => db.useProfile(next.id));
+        app.profileChanged(next.id);
+        await tester.pump();
+      }
+      paused.release.complete();
+      await waitForSaveFlow(
+          tester, () => saved != null || !cover.isCurrent, 'Covered save');
+      expect(cover.isCurrent, isTrue);
+      expect(saved, !switchProfile);
+      expect(storedPlaylist(localWatchLaterId).videos.map((v) => v.videoId),
+          switchProfile ? isEmpty : [first.videoId, second.videoId]);
+      navigator.pop(42);
+      await tester.pumpAndSettle();
+      expect(await newer, 42);
+      expect(navigator.canPop(), isFalse);
+    });
+  }
 
   testWidgets('switching profiles dismisses both save and duplicate dialogs', (
     tester,

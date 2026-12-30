@@ -1,7 +1,25 @@
 import 'package:clipious/network/content_link.dart';
 import 'package:clipious/settings/models/db/server.dart';
+import 'package:clipious/utils/timeline.dart';
 
 import 'comment.dart';
+
+typedef _ParsedTime = ({String text, Duration? time});
+
+/// Keeps timestamp hits and misses for just the last batch of loaded comments.
+/// Pages append in order, but the comments and their IDs are mutable.
+class TimedCommentCache {
+  (String, Duration, String?)? _scope;
+  List<_ParsedTime?> _times = const [];
+
+  List<_ParsedTime?>? _begin(String videoId, Duration duration, String? url) {
+    final scope = (videoId, duration, url);
+    final previous = _scope == scope ? _times : null;
+    _scope = scope;
+    _times = [];
+    return previous;
+  }
+}
 
 /// A loaded comment anchored to its earliest valid point in the video.
 class TimedComment {
@@ -24,27 +42,28 @@ class TimedComment {
     required String videoId,
     required Duration duration,
     Server? server,
+    TimedCommentCache? cache,
   }) {
+    final previous = cache?._begin(videoId, duration, server?.url);
     if (duration <= Duration.zero) return const [];
 
     final seen = <String>{};
     final indexed = <({TimedComment entry, int order})>[];
     for (final (order, comment) in comments.indexed) {
       final id = comment.commentId.trim();
-      if (seen.contains(id)) continue;
-
-      Duration? earliest;
-      for (final timestamp in _timestampsIn(
-        comment.content,
-        videoId,
-        duration,
-        server,
-      )) {
-        if (timestamp < duration &&
-            (earliest == null || timestamp < earliest)) {
-          earliest = timestamp;
-        }
+      if (seen.contains(id)) {
+        // Keep positions aligned without caching a miss for an unparsed row.
+        cache?._times.add(null);
+        continue;
       }
+
+      final text = comment.content;
+      final prior = previous?.elementAtOrNull(order);
+      final parsed = prior != null && prior.text == text
+          ? prior
+          : (text: text, time: _earliest(text, videoId, duration, server));
+      cache?._times.add(parsed);
+      final earliest = parsed.time;
       if (earliest == null) continue;
       if (id.isNotEmpty) seen.add(id);
       indexed.add((entry: TimedComment._(comment, earliest), order: order));
@@ -56,20 +75,25 @@ class TimedComment {
     return List<TimedComment>.unmodifiable(indexed.map((row) => row.entry));
   }
 
-  /// Index of the last comment at or before [position], or -1 before the first.
-  static int activeIndexAt(List<TimedComment> index, Duration position) {
-    var low = 0;
-    var high = index.length;
-    while (low < high) {
-      final middle = low + (high - low) ~/ 2;
-      if (index[middle].timestamp <= position) {
-        low = middle + 1;
-      } else {
-        high = middle;
+  static Duration? _earliest(
+    String text,
+    String videoId,
+    Duration duration,
+    Server? server,
+  ) {
+    Duration? earliest;
+    for (final timestamp in _timestampsIn(text, videoId, duration, server)) {
+      if (timestamp < duration && (earliest == null || timestamp < earliest)) {
+        earliest = timestamp;
       }
     }
-    return low - 1;
+    return earliest;
   }
+
+  /// Index of the last comment at or before [position], or -1 before the first.
+  static int activeIndexAt(List<TimedComment> index, Duration position) =>
+      activeTimelineIndex(index, position.inMicroseconds,
+          (item) => item.timestamp.inMicroseconds);
 
   static Iterable<Duration> _timestampsIn(
     String text,

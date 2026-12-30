@@ -15,11 +15,14 @@ class AudioStallDetector {
   Duration _forwardProgress = Duration.zero;
   bool _hasAdvanced = false;
   int? _stationarySinceMillis;
+  Duration? _stationaryBuffer;
   bool _reported = false;
 
   /// Two eligible native samples from this source accumulated playback time.
   bool confirmsPlayback(NativePlaybackProgress sample) =>
       identical(_previous, sample) && _hasAdvanced;
+
+  bool get hasAdvanced => _hasAdvanced;
 
   /// Rearms observation after recovery. A seek, new queue occurrence, or new
   /// native player must also forget its predecessor's progress and revision.
@@ -37,11 +40,21 @@ class AudioStallDetector {
     _previousCandidate = false;
     _forwardProgress = Duration.zero;
     _stationarySinceMillis = null;
+    _stationaryBuffer = null;
   }
 
   /// Returns true once per explicit reset, using only continuous, current native
-  /// observations. [eligible] excludes offline, replaced, or recovering sources.
-  bool observe(NativePlaybackProgress sample, {required bool eligible}) {
+  /// observations. [eligible] excludes replaced or recovering sources.
+  /// [watchMusic] also covers the first audio and decoder/buffer waits,
+  /// including a stall in the final seconds before native completion.
+  /// [recoveringMusic] applies the established-stream window to a remount
+  /// of the same stalled passage, which may never reach its first audio.
+  bool observe(NativePlaybackProgress sample,
+      {required bool eligible,
+      bool watchStartup = false,
+      bool watchMusic = false,
+      bool fastMusicRecovery = false,
+      bool recoveringMusic = false}) {
     if (!eligible) {
       _clearBaseline();
       return false;
@@ -111,32 +124,51 @@ class AudioStallDetector {
 
     final nearEnd = sample.duration != null &&
         sample.duration! - sample.position <= _bufferMargin;
-    final candidate = !nearEnd &&
-        (sample.processingState == ProcessingState.buffering ||
-            (sample.isPlaying &&
-                sample.bufferedPosition - sample.position >= _bufferMargin));
+    final ready = sample.processingState == ProcessingState.ready;
+    final sufficientBuffer =
+        sample.bufferedPosition - sample.position >= _bufferMargin;
+    final waiting = !ready || !sample.isPlaying || !sufficientBuffer;
+    final candidate = watchMusic ||
+        !nearEnd &&
+            (!ready ||
+                sample.isPlaying &&
+                    (sufficientBuffer || watchStartup && !_hasAdvanced));
     _previousCandidate = candidate;
     if (!candidate) {
       _stationarySinceMillis = null;
       return false;
     }
 
+    final establishedMusic =
+        fastMusicRecovery && (_hasAdvanced || recoveringMusic);
     final stationary = previous != null &&
         continuous &&
         wasCandidate &&
         sample.position == previous.position &&
-        (sample.processingState == ProcessingState.ready ||
-            sample.bufferedPosition == previous.bufferedPosition);
+        (!ready ||
+            waiting ==
+                (!previous.isPlaying ||
+                    previous.bufferedPosition - previous.position <
+                        _bufferMargin)) &&
+        (!waiting ||
+            (establishedMusic
+                ? _stationaryBuffer != null &&
+                    sample.bufferedPosition - _stationaryBuffer! <
+                        _minimumProgress
+                : sample.bufferedPosition == previous.bufferedPosition));
     if (!stationary || _stationarySinceMillis == null) {
       _stationarySinceMillis = sample.sampledAtMillis;
+      _stationaryBuffer = sample.bufferedPosition;
       return false;
     }
 
-    final threshold = sample.processingState == ProcessingState.ready
-        ? _readyThresholdMillis
-        : _bufferingThresholdMillis;
+    // During an established stream, essentially no new decodable audio
+    // over the ready-stall window is enough to try a fresh rendition.
+    final threshold = waiting && !establishedMusic
+        ? _bufferingThresholdMillis
+        : _readyThresholdMillis;
     if (!_reported &&
-        _hasAdvanced &&
+        (_hasAdvanced || watchStartup || watchMusic) &&
         sample.sampledAtMillis - _stationarySinceMillis! >= threshold) {
       _reported = true;
       return true;

@@ -1,13 +1,17 @@
 import 'package:auto_route/auto_route.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/router.dart';
+import 'package:clipious/settings/models/db/settings.dart' show maxSubtitleSize;
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/settings/views/screens/settings.dart';
 import 'package:clipious/utils.dart';
 import 'package:settings_ui/settings_ui.dart';
 import '../components/playback_cache_settings.dart';
+import '../components/setting_stepper.dart';
+import '../components/video_preload_setting.dart';
 import 'video_left_hold.dart';
 
 @RoutePage()
@@ -56,6 +60,8 @@ class VideoPlayerSettingsScreen extends StatelessWidget {
                 title: Text(locals.autoplayVideoOnLoad),
                 description: Text(locals.autoplayVideoOnLoadDescription),
               ),
+              if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+                const VideoPreloadSetting(),
               SettingsTile.switchTile(
                 leading: const Icon(Icons.playlist_play),
                 initialValue: state.autoplayQueue,
@@ -121,18 +127,8 @@ class VideoPlayerSettingsScreen extends StatelessWidget {
                 leading: const Icon(Icons.fast_forward),
                 title: Text(locals.skipStep),
                 description: Text(locals.skipStepDescription),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                        onPressed: () => cubit.changeSkipStep(increase: false),
-                        icon: const Icon(Icons.remove)),
-                    Text(state.skipStep.floor().toString()),
-                    IconButton(
-                        onPressed: () => cubit.changeSkipStep(increase: true),
-                        icon: const Icon(Icons.add)),
-                  ],
-                ),
+                trailing: settingStepper(state.skipStep, skipSteps.first,
+                    skipSteps.last, cubit.changeSkipStep),
               ),
               SettingsTile.switchTile(
                 leading: const Icon(Icons.moving),
@@ -147,20 +143,8 @@ class VideoPlayerSettingsScreen extends StatelessWidget {
                 leading: const Icon(Icons.format_size),
                 title: Text(locals.subtitleFontSize),
                 description: Text(locals.subtitleFontSizeDescription),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                        onPressed: () =>
-                            cubit.changeSubtitleSize(increase: false),
-                        icon: const Icon(Icons.remove)),
-                    Text(state.subtitleSize.floor().toString()),
-                    IconButton(
-                        onPressed: () =>
-                            cubit.changeSubtitleSize(increase: true),
-                        icon: const Icon(Icons.add)),
-                  ],
-                ),
+                trailing: settingStepper(state.subtitleSize, 1, maxSubtitleSize,
+                    cubit.changeSubtitleSize),
               ),
               SettingsTile.switchTile(
                 leading: const Icon(Icons.format_paint),

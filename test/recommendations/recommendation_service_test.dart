@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:clipious/music/models/music_artist.dart';
 import 'package:clipious/music/models/music_track.dart';
 import 'package:clipious/offline_subscriptions/models/offline_subscription.dart';
 import 'package:clipious/recommendations/recommendation_service.dart';
@@ -22,11 +23,25 @@ const sample = Video(
     authorId: 'UCabcdefghijklmnopqrstuv',
     lengthSeconds: 200);
 
+class _CountedTrack extends MusicTrack {
+  _CountedTrack()
+      : super(videoId: 'abcdefghijk', title: 'Song', artists: ['Artist']);
+
+  int conversions = 0;
+
+  @override
+  Video toVideo() {
+    conversions++;
+    return super.toVideo();
+  }
+}
+
 class _RecommendationDatabase extends Fake implements IDbClient {
   _RecommendationDatabase(this.database, {this.failFirstWrite = false});
 
   final IDbClient database;
   final bool failFirstWrite;
+  Future<void> Function()? beforeSave;
   var filterReads = 0;
   var attempts = 0;
 
@@ -57,6 +72,7 @@ class _RecommendationDatabase extends Fake implements IDbClient {
     if (++attempts == 1 && failFirstWrite) {
       throw StateError('Temporary disk failure');
     }
+    if (beforeSave case final wait?) await wait();
     await database.saveSetting(setting);
   }
 }
@@ -115,6 +131,175 @@ void main() {
     await RecommendationService.flushPending();
     service.dispose();
     await database.close();
+  });
+
+  test(
+      'reuses validated interests only for the same stored snapshot and session',
+      () async {
+    const video = RecommendationDomain.video;
+    const music = RecommendationDomain.music;
+    final name = recommendationSettingName(video);
+    final original = const RecommendationSnapshot(
+        explicitInterests: ['Space'], blockedIds: {'abcdefghijk'}).encode();
+    await database.saveSetting(SettingsValue(name, original));
+    final interests = service.explicitInterests(video);
+    expect(interests, ['Space']);
+    expect(() => interests.clear(), throwsUnsupportedError);
+    expect(() => interests[0] = 'Edited', throwsUnsupportedError);
+    expect(service.eligibleVideos([sample]), isEmpty);
+    expect(service.explicitInterests(music), isEmpty);
+    expect(service.explicitInterests(video), same(interests));
+
+    await database.saveSetting(SettingsValue(name,
+        const RecommendationSnapshot(explicitInterests: ['Art']).encode()));
+    expect(service.explicitInterests(video), ['Art']);
+    expect(service.eligibleVideos([sample]), [sample]);
+    await database.saveSetting(SettingsValue(name, '{'));
+    expect(service.learningEnabled(video), isFalse);
+    expect(service.explicitInterests(video), isEmpty);
+    await database.saveSetting(SettingsValue(name, original));
+    final restored = service.explicitInterests(video);
+    RecommendationService.invalidateSession();
+    expect(service.explicitInterests(video), isNot(same(restored)));
+    await database.deleteSetting(name);
+    expect(service.learningEnabled(video), isTrue);
+    expect(service.eligibleVideos([sample]), [sample]);
+  });
+
+  test('editing the returned ignored list cannot change Music eligibility',
+      () async {
+    await database.saveSetting(SettingsValue(
+        recommendationSettingName(RecommendationDomain.music),
+        RecommendationSnapshot(
+            ignoredMusicSongs: [IgnoredMusicSong.of(sample, 1)]).encode()));
+    expect(service.ignoredMusicSongs, hasLength(1));
+    service.ignoredMusicSongs.clear();
+    expect(service.isMusicSongIgnored(sample), isTrue);
+    expect(service.ignoredMusicSongs, hasLength(1));
+  });
+
+  test('a creator block covers an incomplete copy of its exact recording',
+      () async {
+    const uploader = 'UCaaaaaaaaaaaaaaaaaaaaaa';
+    const track = MusicTrack(
+        videoId: 'bbbbbbbbbbb',
+        title: 'New Song',
+        artists: ['Neon Paper'],
+        uploaderChannelId: uploader);
+    const incomplete = MusicTrack(
+        videoId: 'bbbbbbbbbbb', title: 'New Song', artists: ['Neon Paper']);
+    const other = MusicTrack(
+        videoId: 'ccccccccccc', title: 'Other Song', artists: ['Neon Paper']);
+    const conflict = MusicTrack(
+        videoId: 'bbbbbbbbbbb',
+        title: 'New Song',
+        artists: ['Neon Paper'],
+        uploaderChannelId: 'UCbbbbbbbbbbbbbbbbbbbbbb');
+    final fallback = RecommendationService.forTesting(database,
+        bridge: (_) async => throw MissingPluginException());
+    addTearDown(fallback.dispose);
+    final undo = await fallback.dismissMusicRecommendation(
+        track, RecommendationFeedback.block);
+    expect(fallback.eligibleMusic([incomplete, other, conflict]),
+        [other, conflict]);
+    expect(await undo!(), isTrue);
+    expect(fallback.eligibleMusic([incomplete]), [incomplete]);
+
+    await fallback.dismissMusicRecommendation(
+        track, RecommendationFeedback.block);
+    await fallback.unblockCreator(
+        RecommendationDomain.music, 'uploader:$uploader');
+    expect(fallback.eligibleMusic([incomplete]), [incomplete]);
+  });
+
+  test(
+      'a blocked uploader is recovered from native history for the same recording',
+      () async {
+    const uploader = 'uploader:UCaaaaaaaaaaaaaaaaaaaaaa';
+    const song = MusicTrack(
+        videoId: 'bbbbbbbbbbb', title: 'New Song', artists: ['Neon Paper']);
+    const other = MusicTrack(
+        videoId: 'ccccccccccc', title: 'Other Song', artists: ['Neon Paper']);
+    await database.saveSetting(SettingsValue(
+      recommendationSettingName(RecommendationDomain.music),
+      const RecommendationSnapshot(state: {
+        'schemaVersion': 1,
+        'domain': 'music',
+        'blockedArtists': [uploader],
+        'trackMeta': {
+          'bbbbbbbbbbb': {
+            'artistKey': uploader,
+            'artist': 'Neon Paper',
+            'title': 'New Song',
+          },
+        },
+      }).encode(),
+    ));
+    expect(service.eligibleMusic([song, other]), [other]);
+    final ranked = await service.rankMusic([song, other]);
+    expect(ranked.items.map((item) => item.item), [other]);
+  });
+
+  test('ranking keeps performer identity and applies separate uploader blocks',
+      () async {
+    const music = RecommendationDomain.music;
+    const label = 'UCaaaaaaaaaaaaaaaaaaaaaa';
+    const firstArtist = 'UCbbbbbbbbbbbbbbbbbbbbbb';
+    const secondArtist = 'UCcccccccccccccccccccccc';
+    const releases = [
+      MusicTrack(
+          videoId: 'firstsong01',
+          title: 'First Song',
+          uploaderChannelId: label,
+          artistCredits: [MusicArtistCredit(name: 'First', id: firstArtist)]),
+      MusicTrack(
+          videoId: 'secondsong2',
+          title: 'Second Song',
+          uploaderChannelId: label,
+          artistCredits: [MusicArtistCredit(name: 'Second', id: secondArtist)]),
+      MusicTrack(
+          videoId: 'directsong3',
+          title: 'Direct Song',
+          uploaderChannelId: firstArtist,
+          artistCredits: [MusicArtistCredit(name: 'First', id: firstArtist)]),
+      MusicTrack(
+          videoId: 'historyonly',
+          title: 'History Song',
+          artistCredits: [MusicArtistCredit(name: 'Second', id: secondArtist)]),
+    ];
+    await service.rankMusic(releases);
+    final candidates = (calls.last['candidates'] as List).cast<Map>();
+    expect(candidates.map((candidate) => candidate['artistKey']), [
+      'artist:$firstArtist',
+      'artist:$secondArtist',
+      'artist:$firstArtist',
+      'artist:$secondArtist',
+    ]);
+    expect(candidates.map((candidate) => candidate['authorId']),
+        [label, label, firstArtist, '']);
+
+    await database.saveSetting(SettingsValue(
+        recommendationSettingName(music),
+        RecommendationSnapshot(blockedCreators: const {
+          'uploader:$label'
+        }, state: {
+          'schemaVersion': 1,
+          'domain': 'music',
+          'trackMeta': {
+            releases.last.videoId: {
+              'artistKey': 'artist:$secondArtist',
+              'uploaderKey': 'uploader:$label',
+            },
+          },
+        }).encode()));
+    expect(service.eligibleMusic(releases), [releases[2]]);
+    expect((await service.rankMusic(releases)).items.map((row) => row.item),
+        [releases[2]]);
+    await database.saveSetting(SettingsValue(
+        recommendationSettingName(music),
+        const RecommendationSnapshot(blockedCreators: {'artist:$firstArtist'})
+            .encode()));
+    expect(service.eligibleMusic(releases), [releases[1], releases.last]);
   });
 
   test('serial writes preserve concurrent events and deduplicate a session',
@@ -181,12 +366,249 @@ void main() {
     expect(candidates[2]['category'], isEmpty);
   });
 
+  test('Home rank receives subjects and only the admitted prefix', () async {
+    final related = sample.copyWith(videoId: 'related0001');
+    final hidden = sample.copyWith(videoId: 'hidden00000', filtered: true);
+    await service.rankVideos([
+      sample,
+      related,
+      hidden
+    ], discoverySubjects: {
+      sample.videoId: (query: 'spaceflight', relatedSeedId: null),
+      related.videoId: (query: null, relatedSeedId: 'oldvideo001'),
+      hidden.videoId: (query: 'hidden', relatedSeedId: null),
+    }, homePrefix: [
+      hidden,
+      related,
+      sample,
+    ]);
+    final request = calls.single;
+    final candidates = (request['candidates'] as List).cast<Map>();
+    expect(candidates, hasLength(2));
+    expect(candidates.last['searchSubject'], 'spaceflight');
+    expect(candidates.last.containsKey('relatedSubject'), isFalse);
+    expect(candidates.first['relatedSubject'], 'oldvideo001');
+    expect(request['homePrefixIds'], [related.videoId, sample.videoId]);
+    expect(jsonEncode(request['state']), isNot(contains('spaceflight')));
+  });
+
+  test('a long Home feed supplies its actual visible tail to new candidates',
+      () async {
+    final previous = [
+      for (var i = 0; i < 125; i++)
+        sample.copyWith(videoId: 'v${i.toString().padLeft(10, '0')}'),
+    ];
+    // The next retrieval batch only overlaps the start of this long feed.
+    await service
+        .rankVideos([...previous.take(80), sample], homePrefix: previous);
+    final request = calls.single;
+    final tail = previous.skip(115).map((v) => v.videoId).toList();
+    expect(request['homePrefixIds'], tail);
+    expect((request['candidates'] as List).map((v) => v['id']),
+        [...tail, sample.videoId]);
+  });
+
   test('known local subscriptions reach the native scoring input', () async {
     await database.addOfflineSubscription(OfflineSubscription(
         channelId: sample.authorId!, channelName: sample.author!));
     await service.rankVideos([sample]);
     expect(((calls.single['candidates'] as List).single as Map)['isSubscribed'],
         isTrue);
+  });
+
+  test(
+      'video interests are editable, durable, and isolated from learning events and Music',
+      () async {
+    const video = RecommendationDomain.video;
+    await Future.wait([
+      service.setInterests(RecommendationDomain.video,
+          explicitInterests: [' Deep   sky ', 'deep sky', 'Astronomy']),
+      service.setInterests(RecommendationDomain.video,
+          subscriptionInterests: ['Planetary science']),
+    ]);
+    final saved = snapshot(video);
+    expect(saved.explicitInterests, ['Deep sky', 'Astronomy']);
+    expect(saved.subscriptionInterests, ['Planetary science']);
+    expect(saved.eventIds, isEmpty);
+    expect(saved.state, isEmpty);
+    expect(service.videoInterestsRevision, 2);
+    expect(service.videoFeedbackRevision, 2);
+
+    await service.rankVideos([sample]);
+    expect(calls.last['explicitInterests'], saved.explicitInterests);
+    expect(calls.last['subscriptionInterests'], saved.subscriptionInterests);
+    await service.rankMusic(const []);
+    expect(calls.last.containsKey('explicitInterests'), isFalse);
+    expect(calls.last.containsKey('subscriptionInterests'), isFalse);
+
+    await service.setInterests(RecommendationDomain.video,
+        explicitInterests: ['Galaxies']);
+    await service
+        .setInterests(RecommendationDomain.video, subscriptionInterests: []);
+    expect(service.explicitInterests(RecommendationDomain.video), ['Galaxies']);
+    expect(service.subscriptionInterests(RecommendationDomain.video), isEmpty);
+    await service.rankVideos([sample]);
+    expect(calls.last['explicitInterests'], ['Galaxies']);
+    expect(calls.last.containsKey('subscriptionInterests'), isFalse);
+  });
+
+  test('paused video interests resume on consent and clear on reset', () async {
+    const video = RecommendationDomain.video;
+    await service.setLearningEnabled(video, false);
+    await service.setInterests(RecommendationDomain.video,
+        explicitInterests: ['Gardening'], subscriptionInterests: ['Plants']);
+    await service.rankVideos([sample]);
+    expect(calls.last.containsKey('explicitInterests'), isFalse);
+    expect(calls.last.containsKey('subscriptionInterests'), isFalse);
+    await service.setLearningEnabled(video, true);
+    await service.rankVideos([sample]);
+    expect(calls.last['explicitInterests'], ['Gardening']);
+    expect(calls.last['subscriptionInterests'], ['Plants']);
+    final token = service.generation(video);
+    await service.reset(video);
+    await expectLater(
+        service.setInterests(RecommendationDomain.video,
+            explicitInterests: ['Old'], expectedGeneration: token),
+        throwsStateError);
+    expect(service.explicitInterests(RecommendationDomain.video), isEmpty);
+    expect(service.subscriptionInterests(RecommendationDomain.video), isEmpty);
+  });
+
+  test('music interests are applied independently and survive a video reset',
+      () async {
+    const music = RecommendationDomain.music;
+    const video = RecommendationDomain.video;
+    await service.setInterests(music,
+        explicitInterests: ['Salsa'], subscriptionInterests: ['Son cubano']);
+    await service.setInterests(video, explicitInterests: ['Ballroom dancing']);
+    await service.rankMusic(const []);
+    expect(calls.last['explicitInterests'], ['Salsa']);
+    expect(calls.last['subscriptionInterests'], ['Son cubano']);
+    await service.rankVideos([sample]);
+    expect(calls.last['explicitInterests'], ['Ballroom dancing']);
+    expect(calls.last.containsKey('subscriptionInterests'), isFalse);
+    await service.reset(video);
+    expect(snapshot(music).explicitInterests, ['Salsa']);
+    await service.setLearningEnabled(music, false);
+    await service.rankMusic(const []);
+    expect(calls.last.containsKey('explicitInterests'), isFalse);
+    await service.setLearningEnabled(music, true);
+    await service.rankMusic(const []);
+    expect(calls.last['subscriptionInterests'], ['Son cubano']);
+    await service.reset(music);
+    expect(service.explicitInterests(music), isEmpty);
+    expect(service.subscriptionInterests(music), isEmpty);
+  });
+
+  test(
+      'superseded learning changes keep discovery blocked until the last write',
+      () async {
+    const video = RecommendationDomain.video;
+    const music = RecommendationDomain.music;
+    final observed = _RecommendationDatabase(database);
+    service.dispose();
+    service = RecommendationService.forTesting(observed,
+        bridge: (request) async => evaluate(request));
+    await service.setInterests(video, explicitInterests: ['Gardening']);
+    final oldGeneration = service.generation(video);
+    final pauseEntered = Completer<void>();
+    final releasePause = Completer<void>();
+    final resumeEntered = Completer<void>();
+    final releaseResume = Completer<void>();
+    observed.beforeSave = () {
+      if (!pauseEntered.isCompleted) {
+        pauseEntered.complete();
+        return releasePause.future;
+      }
+      resumeEntered.complete();
+      return releaseResume.future;
+    };
+
+    final pause = service.setLearningEnabled(video, false);
+    try {
+      await pauseEntered.future.timeout(const Duration(seconds: 5));
+      expect(service.generation(video), isNot(oldGeneration));
+      expect(service.canDiscoverInterests(video), isFalse);
+      expect(service.canDiscoverInterests(music), isTrue);
+      final resume = service.setLearningEnabled(video, true);
+      releasePause.complete();
+      await pause;
+      await resumeEntered.future.timeout(const Duration(seconds: 5));
+      expect(service.canDiscoverInterests(video), isFalse);
+      releaseResume.complete();
+      await resume;
+      expect(service.canDiscoverInterests(video), isTrue);
+      expect(service.explicitInterests(video), ['Gardening']);
+    } finally {
+      if (!releasePause.isCompleted) releasePause.complete();
+      if (!releaseResume.isCompleted) releaseResume.complete();
+    }
+  });
+
+  test('a failed learning write releases the temporary discovery block',
+      () async {
+    const video = RecommendationDomain.video;
+    final observed = _RecommendationDatabase(database, failFirstWrite: true);
+    service.dispose();
+    service = RecommendationService.forTesting(observed,
+        bridge: (request) async => evaluate(request));
+    final pause = service.setLearningEnabled(video, false);
+    expect(service.canDiscoverInterests(video), isFalse);
+    await expectLater(pause, throwsStateError);
+    expect(service.canDiscoverInterests(video), isTrue);
+  });
+
+  test(
+      'interest editing rejects stale profiles, competing saves, and oversized lists',
+      () async {
+    final revision = service.videoInterestsRevision;
+    await service.setInterests(RecommendationDomain.video,
+        explicitInterests: ['Crystals'], expectedInterestsRevision: revision);
+    await expectLater(
+        service.setInterests(RecommendationDomain.video,
+            explicitInterests: ['Stale'], expectedInterestsRevision: revision),
+        throwsStateError);
+    await expectLater(
+        service.setInterests(RecommendationDomain.video,
+            explicitInterests: List.generate(33, (n) => 'topic $n')),
+        throwsArgumentError);
+    await expectLater(
+        service.setInterests(RecommendationDomain.video,
+            subscriptionInterests: ['a' * 81]),
+        throwsArgumentError);
+    expect(service.explicitInterests(RecommendationDomain.video), ['Crystals']);
+    final person = await database.createProfile('Another viewer');
+    await database.useProfile(person.id);
+    await expectLater(
+        service.setInterests(RecommendationDomain.video,
+            explicitInterests: ['Old profile']),
+        throwsStateError);
+    expect(service.explicitInterests(RecommendationDomain.video), isEmpty);
+    expect(snapshot(RecommendationDomain.video).explicitInterests, isEmpty);
+  });
+
+  test('only the first eligible copy takes a slot before and after ranking',
+      () async {
+    final videos = [
+      sample.copyWith(filterHide: true),
+      sample,
+      sample.copyWith(title: 'Later copy'),
+      sample.copyWith(videoId: 'lmnopqrstuv')
+    ];
+    expect(service.eligibleVideos(videos, limit: 1), [sample]);
+    expect(service.eligibleVideos(videos, limit: 0), isEmpty);
+    final result = await service.rankVideos(videos);
+    expect(result.items.map((entry) => entry.item), [sample, videos.last]);
+  });
+
+  test('Music converts each candidate once per admission pass', () async {
+    final track = _CountedTrack();
+    expect(service.eligibleMusic([track]), [track]);
+    expect(track.conversions, 1);
+    track.conversions = 0;
+    final result = await service.rankMusic([track]);
+    expect(result.items.single.item, same(track));
+    expect(track.conversions, 2);
   });
 
   test('ranking rechecks filters before returning and reads once per pass',
@@ -561,6 +983,27 @@ void main() {
     expect(service.blockedCount(video), 0);
   });
 
+  test('channel blocks follow canonical URLs when an ID is missing', () async {
+    await service.feedback(
+        sample, RecommendationDomain.video, RecommendationFeedback.block);
+    final related = sample.copyWith(
+        videoId: 'zyxwvutsrqp',
+        authorId: null,
+        authorUrl: '/channel/${sample.authorId}');
+    final unrelated = related.copyWith(
+        videoId: 'abcdefghij2',
+        authorUrl: 'https://other.example/channel/${sample.authorId}');
+    final entries = [related, unrelated];
+    expect(service.eligibleVideos(entries), [unrelated]);
+    expect(
+        service.eligibleWatchQueue(sample.copyWith(recommendedVideos: entries)),
+        [unrelated]);
+    expect((await service.rankVideos(entries)).items.single.item, unrelated);
+    await service.feedback(
+        sample, RecommendationDomain.video, RecommendationFeedback.unblock);
+    expect(service.eligibleVideos(entries), entries);
+  });
+
   test('blocked creator applies to other videos and supports unblock',
       () async {
     await service.feedback(
@@ -724,6 +1167,52 @@ void main() {
     await service.recordSearch('a public topic', RecommendationDomain.video);
     expect(((calls.single['events']! as List).single as Map)['query'],
         'a public topic');
+  });
+
+  test(
+      'Music search consent excludes learned searches and clear preserves other signals',
+      () async {
+    const domain = RecommendationDomain.music;
+    const song = MusicTrack(videoId: 'abcdefghijk', title: 'Song');
+    final name = recommendationSettingName(domain);
+    const saves = {
+      'abcdefghijk': {'artistKey': 'artist', 'at': 200},
+    };
+    final searches = {
+      'a' * 64: [100, 200]
+    };
+    await database.saveSetting(SettingsValue(
+        name,
+        RecommendationSnapshot(state: {
+          'domain': 'music',
+          'schemaVersion': 1,
+          'savedTracks': saves,
+          musicSearchEvidenceField: searches,
+        }).encode()));
+
+    // The separate visible Music Recents feature is off in this profile.
+    await service.recordSearch('another artist', domain);
+    expect((calls.single['events'] as List).single,
+        containsPair('type', 'search'));
+    await service.rankMusic([song]);
+    expect(
+        calls.last['state'], containsPair(musicSearchEvidenceField, searches));
+
+    await database
+        .saveSetting(SettingsValue(useSearchHistorySettingName, 'false'));
+    await service.recordSearch('private Music query', domain);
+    expect(calls, hasLength(2));
+    await service.rankMusic([song]);
+    expect(calls.last['state'], isNot(contains(musicSearchEvidenceField)));
+    expect(calls.last['state'], containsPair('savedTracks', saves));
+
+    await service.clearMusicSearchEvidence();
+    await database
+        .saveSetting(SettingsValue(useSearchHistorySettingName, 'true'));
+    expect(snapshot(domain).state, isNot(contains(musicSearchEvidenceField)));
+    expect(snapshot(domain).state, containsPair('savedTracks', saves));
+    await service.reset(domain);
+    expect(snapshot(domain).state, isEmpty);
   });
 
   test(

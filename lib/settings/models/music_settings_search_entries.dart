@@ -161,6 +161,22 @@ List<SettingsSearchEntry> musicSettingsSearchEntries(
           locals.musicPreserveAlbumTransitions,
           description: locals.musicPreserveAlbumTransitionsHelp),
     ],
+    setting(playback, 'music-manual-ready-crossfade-setting',
+        locals.musicManualReadyCrossfade,
+        description: locals.musicManualReadyCrossfadeHelp,
+        keywords: [
+          locals.musicTransitionSetting,
+          locals.musicTransitionCrossfade,
+          locals.settingsSearchManualCrossfadeKeywords
+        ]),
+    setting(playback, 'music-manual-loading-crossfade-setting',
+        locals.musicManualLoadingCrossfade,
+        description: locals.musicManualLoadingCrossfadeHelp,
+        keywords: [
+          locals.musicTransitionSetting,
+          locals.musicTransitionCrossfade,
+          locals.settingsSearchManualCrossfadeKeywords
+        ]),
     setting(
         queue, 'music-song-tap-queue-setting', locals.musicSongTapQueueSetting,
         description: locals.musicSongTapDeviceScopeHelp,
@@ -172,6 +188,9 @@ List<SettingsSearchEntry> musicSettingsSearchEntries(
           locals.musicCollectionDetailSongTapInherit,
           ...songTapOptions
         ]),
+    setting(
+        queue, 'music-similar-radio-setting', locals.musicSimilarRadioSetting,
+        description: locals.musicSimilarRadioHelp),
     setting(queue, 'music-retain-shuffle-on-song-tap-setting',
         locals.musicRetainShuffleOnSongTap,
         description: locals.musicRetainShuffleOnSongTapHelp),
@@ -185,6 +204,22 @@ List<SettingsSearchEntry> musicSettingsSearchEntries(
     setting(
         queue, 'music-queue-prefetch-setting', locals.musicQueuePrefetchSetting,
         description: locals.musicQueuePrefetchHelp),
+    setting(
+        queue, 'music-browse-preload-setting', locals.musicBrowsePreloadSetting,
+        description: locals.musicBrowsePreloadHelp),
+    setting(queue, 'music-browse-openings-preload-setting',
+        locals.musicBrowseOpeningsPreloadSetting,
+        description: locals.musicBrowseOpeningsPreloadHelp),
+    if (android)
+      setting(queue, 'music-browse-companion-openings-preload-setting',
+          locals.musicBrowseCompanionOpeningsPreloadSetting,
+          description: locals.musicBrowseCompanionOpeningsPreloadHelp,
+          keywords: [locals.mediaCompanionHosts]),
+    if (android)
+      setting(queue, 'music-paused-preload-setting',
+          locals.preloadPausedMusicSetting,
+          description: locals.preloadPausedMusicHelp,
+          keywords: [locals.preloadPausedMusicPrerequisites]),
     setting(queue, 'music-remember-queue-after-restart-setting',
         locals.musicRememberQueueAfterRestartSetting,
         description: locals.musicRememberQueueAfterRestartHelp,

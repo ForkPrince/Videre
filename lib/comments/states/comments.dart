@@ -6,14 +6,19 @@ import 'package:clipious/comments/models/video_comments.dart';
 import '../../globals.dart';
 import '../../settings/models/errors/invidious_service_error.dart';
 import '../../videos/models/watch_video_selection.dart';
+import '../services/watch_comment_pages.dart';
 
 part 'comments.freezed.dart';
 
 class CommentsCubit extends Cubit<CommentsState> {
-  bool _loading = false;
+  Future<VideoComments>? _pending;
 
-  CommentsCubit(super.initialState, {bool loadInitial = true}) {
-    if (loadInitial) onReady();
+  CommentsCubit(CommentsState initialState,
+      {bool loadInitial = true, Future<VideoComments>? initialRequest})
+      : super(loadInitial
+            ? initialState
+            : _withPage(initialState, initialState.comments)) {
+    if (loadInitial) _load(initialRequest);
   }
 
   factory CommentsCubit.forVideo(
@@ -22,6 +27,7 @@ class CommentsCubit extends Cubit<CommentsState> {
     String? source,
     String? sortBy,
     VideoComments? initialPage,
+    CommentsCubit? topPreview,
   }) {
     final initial = CommentsState.init(
       video: video,
@@ -29,6 +35,21 @@ class CommentsCubit extends Cubit<CommentsState> {
       source: source,
       sortBy: sortBy,
     );
+    Future<VideoComments>? initialRequest;
+    if (topPreview != null &&
+        !topPreview.isClosed &&
+        continuation == null &&
+        sortBy == 'top' &&
+        topPreview.state.sortBy == sortBy &&
+        topPreview.state.source == source &&
+        sourceKey(topPreview.state.video) == sourceKey(video)) {
+      final preview = topPreview.state;
+      if (!preview.loadingComments && preview.error.isEmpty) {
+        initialPage = preview.comments;
+      } else if (preview.continuation == null) {
+        initialRequest = topPreview._pending;
+      }
+    }
     return CommentsCubit(
       initialPage == null
           ? initial
@@ -38,23 +59,25 @@ class CommentsCubit extends Cubit<CommentsState> {
               loadingComments: false,
             ),
       loadInitial: initialPage == null,
+      initialRequest: initialRequest,
     );
   }
 
-  static (String, WatchVideoAccount?, WatchVideoAccount?, Object?) sourceKey(
-      Video video) {
+  static (String, WatchVideoAccount?, WatchVideoAccount?, String?, Object?)
+      sourceKey(Video video) {
     final route = video.playbackConnection ?? video.backendPlayback;
-    final source = route == null
+    final server = route == null
         ? null
-        : WatchVideoAccount.fromServer(
-            route.server.profileId == route.preferredServer.profileId
-                ? route.server
-                : route.preferredServer);
-    return (video.videoId, video.watchSource, source, video.playbackSourceId);
-  }
-
-  void onReady() {
-    getComments();
+        : route.server.profileId == route.preferredServer.profileId
+            ? route.server
+            : route.preferredServer;
+    return (
+      video.videoId,
+      video.watchSource,
+      server == null ? null : WatchVideoAccount.fromServer(server),
+      server == null ? null : WatchCommentPages.connectionKey(server),
+      video.playbackSourceId,
+    );
   }
 
   Future<void> loadMore() async {
@@ -64,42 +87,69 @@ class CommentsCubit extends Cubit<CommentsState> {
   /// Keep the preview's Top page in step with its separately mounted panel.
   void retainTopPage(VideoComments page) {
     if (isClosed || page.videoId != state.video.videoId) return;
-    emit(state.copyWith(
-        comments: page,
-        continuation: page.continuation,
-        loadingComments: false,
-        error: ''));
+    emit(_withPage(state, page));
   }
 
-  Future<void> getComments() async {
-    if (_loading || isClosed) return;
-    _loading = true;
+  static CommentsState _withPage(CommentsState state, VideoComments page,
+      {VideoComments? previous, String? requestedContinuation}) {
+    // Only successfully loaded pages consume their cursor. Carry the history
+    // with the rows when the Watch panel is closed and opened again.
+    final consumed = {
+      ...?previous?.consumedContinuations,
+      ...page.consumedContinuations,
+      if (requestedContinuation != null) requestedContinuation,
+    };
+    final next = page.continuation;
+    final continuation =
+        next == null || next.trim().isEmpty || consumed.contains(next)
+            ? null
+            : next;
+    final ids =
+        previous?.comments.map((row) => row.commentId).toSet() ?? <String>{};
+    return state.copyWith(
+        comments: VideoComments(
+            page.commentCount ?? previous?.commentCount,
+            state.video.videoId,
+            continuation,
+            [
+              ...?previous?.comments,
+              for (final row in page.comments)
+                if (row.commentId.trim().isEmpty || ids.add(row.commentId)) row,
+            ],
+            consumedContinuations: consumed),
+        loadingComments: false,
+        error: '',
+        continuation: continuation);
+  }
+
+  Future<void> getComments() => _load(null);
+
+  Future<void> _load(Future<VideoComments>? initialRequest) async {
+    if (_pending != null || isClosed) return;
     final previous = state;
     emit(state.copyWith(error: '', loadingComments: true));
 
     try {
       final video = previous.video;
       final route = video.playbackConnection ?? video.backendPlayback;
-      final comments = route != null || video.watchSource != null
-          ? await service.getPlaybackComments(video,
-              continuation: previous.continuation,
-              sortBy: previous.sortBy,
-              source: previous.source)
-          : await service.getComments(video.videoId,
-              continuation: previous.continuation,
-              sortBy: previous.sortBy,
-              source: previous.source);
+      final request = initialRequest ??
+          (route != null || video.watchSource != null
+              ? service.getPlaybackComments(video,
+                  continuation: previous.continuation,
+                  sortBy: previous.sortBy,
+                  source: previous.source)
+              : service.getComments(video.videoId,
+                  continuation: previous.continuation,
+                  sortBy: previous.sortBy,
+                  source: previous.source));
+      _pending = request;
+      final comments = await request;
       // Opening the panel before the preview finished may already have
       // supplied a newer page to this cubit.
       if (isClosed || !state.loadingComments) return;
-      emit(state.copyWith(
-          comments: VideoComments(
-              comments.commentCount ?? previous.comments.commentCount,
-              previous.video.videoId,
-              comments.continuation,
-              [...previous.comments.comments, ...comments.comments]),
-          loadingComments: false,
-          continuation: comments.continuation));
+      emit(_withPage(state, comments,
+          previous: previous.comments,
+          requestedContinuation: previous.continuation));
     } catch (err) {
       if (!isClosed && state.loadingComments) {
         // Leave the current page and continuation available for retry.
@@ -109,7 +159,7 @@ class CommentsCubit extends Cubit<CommentsState> {
                 err is InvidiousServiceError ? err.message : err.toString()));
       }
     } finally {
-      _loading = false;
+      _pending = null;
     }
   }
 }

@@ -85,42 +85,53 @@ Future<T?> _notificationAction<T>(Future<T> Function() action) async {
   }
 }
 
-Future<void> initializeNotifications(AppLocalizations locals) async {
-  var defaultIcon = 'resource://drawable/app_icon';
-  final initialized = await _notificationAction(() => AwesomeNotifications()
-      .initialize(
-          defaultIcon,
-          NotificationTypes
-              .values
-              .map((e) => NotificationChannel(
-                  icon: defaultIcon,
-                  channelKey: e.id,
-                  channelName:
-                      e ==
-                              NotificationTypes.musicDownloads
-                          ? locals.downloadNotificationChannel
-                          : e.name,
-                  channelDescription:
-                      e == NotificationTypes.musicDownloads
-                          ? locals.downloadNotificationChannelDescription
-                          : e.description,
-                  playSound: e.playSound,
-                  enableVibration: e.playSound,
-                  onlyAlertOnce:
-                      e == NotificationTypes.musicDownloads ? true : null,
-                  defaultPrivacy: e == NotificationTypes.musicDownloads
-                      ? NotificationPrivacy.Private
-                      : null,
-                  importance: e.importance))
-              .toList(),
-          debug: kDebugMode));
-  if (initialized != true) return;
+final _notificationChannelsReady = ValueNotifier(false);
+ValueListenable<bool> get notificationChannelsReady =>
+    _notificationChannelsReady;
+Future<void>? _notificationInitialization;
 
-  await _notificationAction(() => AwesomeNotifications()
-          .getInitialNotificationAction(removeFromActionEvents: false)
-          .then((value) {
-        log.info('recieved notification ${value?.channelKey}');
-      }));
+Future<void> initializeNotifications(AppLocalizations locals) async {
+  if (_notificationChannelsReady.value) return;
+  await (_notificationInitialization ??=
+      _initializeNotificationChannels(locals).whenComplete(() {
+    _notificationInitialization = null;
+  }));
+}
+
+Future<void> _initializeNotificationChannels(AppLocalizations locals) async {
+  const defaultIcon = 'resource://drawable/app_icon';
+  try {
+    final initialized = await AwesomeNotifications().initialize(
+        defaultIcon,
+        NotificationTypes.values
+            .map((e) => NotificationChannel(
+                icon: defaultIcon,
+                channelKey: e.id,
+                channelName: e == NotificationTypes.musicDownloads
+                    ? locals.downloadNotificationChannel
+                    : e.name,
+                channelDescription: e == NotificationTypes.musicDownloads
+                    ? locals.downloadNotificationChannelDescription
+                    : e.description,
+                playSound: e.playSound,
+                enableVibration: e.playSound,
+                onlyAlertOnce:
+                    e == NotificationTypes.musicDownloads ? true : null,
+                defaultPrivacy: e == NotificationTypes.musicDownloads
+                    ? NotificationPrivacy.Private
+                    : null,
+                importance: e.importance))
+            .toList(),
+        debug: kDebugMode);
+    if (initialized) {
+      _notificationChannelsReady.value = true;
+    } else {
+      log.warning('Notification channels are unavailable');
+    }
+  } catch (error) {
+    log.warning(
+        'Could not initialize notification channels (${error.runtimeType})');
+  }
 }
 
 class MusicPlaylistSaveNotification {

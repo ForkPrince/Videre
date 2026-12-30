@@ -7,12 +7,24 @@ import '../../../main.dart' show isTv;
 import '../../../network/nerdvpn_access.dart';
 import '../../../router.dart';
 import '../../../settings/models/db/server.dart';
+import '../../../settings/views/screens/add_server.dart';
 import '../../../settings/views/screens/network_proxy.dart';
+import '../../../utils.dart' show wrapPlayerDialog;
 import '../../models/backend_recovery.dart';
 import '../../models/media_event.dart';
 import '../../models/playback_recovery.dart';
 import '../../models/recording_playback_failure.dart';
 import 'backend_retry_notice.dart';
+import 'instance_web_player.dart';
+
+void revealFocusedRetry(bool focused) {
+  if (!focused) return;
+  final button = FocusManager.instance.primaryFocus?.context;
+  if (button != null && button.mounted) {
+    Scrollable.ensureVisible(button,
+        alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd);
+  }
+}
 
 String backendRecoveryFailureText(
         AppLocalizations locals, BackendRecovery recovery) =>
@@ -25,6 +37,9 @@ String playbackFailureText(
     {BackendRecovery? recovery,
     RecordingPlaybackFailure? failure,
     bool music = false}) {
+  if (reason == PlaybackFailureReason.networkOffline) {
+    return locals.playbackNetworkOffline;
+  }
   if (reason == PlaybackFailureReason.nadekoMediaRefused &&
       failure?.stage != RecordingFailureStage.metadata) {
     return locals.playbackNadekoMediaRefusal;
@@ -45,6 +60,12 @@ String playbackFailureText(
   return music ? locals.musicPlaybackError : locals.couldntLoadVideo;
 }
 
+List<Widget> recordingFailureActions(RecordingPlaybackFailure failure) => [
+      RecordingFailureDetailsButton(failure: failure),
+      RecordingMediaHostButton(failure: failure),
+      RecordingConnectionActionButton(failure: failure),
+    ];
+
 class RecordingFailureDetailsButton extends StatelessWidget {
   final RecordingPlaybackFailure failure;
   final bool compact;
@@ -62,7 +83,8 @@ class RecordingFailureDetailsButton extends StatelessWidget {
     void showDetails() {
       showDialog<void>(
         context: context,
-        builder: (context) => AlertDialog(
+        builder: (context) => wrapPlayerDialog(AlertDialog(
+          scrollable: true,
           title: Text(locals.playbackFailureDetails),
           content: Text(
               recordingFailureDetails(locals, failure.error, failure.stage)),
@@ -73,7 +95,7 @@ class RecordingFailureDetailsButton extends StatelessWidget {
                 child:
                     Text(MaterialLocalizations.of(context).closeButtonLabel)),
           ],
-        ),
+        )),
       );
     }
 
@@ -89,6 +111,23 @@ class RecordingFailureDetailsButton extends StatelessWidget {
   }
 }
 
+class RecordingConnectionHelpButton extends StatelessWidget {
+  final RecordingPlaybackFailure? failure;
+  final Server? fallback;
+
+  const RecordingConnectionHelpButton({super.key, this.failure, this.fallback});
+
+  @override
+  Widget build(BuildContext context) => TextButton.icon(
+        onPressed: () => AddServerScreen.showConnectionHelp(context,
+            failedInstance: failure?.instance ?? fallback,
+            videoId:
+                failure?.instance == null ? null : failure?.webPlayerVideoId),
+        icon: const Icon(Icons.wifi_find),
+        label: Text(AppLocalizations.of(context)!.connectionHelp),
+      );
+}
+
 class RecordingMediaHostButton extends StatelessWidget {
   final RecordingPlaybackFailure failure;
 
@@ -102,7 +141,8 @@ class RecordingMediaHostButton extends StatelessWidget {
     }
     final locals = AppLocalizations.of(context)!;
     return _recordingAccountAction(
-        context, failure.instance, locals.mediaCompanionHosts);
+        context, failure.instance, locals.mediaCompanionHosts,
+        showMediaHostsFirst: true);
   }
 }
 
@@ -125,16 +165,19 @@ class RecordingConnectionActionButton extends StatelessWidget {
         child: Text(locals.networkProxy),
       );
     }
-    return recordingRequiresSignIn(failure.error, failure.stage)
-        ? _recordingAccountAction(context, failure.instance, locals.logIn,
-            fallback: fallback)
-        : fallback;
+    if (recordingRequiresSignIn(failure.error, failure.stage)) {
+      return _recordingAccountAction(context, failure.instance, locals.logIn,
+          fallback: fallback);
+    }
+    if (failure.webPlayerVideoId == null) return fallback;
+    return InstanceWebPlayerButton(key: ObjectKey(failure), failure: failure);
   }
 }
 
 Widget _recordingAccountAction(
     BuildContext context, Server? route, String label,
-    {Widget fallback = const SizedBox.shrink()}) {
+    {Widget fallback = const SizedBox.shrink(),
+    bool showMediaHostsFirst = false}) {
   final router = StackRouterScope.of(context)?.controller;
   if (route == null || router == null || route.profileId != db.profileId) {
     return fallback;
@@ -147,9 +190,11 @@ Widget _recordingAccountAction(
           account.profileId != route.profileId ||
           account.url != route.url) return;
       if (isTv) {
-        router.push(TvManageSingleServerRoute(server: account));
+        router.push(TvManageSingleServerRoute(
+            server: account, showMediaHostsFirst: showMediaHostsFirst));
       } else {
-        router.push(ManageSingleServerRoute(server: account));
+        router.push(ManageSingleServerRoute(
+            server: account, showMediaHostsFirst: showMediaHostsFirst));
       }
     },
     child: Text(label),

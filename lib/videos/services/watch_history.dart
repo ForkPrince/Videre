@@ -4,7 +4,10 @@ import 'dart:math';
 
 import 'package:sembast/sembast.dart';
 
+import '../../playback_sync/checkpoint.dart';
+import '../../playback_sync/playback_sync.dart';
 import '../../player/models/playback_session.dart';
+import '../../player/models/playback_session_persistence.dart';
 import '../../player/models/playback_queue.dart';
 import '../../playlists/services/playlist_progress.dart';
 import '../../network/gateway_session_bridge.dart';
@@ -36,11 +39,12 @@ class WatchStatus {
           completed: json['completed'] == true,
           revision: (json['revision'] as num?)?.toInt() ?? 0);
 
-  bool isWatched(double progress, bool serverHistory) =>
+  /// Only a video without a local decision needs server history.
+  bool? watchedLocally(double progress) =>
       manualWatched ??
       (localPlayback || progress > 0
           ? completed || progress >= watchedProgressThreshold
-          : serverHistory);
+          : null);
 
   Map<String, dynamic> toJson() => {
         'manualWatched': manualWatched,
@@ -94,19 +98,32 @@ class WatchRepository {
   WatchStatus status(String videoId) =>
       WatchStatus.fromJson(states.record(videoId).getSync(database.db));
 
-  Set<String> serverWatchedIds() => {
-        for (final row in memberships.findSync(database.db))
-          if (row.value['videoId'] case final String id) id,
-      };
+  // Local position changes update cards without changing server membership.
+  static final _remote = Expando<({(Object, int) scope, Set<String> ids})>();
 
-  bool isWatched(String videoId, {Set<String>? serverWatchedIds}) {
-    final remote = serverWatchedIds?.contains(videoId) ??
-        memberships.findFirstSync(database.db,
-                finder: Finder(filter: Filter.equals('videoId', videoId))) !=
-            null;
-    return status(videoId)
-        .isWatched(database.getVideoProgress(videoId), remote);
+  Set<String> get _serverWatchedIds {
+    final db = database.db;
+    final owner = PlaybackSessionPersistence.forProfile(db, database.profileId);
+    final scope = (owner, owner.resetRevision);
+    final cached = _remote[db];
+    if (cached != null && cached.scope == scope) return cached.ids;
+    final ids = {
+      for (final row in memberships.findSync(db))
+        if (row.value['videoId'] case final String id) id,
+    };
+    _remote[db] = (scope: scope, ids: ids);
+    return ids;
   }
+
+  void _membershipsChanged() {
+    _remote[database.db] = null;
+    playbackHistoryRevision.value++;
+  }
+
+  bool isWatched(String videoId, {double? progress}) =>
+      status(videoId)
+          .watchedLocally(progress ?? database.getVideoProgress(videoId)) ??
+      _serverWatchedIds.contains(videoId);
 
   bool acceptsPlayback(String videoId, int revision) =>
       status(videoId).revision == revision;
@@ -181,6 +198,8 @@ class WatchRepository {
                   revision: old.revision + (watched ? 0 : 1))
               .toJson());
       if (!watched) {
+        await PlaybackSync.forDatabase(database)
+            ?.resetWatch(txn, videoId: videoId);
         await database.progressStore
             .record(videoId)
             .put(txn, Progress.named(progress: 0, videoId: videoId).toJson());
@@ -218,6 +237,25 @@ class WatchRepository {
     playbackHistoryRevision.value++;
   }
 
+  Future<void> syncCheckpoint(
+      String videoId, int revision, int positionMs, int durationMs,
+      {bool completed = false}) async {
+    final sync = PlaybackSync.forDatabase(database);
+    if (sync == null || !sync.enabled) return;
+    final saved = await database.db.transaction((txn) async {
+      await database.ensureProfileExists(txn);
+      final current =
+          WatchStatus.fromJson(await states.record(videoId).get(txn));
+      if (current.revision != revision) return false;
+      return sync.recordInTransaction(txn, 'watch:$videoId',
+          positionMs: positionMs,
+          durationMs: durationMs,
+          intent:
+              completed ? PlaybackIntent.completed : PlaybackIntent.position);
+    });
+    if (saved) sync.schedule();
+  }
+
   /// The revision rejects late events after a manual change or another session.
   Future<bool> recordPlayback(String videoId, double progress, int revision,
       {Server? account, int? positionSeconds, int? durationSeconds}) async {
@@ -225,7 +263,9 @@ class WatchRepository {
       await database.ensureProfileExists(txn);
       final record = states.record(videoId);
       final old = WatchStatus.fromJson(await record.get(txn));
-      if (old.revision != revision) return (accepted: false, changed: false);
+      if (old.revision != revision) {
+        return (accepted: false, changed: false, positionOnly: false);
+      }
       final completed = old.completed || progress >= watchedProgressThreshold;
       final progressRecord = database.progressStore.record(videoId);
       final previous = await progressRecord.get(txn);
@@ -235,14 +275,16 @@ class WatchRepository {
           positionSeconds: positionSeconds,
           durationSeconds: durationSeconds);
       await progressRecord.put(txn, current.toJson());
-      await record.put(
-          txn,
-          WatchStatus(
-                  manualWatched: old.manualWatched,
-                  localPlayback: true,
-                  completed: completed,
-                  revision: old.revision)
-              .toJson());
+      if (!old.localPlayback || old.completed != completed) {
+        await record.put(
+            txn,
+            WatchStatus(
+              manualWatched: old.manualWatched,
+              localPlayback: true,
+              completed: completed,
+              revision: old.revision,
+            ).toJson());
+      }
       if (progress > 0.1 &&
           account != null &&
           account.profileId == database.profileId &&
@@ -253,16 +295,33 @@ class WatchRepository {
           await _enqueue(txn, account.accountId, videoId, true);
         }
       }
+      final prior = previous == null ? null : Progress.fromJson(previous);
       return (
         accepted: true,
         changed: old.completed != completed ||
-            progressDisplayChanged(
-                previous == null ? null : Progress.fromJson(previous), current)
+            progressDisplayChanged(prior, current),
+        positionOnly: old.localPlayback &&
+            old.completed == completed &&
+            prior != null &&
+            prior.progress > 0 &&
+            progress > 0 &&
+            prior.isPartial == current.isPartial,
       );
     });
-    if (result.changed) playbackHistoryRevision.value++;
+    if (result.changed) {
+      if (result.positionOnly) {
+        playbackHistoryRevision.positionChanged(videoId);
+      } else {
+        playbackHistoryRevision.value++;
+      }
+    }
     return result.accepted;
   }
+
+  bool hasPending(String accountId) =>
+      outbox.findFirstSync(database.db,
+          finder: Finder(filter: Filter.equals('accountId', accountId))) !=
+      null;
 
   List<PendingWatchChange> pending(String accountId) => outbox
       .findSync(database.db,
@@ -288,7 +347,7 @@ class WatchRepository {
       }
       await record.delete(txn);
     });
-    playbackHistoryRevision.value++;
+    _membershipsChanged();
   }
 
   Future<void> mergeRemote(String accountId, Set<String> ids,
@@ -315,7 +374,7 @@ class WatchRepository {
             .put(txn, {'accountId': accountId, 'videoId': id});
       }
     });
-    playbackHistoryRevision.value++;
+    _membershipsChanged();
   }
 
   Future<int> historyEditRevision() => database.db.transaction((txn) async {
@@ -344,24 +403,28 @@ class WatchRepository {
       if (await outbox.findFirst(txn,
               finder: Finder(filter: Filter.equals('accountId', accountId))) ==
           null) {
-        await syncState
-            .record('account:$accountId')
-            .put(txn, {'state': 'synced', 'attempts': 0});
+        final record = syncState.record('account:$accountId');
+        // A single DELETE says nothing about a previously interrupted pull.
+        // Retain its retry deadline until a later pull reconciles the account.
+        if (videoId == null || (await record.get(txn))?['needsPull'] != true) {
+          await record.put(txn, {'state': 'synced', 'attempts': 0});
+        }
       }
     });
-    playbackHistoryRevision.value++;
+    _membershipsChanged();
   }
 
   Map<String, dynamic>? syncStatus(String accountId) =>
       syncState.record('account:$accountId').getSync(database.db);
 
   Future<void> setSyncStatus(String accountId, String state,
-      {DateTime? retryAt, int attempts = 0}) async {
+      {DateTime? retryAt, int attempts = 0, bool needsPull = false}) async {
     await database.db.transaction((txn) async {
       await database.ensureProfileExists(txn);
       await syncState.record('account:$accountId').put(txn, {
         'state': state,
         'attempts': attempts,
+        if (needsPull) 'needsPull': true,
         if (retryAt != null) 'retryAt': retryAt.millisecondsSinceEpoch,
       });
     });
@@ -386,7 +449,7 @@ class WatchHistorySync {
   final Future<bool> Function(Server account) accountIsCurrent;
   final DateTime Function() now;
   final Duration requestTimeout;
-  final Map<String, Future<void>> _running = {};
+  final Map<String, ({Future<void> future, bool pulls})> _running = {};
   final Map<String, Server> _queuedFlushes = {};
   final Map<String, Future<void>> _historyEdits = {};
   final Map<String, Set<Future<void>>> _pendingWrites = {};
@@ -412,18 +475,20 @@ class WatchHistorySync {
           .then((_) => run(account, force: force, pull: pull));
     }
     final running = _running[account.accountId];
-    if (running != null && force) {
-      // Sign-in may finish while an older credential generation is in flight.
-      return running.then((_) => run(account, force: true, pull: pull));
+    if (running != null && (force || (pull && !running.pulls))) {
+      // A pull cannot share a write-only run. Several waiting pulls can share
+      // the same subsequent request after the current write completes.
+      return running.future.then((_) => run(account, force: force, pull: pull));
     }
     if (running != null) {
-      if (repository.pending(account.accountId).isNotEmpty) {
+      if (repository.hasPending(account.accountId)) {
         _queuedFlushes[account.accountId] = account;
       }
-      return running;
+      return running.future;
     }
-    return _running.putIfAbsent(account.accountId,
-        () => _runWithQueuedFlushes(account, force: force, pull: pull));
+    final future = _runWithQueuedFlushes(account, force: force, pull: pull);
+    _running[account.accountId] = (future: future, pulls: pull);
+    return future;
   }
 
   Future<bool> _accountIsCurrent(Server account) async {
@@ -451,7 +516,7 @@ class WatchHistorySync {
       {String? videoId, required Future<void> Function() deleteRemote}) {
     final id = account.accountId;
     final precedingEdit = _historyEdits[id];
-    final running = _running[id];
+    final running = _running[id]?.future;
     final revision = repository.historyEditRevision();
     var succeeded = false;
     late final Future<void> operation;
@@ -474,7 +539,7 @@ class WatchHistorySync {
         _historyEdits.remove(id);
         if (succeeded &&
             repository.database.isProfileAvailable &&
-            repository.pending(id).isNotEmpty) {
+            repository.hasPending(id)) {
           unawaited(_settled(run(account, pull: false)));
         }
       }
@@ -548,6 +613,7 @@ class WatchHistorySync {
       return 0;
     }
     var sent = 0;
+    var needsPull = pull || status?['needsPull'] == true;
     try {
       // A previous timeout can leave HTTP work running. A newer outbox choice
       // must wait until that request settles, even during a forced retry.
@@ -567,20 +633,28 @@ class WatchHistorySync {
         const size = 200;
         final ids = <String>{};
         var complete = false;
+        var overlap = false;
         try {
           for (var page = 1; page <= 10; page++) {
             if (_historyEdits.containsKey(account.accountId)) return sent;
             if (!await _accountIsCurrent(account)) return sent;
-            final values = await readPage(account, page, size)
-                .timeout(const Duration(seconds: 15));
+            final values =
+                await readPage(account, page, size).timeout(requestTimeout);
+            final count = ids.length;
+            // New watches can shift offset-based pages during the pull. An
+            // overlap means absence in this scan cannot establish deletion.
+            overlap |= values.any(ids.contains);
             ids.addAll(values);
             if (values.length < size) {
-              complete = true;
+              complete = !overlap;
               break;
             }
+            if (ids.length == count) break;
           }
         } catch (_) {
-          if (ids.isNotEmpty && await _accountIsCurrent(account)) {
+          if (ids.isNotEmpty &&
+              !_historyEdits.containsKey(account.accountId) &&
+              await _accountIsCurrent(account)) {
             await repository.mergeRemote(account.accountId, ids,
                 complete: false);
           }
@@ -592,9 +666,12 @@ class WatchHistorySync {
         }
         await repository.mergeRemote(account.accountId, ids,
             complete: complete);
+        needsPull = overlap;
       }
-      await repository.setSyncStatus(account.accountId,
-          repository.pending(account.accountId).isEmpty ? 'synced' : 'pending');
+      final pending = needsPull || repository.hasPending(account.accountId);
+      await repository.setSyncStatus(
+          account.accountId, pending ? 'pending' : 'synced',
+          needsPull: needsPull);
     } catch (error) {
       if (!await _accountIsCurrent(account)) return sent;
       final auth = error is GatewayAuthenticationRequired ||
@@ -623,6 +700,7 @@ class WatchHistorySync {
                   ? 'failed'
                   : 'pending',
           attempts: attempts,
+          needsPull: needsPull,
           retryAt: auth || permanent ? null : now().add(delay));
     }
     return sent;

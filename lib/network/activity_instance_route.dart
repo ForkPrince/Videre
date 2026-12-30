@@ -25,6 +25,7 @@ final class ActivityInstanceRoute {
   final _namedBackupIndexes = <int>{};
   bool _recoveringInstances = false;
   bool _awaitingPublicMetadata;
+  bool _publicContent;
 
   // One budget across initial metadata, backend retries, and alternate
   // instances. Six permits the usual primary attempt, metadata retry, two
@@ -42,12 +43,25 @@ final class ActivityInstanceRoute {
     required bool allowRankedBackup,
     required this.requiresScopedPlayback,
     required bool awaitingPublicMetadata,
+    required bool publicContent,
     this.isPlaybackChoice = false,
   })  : _configuredBackups = List.unmodifiable(backups),
         _allowRankedBackup = allowRankedBackup,
-        _awaitingPublicMetadata = awaitingPublicMetadata;
+        _awaitingPublicMetadata = awaitingPublicMetadata,
+        _publicContent = publicContent;
 
   bool get hasExplicitPrimary => _preference.primaryChoice != null;
+
+  /// Public provenance captured by the caller or confirmed for a Watch link.
+  bool get publicContent => _publicContent;
+
+  /// Automatic choices use local reliability. Named backups retain their
+  /// explicit order even when a recent attempt failed.
+  bool get usesRankedBackup => _allowRankedBackup;
+
+  bool get _multipleRanked =>
+      _allowRankedBackup &&
+      _preference.backups.single == InstanceActivityPreferences.rankedSaved;
 
   List<Server> get backups =>
       _awaitingPublicMetadata ? const [] : _configuredBackups;
@@ -56,6 +70,7 @@ final class ActivityInstanceRoute {
   void confirmPublicWatch() {
     if (_awaitingPublicMetadata && hasCurrentPreference && isCurrentPrimary()) {
       _awaitingPublicMetadata = false;
+      _publicContent = true;
     }
   }
 
@@ -78,6 +93,7 @@ final class ActivityInstanceRoute {
         InstanceActivityPreferences.preference(owner, activity), false,
         allowRankedBackup: false,
         awaitingPublicMetadata: false,
+        publicContent: false,
         requiresScopedPlayback: true,
         isPlaybackChoice: true);
   }
@@ -128,12 +144,12 @@ final class ActivityInstanceRoute {
     final allowBackups = publicContent || awaitingPublicMetadata;
     final allowRankedBackup = allowBackups &&
         activity != InstanceActivity.downloads &&
-        preference.backups.singleOrNull ==
-            InstanceActivityPreferences.bestSaved;
+        preference.backups.length == 1 &&
+        InstanceActivityPreferences.isAutomatic(preference.backups.single);
     final shared = allowSharedBackups && activity != InstanceActivity.downloads;
     final backups = allowBackups && preference.backups.isNotEmpty
-        ? InstanceActivityPreferences.resolveBackups(
-            owner, activity, primary, await owner.getServers(),
+        ? InstanceActivityPreferences.resolveBackups(owner, activity, primary,
+            allowRankedBackup ? await owner.getServers() : const <Server>[],
             preference: preference,
             allowSharedPlayback: shared,
             recentlyFailed: allowRankedBackup ? recentlyFailed : null)
@@ -145,6 +161,7 @@ final class ActivityInstanceRoute {
         source, owner, activity, primary, backups, preference, shared,
         allowRankedBackup: allowRankedBackup,
         awaitingPublicMetadata: awaitingPublicMetadata,
+        publicContent: publicContent,
         requiresScopedPlayback: publicContent || unboundWatch
             ? preference.primaryChoice != null ||
                 preference.backups.isNotEmpty ||
@@ -166,7 +183,8 @@ final class ActivityInstanceRoute {
     final index =
         backups.indexWhere((candidate) => _sameAccount(candidate, admitted));
     if (index < 0 ||
-        (_namedBackupIndexes.contains(index) && !hasCurrentPreference)) {
+        ((_multipleRanked || _namedBackupIndexes.contains(index)) &&
+            !hasCurrentPreference)) {
       return null;
     }
     return InstanceActivityPreferences.revalidateBackup(
@@ -198,8 +216,9 @@ final class ActivityInstanceRoute {
       _source.profileId == owner.profileId;
 
   bool get canRetrySameInstance {
-    final remainingBackups =
-        _canSelectRankedBackup ? 1 : backups.length - _backupIndex;
+    final remainingBackups = _canSelectRankedBackup && backups.isEmpty
+        ? 1
+        : backups.length - _backupIndex;
     final reserved = remainingBackups.clamp(0, 2);
     return _maximumAttempts - _usedAttempts > reserved;
   }
@@ -210,6 +229,7 @@ final class ActivityInstanceRoute {
       activity, primary, _configuredBackups, _preference, _allowSharedBackups,
       allowRankedBackup: _allowRankedBackup,
       awaitingPublicMetadata: _awaitingPublicMetadata,
+      publicContent: _publicContent,
       requiresScopedPlayback: requiresScopedPlayback,
       isPlaybackChoice: isPlaybackChoice);
 
@@ -222,13 +242,44 @@ final class ActivityInstanceRoute {
   bool get hasBackups =>
       hasAttempt && (_canSelectRankedBackup || _backupIndex < backups.length);
 
-  /// Keep one Best saved choice, replacing it only if it is unavailable
-  /// before the first backup attempt.
+  /// Promote only an already admitted, untried backup. A search observation
+  /// changes the order for this recording and never adds a destination.
+  bool preferUntriedMusicBackup(bool Function(Server) matchesHint) {
+    if (activity != InstanceActivity.music ||
+        !hasBackups ||
+        !hasCurrentPreference) {
+      return false;
+    }
+    for (var index = _backupIndex; index < backups.length; index++) {
+      final live = liveAccount(backups[index]);
+      if (live == null || !matchesHint(live)) continue;
+      if (index != _backupIndex) {
+        final ordered = backups.toList();
+        ordered.insert(_backupIndex, ordered.removeAt(index));
+        _configuredBackups = List.unmodifiable(ordered);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /// Reselect an unavailable first choice before dispatch. Once a ranked
+  /// list is in use, skip newly unavailable entries without revisiting any
+  /// earlier origin or losing the route for an open decoder.
   Future<void> refreshUnavailableRankedBackup(
       bool Function(Server) eligible) async {
+    if (_multipleRanked && _backupIndex > 0) {
+      while (hasAttempt && _backupIndex < backups.length) {
+        final live = liveAccount(backups[_backupIndex]);
+        if (live != null && eligible(live)) break;
+        _backupIndex++;
+      }
+      return;
+    }
+
     bool needsSelection() {
       if (!_canSelectRankedBackup || !hasAttempt) return false;
-      final backup = _configuredBackups.singleOrNull;
+      final backup = _configuredBackups.firstOrNull;
       final live = backup == null ? null : liveAccount(backup);
       return live == null || !eligible(live);
     }
@@ -308,7 +359,33 @@ final class ActivityInstanceRoute {
   void releaseUndispatchedBackup() {
     assert(_recoveringInstances && _backupIndex > 0 && _usedAttempts > 0);
     _usedAttempts--;
-    if (_allowRankedBackup) _backupIndex = 0;
+    if (_allowRankedBackup && !_multipleRanked) _backupIndex = 0;
+  }
+
+  void stopWatchBackups() {
+    assert(activity == InstanceActivity.video &&
+        _recoveringInstances &&
+        _backupIndex > 0);
+    _backupIndex = backups.length;
+  }
+
+  /// A canceled speculative Watch read did not establish whether the backup
+  /// can play the recording. Keep it eligible, but charge the spent attempt.
+  void restoreCancelledBackup() {
+    assert(_recoveringInstances && _backupIndex > 0 && _usedAttempts > 0);
+    _backupIndex--;
+  }
+
+  /// A usable speculative reply can lose while the primary finishes checking
+  /// a refusal or succeeds. Keep its explicit/manual destination available,
+  /// but retain the spent attempt in the operation budget.
+  void restoreLoadedWatchBackup(Server target) {
+    if (activity == InstanceActivity.video &&
+        !_recoveringInstances &&
+        _backupIndex > 0 &&
+        _sameAccount(backups[_backupIndex - 1], target)) {
+      _backupIndex--;
+    }
   }
 
   static bool _sameAccount(Server a, Server b) =>

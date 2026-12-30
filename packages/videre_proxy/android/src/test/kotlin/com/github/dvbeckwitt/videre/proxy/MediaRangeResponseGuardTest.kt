@@ -40,6 +40,7 @@ class MediaRangeResponseGuardTest {
         var finalUrl: (Int) -> String? = { null }
         var cancelAt: Int? = null
         var retryAfterAt: Int? = null
+        var contentType: String? = null
         val client = OkHttpClient.Builder().addInterceptor(guard).addInterceptor { chain ->
             val request = chain.request()
             val index = requests.size
@@ -54,10 +55,31 @@ class MediaRangeResponseGuardTest {
             Response.Builder().request(effective).protocol(Protocol.HTTP_1_1).code(code).message("fixture")
                 .apply { if (header != null) header("Content-Range", header) }
                 .apply { if (index == retryAfterAt) header("Retry-After", "60") }
+                .apply { contentType?.let { header("Content-Type", it) } }
                 .body(bodyFor?.invoke(index) ?: body.toResponseBody()).build().also {
                     if (index == cancelAt) chain.call().cancel()
                 }
         }.build()
+    }
+
+    @Test fun successfulHtmlMediaIsRejectedBeforeDecodingWithoutRequestingTheSameBodyAgain() {
+        val full = request.newBuilder().removeHeader("Range").build()
+        for (mime in listOf("text/html; charset=utf-8", "APPLICATION/XHTML+XML")) {
+            val fixture = Fixture(200 to null).apply { contentType = mime }
+            assertThrows(UnexpectedMediaDocument::class.java) {
+                fixture.client.newCall(full).execute().close()
+            }
+            assertEquals(1, fixture.requests.size)
+        }
+        val held = Fixture(200 to null).apply {
+            contentType = "text/html"
+            retryAfterAt = 0
+        }
+        val error = assertThrows(InvalidMediaRangeResponse::class.java) {
+            held.client.newCall(full).execute().close()
+        }
+        assertFalse(error.allowsBackendRetry)
+        assertEquals(1, held.requests.size)
     }
 
     @Test fun stalePartialIsRetriedAtTheSamePositionBeforeAnyBytesAreReturned() {
@@ -68,6 +90,27 @@ class MediaRangeResponseGuardTest {
         assertTrue(fixture.requests.last().cacheControl.noCache)
         assertNull(fixture.requests.first().tag(MediaRangeRetry::class.java))
         assertEquals(MediaRangeRetry, fixture.requests.last().tag(MediaRangeRetry::class.java))
+    }
+
+    @Test fun wifiOpeningDoesNotRevalidateAnInvalidRangeOrReadALargeUnprovenSlice() {
+        val opening = request.newBuilder()
+            .tag(MusicOpeningRequest::class.java, MusicOpeningRequest(1) { true }).build()
+        val partial = Fixture(206 to "bytes 0-3/8")
+        val partialFailure = assertThrows(InvalidMediaRangeResponse::class.java) {
+            partial.client.newCall(opening).execute().close()
+        }
+        assertFalse(partialFailure.allowsBackendRetry)
+        assertEquals(1, partial.requests.size)
+
+        val slice = opening.newBuilder().url("https://media.example/videoplayback?range=100000-200000").build()
+        val headerless = Fixture(200 to null).apply {
+            bodyFor = { unknownLengthBody("audio") { error("The speculative response was read") } }
+        }
+        val sliceFailure = assertThrows(InvalidMediaRangeResponse::class.java) {
+            headerless.client.newCall(slice).execute().close()
+        }
+        assertFalse(sliceFailure.allowsBackendRetry)
+        assertEquals(1, headerless.requests.size)
     }
 
     @Test fun repeatedInvalidPartialsFailBeforeTheConsumerGetsAResponse() {
@@ -117,6 +160,23 @@ class MediaRangeResponseGuardTest {
                 assertEquals(listOf(false, true), fixture.requests.map { it.cacheControl.noCache })
             }
         }
+    }
+
+    @Test fun applicationContainerMimesCannotReplayEarlierBytesAfterASeek() {
+        val request = request.newBuilder().url("https://media.example/videoplayback?clen=12").build()
+        val resumed = listOf("application/mp4", "application/webm").associateWith { mime ->
+            val fixture = Fixture(200 to null, 200 to null).apply {
+                contentType = mime
+                bodyFor = { i -> (if (i == 0) "89ab0123" else "0123456789ab").toResponseBody(mime.toMediaType()) }
+            }
+            fixture.client.newCall(request).execute().use {
+                // Media3 skips the requested offset itself when the server answers HTTP 200.
+                val source = it.body!!.source()
+                source.skip(4)
+                source.readUtf8(4)
+            }
+        }
+        assertEquals(mapOf("application/mp4" to "4567", "application/webm" to "4567"), resumed)
     }
 
     @Test fun companionRedirectCanDeclareTheWholeLengthOmittedByTheFrontend() {

@@ -61,6 +61,9 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
   bool _selecting = false;
   int? _focusedRow;
   Timer? _followTimer;
+  Timer? _stepHintTimer;
+  final _sliderPointers = <int>{};
+  bool _pointerScrub = false;
   Duration? _previewPosition;
   int _sliderRevision = 0;
   ModalRoute<dynamic>? _route;
@@ -108,6 +111,7 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
   @override
   void dispose() {
     _followTimer?.cancel();
+    _stepHintTimer?.cancel();
     super.dispose();
   }
 
@@ -189,9 +193,15 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
   }
 
   void _retireSlider() {
+    _stepHintTimer?.cancel();
+    _sliderPointers.clear();
+    _clearPreview();
+    _sliderRevision++;
+  }
+
+  void _clearPreview() {
     _previewPosition = null;
     _lastRevealed = null;
-    _sliderRevision++;
   }
 
   void _seek(Duration position) {
@@ -217,15 +227,17 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
     });
   }
 
-  Widget _line(BuildContext context, int index, int active, Duration position) {
+  Widget _line(BuildContext context, int index, int active, Duration position,
+      Duration? latestBreak) {
     final cue = _cues[index];
     final start = cue.start + widget.delay;
     final seekPosition = start < Duration.zero ? Duration.zero : start;
     final metadata = widget.lyrics.metadataByCue[index];
-    final playing = switch (metadata?.end) {
-      final end? => cue.start <= position && position < end,
-      null => active >= 0 && cue.start == _cues[active].start,
-    };
+    final playing = (latestBreak == null || cue.start >= latestBreak) &&
+        switch (metadata?.end) {
+          final end? => cue.start <= position && position < end,
+          null => active >= 0 && cue.start == _cues[active].start,
+        };
     final selected = _selectedLines.contains(index);
     final canSelect = cue.text.trim().isNotEmpty;
     final words = widget.lyrics.wordsByCue[index];
@@ -286,15 +298,19 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
     );
   }
 
-  Widget _seekControls(Duration position, int active) {
+  Widget _seekControls(Duration position) {
     final locals = AppLocalizations.of(context)!;
     final max = widget.seekLimit.inMilliseconds.toDouble();
     final revision = _sliderRevision;
     final time = prettyDurationCustom(position);
+    final cue = _previewPosition == null
+        ? null
+        : currentMusicCueAt(widget.lyrics, position, widget.delay);
     bool canUseSlider() => _canSeek && revision == _sliderRevision;
 
     void preview(double value) {
       if (!canUseSlider()) return;
+      _stepHintTimer?.cancel();
       setState(() => _previewPosition = Duration(milliseconds: value.round()));
     }
 
@@ -303,52 +319,51 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
       children: [
         if (_previewPosition != null)
           Text(
-            active < 0
+            cue?.text == null
                 ? time
-                : '$time · ${widget.preferences.syncedCueText(widget.lyrics, active)}',
+                : '$time · ${widget.preferences.syncedCueText(widget.lyrics, cue!.index)}',
             key: const ValueKey('music-lyrics-seek-preview'),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: Theme.of(context).textTheme.labelLarge,
           ),
-        Row(children: [
-          Expanded(
-            child: Listener(
-              key: ValueKey(revision),
-              onPointerCancel: (_) {
-                if (canUseSlider()) setState(_retireSlider);
+        Listener(
+          key: ValueKey(revision),
+          onPointerDown: (event) => _sliderPointers.add(event.pointer),
+          onPointerUp: (event) => _sliderPointers.remove(event.pointer),
+          onPointerCancel: (event) {
+            if (_sliderPointers.remove(event.pointer) && canUseSlider()) {
+              setState(_retireSlider);
+            }
+          },
+          child: Semantics(
+            label: locals.musicPosition,
+            child: Slider(
+              key: const ValueKey('music-lyrics-position'),
+              value: position.inMilliseconds.toDouble().clamp(0.0, max),
+              max: max,
+              semanticFormatterCallback: (value) =>
+                  prettyDurationCustom(Duration(milliseconds: value.round())),
+              onChangeStart: (value) {
+                _pointerScrub = _sliderPointers.isNotEmpty;
+                preview(value);
               },
-              child: Semantics(
-                label: locals.musicPosition,
-                child: Slider(
-                  key: const ValueKey('music-lyrics-position'),
-                  value: position.inMilliseconds.toDouble().clamp(0.0, max),
-                  max: max,
-                  semanticFormatterCallback: (value) => prettyDurationCustom(
-                      Duration(milliseconds: value.round())),
-                  onChangeStart: preview,
-                  onChanged: preview,
-                  onChangeEnd: (value) {
-                    if (!canUseSlider() || _previewPosition == null) return;
-                    _seek(Duration(milliseconds: value.round()));
-                    setState(() {
-                      _previewPosition = null;
-                      _lastRevealed = null;
-                    });
-                  },
-                ),
-              ),
+              onChanged: preview,
+              onChangeEnd: (value) {
+                if (!canUseSlider() || _previewPosition == null) return;
+                _seek(Duration(milliseconds: value.round()));
+                if (_pointerScrub) {
+                  setState(_clearPreview);
+                } else {
+                  // Remote and accessibility steps finish before a frame paints.
+                  preview(value);
+                  _stepHintTimer = Timer(const Duration(milliseconds: 1200),
+                      () => setState(_clearPreview));
+                }
+              },
             ),
           ),
-          FilterChip(
-            label: Text(locals.musicFollowLyrics),
-            selected: _following,
-            onSelected: (following) => setState(() {
-              _followEnabled = following;
-              _resumeFollowing();
-            }),
-          ),
-        ]),
+        ),
       ],
     );
   }
@@ -363,6 +378,15 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
         crossAxisAlignment: WrapCrossAlignment.center,
         spacing: 8,
         children: [
+          if (!_selecting)
+            FilterChip(
+              label: Text(locals.musicFollowLyrics),
+              selected: _following,
+              onSelected: (following) => setState(() {
+                _followEnabled = following;
+                _resumeFollowing();
+              }),
+            ),
           FilterChip(
             label: Text(locals.musicLyricsSelectLines),
             selected: _selecting,
@@ -395,6 +419,9 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
     final position = _previewPosition ?? playbackPosition;
     // Compare in lyric time. The slider and its seek stay in playback time.
     final lyricPosition = position - widget.delay;
+    final latestBreak = widget.lyrics.breakStarts.reversed
+        .where((start) => start <= lyricPosition)
+        .firstOrNull;
     final active = activeMusicLyricIndex(_cues, lyricPosition);
     if (_canReveal && _lastRevealed != active) {
       final animate = _lastRevealed != null && _previewPosition == null;
@@ -418,14 +445,18 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
                     addSemanticIndexes: false,
                     itemCount: _anchor,
                     itemBuilder: (context, index) => _line(
-                        context, _anchor - index - 1, active, lyricPosition),
+                        context,
+                        _anchor - index - 1,
+                        active,
+                        lyricPosition,
+                        latestBreak),
                   ),
                 SliverList.builder(
                   key: _center,
                   addSemanticIndexes: false,
                   itemCount: _cues.length - _anchor,
-                  itemBuilder: (context, index) =>
-                      _line(context, _anchor + index, active, lyricPosition),
+                  itemBuilder: (context, index) => _line(context,
+                      _anchor + index, active, lyricPosition, latestBreak),
                 ),
               ],
             ),
@@ -433,7 +464,7 @@ class _MusicTimedLyricsState extends State<MusicTimedLyrics> {
         ),
       ),
       if (!widget.inline) ...[
-        if (!_selecting) _seekControls(position, active),
+        if (!_selecting) _seekControls(position),
         _selectionControls(context),
       ],
     ]);

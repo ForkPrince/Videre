@@ -18,6 +18,7 @@ import 'package:clipious/player/views/components/expanded_player.dart';
 import 'package:clipious/player/views/components/flow_floating_mini.dart';
 import 'package:clipious/player/views/components/flow_watch_side_pane.dart';
 import 'package:clipious/player/views/components/mini_player.dart';
+import 'package:clipious/player/views/components/mini_player_aware.dart';
 import 'package:clipious/player/views/components/minimize_on_swipe_down.dart';
 import 'package:clipious/player/views/components/video_player.dart';
 import 'package:clipious/player/views/tablet/expanded_player.dart';
@@ -27,6 +28,7 @@ import 'package:clipious/utils/views/components/device_widget.dart';
 import 'package:clipious/videos/views/components/add_to_playlist_button.dart';
 
 import '../../../app/states/app.dart';
+import '../../../settings/states/settings.dart';
 import '../../../utils.dart';
 import '../../../videos/models/video.dart';
 import '../../../videos/views/components/video_share_button.dart';
@@ -171,6 +173,7 @@ class _PlayerState extends State<Player> {
             context.select((PlayerCubit value) => value.state.fullScreenState);
         final bool isFullScreen =
             isPip || fullScreen == FullScreenState.fullScreen;
+        final musicOwnsControls = isMusic && !isFullScreen;
         // Between songs the mounted Music surface can already display and
         // swipe its pending queue entry, before the decoder finishes opening.
         final openingEntry =
@@ -214,6 +217,11 @@ class _PlayerState extends State<Player> {
             watchLayout == FlowWatchLayout.wide &&
             !isMini &&
             !isFullScreen;
+        bool hasWatchPaneContent(BuildContext context) =>
+            _watchPanel != null ||
+            context.select((SettingsCubit s) => s.state.showSuggestedVideos) ||
+            context.select((PlayerCubit p) =>
+                p.state.videos.length > 1 || p.playlistReference != null);
         final queueId =
             context.select((PlayerCubit p) => p.state.currentQueueId);
         final canEditWatchNotes = !isTv &&
@@ -309,24 +317,25 @@ class _PlayerState extends State<Player> {
         final phoneChrome = deviceType == DeviceType.phone ||
             (deviceType == DeviceType.tablet &&
                 orientation == Orientation.portrait);
-        // The legacy phone player includes a clipped bottom navigation bar.
-        final inlineControlsHeight = kMinInteractiveDimension +
-            16 +
-            (phoneChrome
-                ? .65 *
-                    ((themeData.navigationBarTheme.height ?? 80) +
-                        padding.bottom)
-                : 0);
+        final bodyHeight = max(0.0, maxHeight - headerHeight - padding.bottom);
+        const toolbarHeight = kMinInteractiveDimension + 16;
+        // Keep the compact transport and tabs visible as the scrollable
+        // audio details shrink in a split window.
+        final inlineControlsHeight = phoneChrome
+            ? kMinInteractiveDimension +
+                (bodyHeight - kMinInteractiveDimension - targetHeight).clamp(
+                    expandedAudio ? 0.0 : toolbarHeight,
+                    ExpandedPlayer.minimumDetailsHeight)
+            : toolbarHeight;
         var expandedVideoHeight = maxHeight;
         if (flowWatch && !isFullScreen) {
           expandedVideoHeight = max(0.0, maxHeight - padding.vertical - 120);
         } else if (needsInlineControls && !isFullScreen) {
-          final bodyHeight =
-              max(0.0, maxHeight - headerHeight - padding.bottom);
           expandedVideoHeight = max(0.0, bodyHeight - inlineControlsHeight);
           if (expandedAudio) {
             // Share a short viewport with the scrollable Info or Queue pane.
-            expandedVideoHeight = min(expandedVideoHeight, bodyHeight / 2);
+            expandedVideoHeight =
+                min(expandedVideoHeight, max(targetHeight, bodyHeight / 2));
           }
         }
         final keyboardInset = isMini && !isFullScreen
@@ -335,6 +344,8 @@ class _PlayerState extends State<Player> {
         final notesKeyboardInset =
             notesPanel != null ? MediaQuery.viewInsetsOf(context).bottom : 0.0;
         final navigationInset = widget.navigationInset;
+        final miniHeight =
+            MiniPlayerDock.maybeOf(context)?.miniHeight ?? targetHeight;
         final dockedMini = isMini && !isFullScreen && navigationInset > 0;
         final miniBottom =
             keyboardInset + (dockedMini ? navigationInset + padding.bottom : 0);
@@ -344,9 +355,15 @@ class _PlayerState extends State<Player> {
                 keyboardInset -
                 padding.bottom -
                 navigationInset -
-                targetHeight);
-        final musicMiniViewport =
-            (viewport, padding, keyboardInset, navigationInset, isDragging);
+                miniHeight);
+        final musicMiniViewport = (
+          viewport,
+          padding,
+          keyboardInset,
+          navigationInset,
+          miniHeight,
+          isDragging
+        );
         // SafeArea applies new insets immediately. Move a compact Music bar in
         // the same frame so its fixed-height controls are never squeezed by an
         // old position during keyboard, viewport or mini-drag changes.
@@ -363,7 +380,7 @@ class _PlayerState extends State<Player> {
                     .toDouble()
                 : isMini
                     ? isMusic && showPlayer && !isHidden
-                        ? maxTop + (isClosing ? targetHeight : 0)
+                        ? maxTop + (isClosing ? miniHeight : 0)
                         : null
                     : requestedTop;
 
@@ -429,20 +446,15 @@ class _PlayerState extends State<Player> {
                     child: state.isAudio
                         ? AudioPlayer(
                             key: const ValueKey('audio-player'),
-                            video:
-                                state.isAudio ? state.currentlyPlaying : null,
-                            offlineVideo: state.isAudio
-                                ? state.offlineCurrentlyPlaying
-                                : null,
+                            decoderOnly: musicOwnsControls,
+                            video: state.currentlyPlaying,
+                            offlineVideo: state.offlineCurrentlyPlaying,
                             miniPlayer: false,
                           )
                         : VideoPlayer(
                             key: const ValueKey('player'),
-                            video:
-                                !state.isAudio ? state.currentlyPlaying : null,
-                            offlineVideo: !state.isAudio
-                                ? state.offlineCurrentlyPlaying
-                                : null,
+                            video: state.currentlyPlaying,
+                            offlineVideo: state.offlineCurrentlyPlaying,
                             miniPlayer: false,
                             startAt: state.startAt,
                           ),
@@ -461,11 +473,11 @@ class _PlayerState extends State<Player> {
               : dragOffset != null
                   ? -dragOffset
                   : isClosing
-                      ? (dockedMini ? miniBottom : 0) - targetHeight
+                      ? (dockedMini ? miniBottom : 0) - miniHeight
                       : isFullScreen
                           ? 0
                           : isMini && isDragging && top != null
-                              ? maxHeight - top - targetHeight
+                              ? maxHeight - top - miniHeight
                               : cubit.getBottom +
                                   miniBottom +
                                   notesKeyboardInset,
@@ -679,7 +691,7 @@ class _PlayerState extends State<Player> {
                                                           : isMini
                                                               ? miniBounds
                                                                       ?.height ??
-                                                                  targetHeight
+                                                                  miniHeight
                                                               : isMusic
                                                                   ? maxHeight
                                                                   : 500,
@@ -703,7 +715,9 @@ class _PlayerState extends State<Player> {
                                                                         .supportingPaneGap &&
                                                             rowConstraints
                                                                     .maxHeight >=
-                                                                120;
+                                                                120 &&
+                                                            hasWatchPaneContent(
+                                                                context);
                                                         return Row(
                                                           mainAxisAlignment: isMini
                                                               ? MainAxisAlignment
@@ -773,9 +787,9 @@ class _PlayerState extends State<Player> {
                                                                                       // Keep the audio decoder at the same location
                                                                                       // while the artwork view expands or minimizes.
                                                                                       child: Offstage(
-                                                                                        offstage: isMusic && !isFullScreen,
+                                                                                        offstage: musicOwnsControls,
                                                                                         child: ExcludeFocus(
-                                                                                          excluding: (isMusic && !isFullScreen) || tuckedSide != null,
+                                                                                          excluding: musicOwnsControls || tuckedSide != null,
                                                                                           child: Stack(
                                                                                             fit: StackFit.passthrough,
                                                                                             children: [
@@ -887,7 +901,9 @@ class _PlayerState extends State<Player> {
                                                                     .tight,
                                                                 flex: 2,
                                                                 child: isMusic
-                                                                    ? const MusicMiniPlayer()
+                                                                    ? MusicMiniPlayer(
+                                                                        height:
+                                                                            miniHeight)
                                                                     : MiniPlayer(
                                                                         watchStyle:
                                                                             flowWatch),
@@ -982,7 +998,12 @@ class _PlayerState extends State<Player> {
                               onPointerCancel: canDragMusic
                                   ? (_) => cubit.videoDragCancelled()
                                   : null,
-                              child: Stack(children: [surface]),
+                              child: Stack(children: [
+                                if (!showSelection ||
+                                    !selection!.deferPlayerSurface ||
+                                    !isMusic)
+                                  surface,
+                              ]),
                             ),
                           ))),
                   if (showOpeningSong)
@@ -1012,10 +1033,13 @@ class _PlayerState extends State<Player> {
                     Positioned(
                       left: playerHorizontalPosition.width,
                       right: playerHorizontalPosition.width,
+                      top: padding.top,
                       bottom: miniBottom,
                       child: const SafeArea(
                           top: false,
-                          child: MusicSelectionNotice(compact: true)),
+                          child: Align(
+                              alignment: Alignment.bottomCenter,
+                              child: MusicSelectionNotice(compact: true))),
                     ),
                   if (!showOpeningSong &&
                       tuckedSide != null &&

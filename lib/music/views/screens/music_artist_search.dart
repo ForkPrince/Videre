@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clipious/search/views/components/voice_search_field.dart';
 import 'package:clipious/app/states/app.dart';
 import 'package:clipious/content_filter/community_filter.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
@@ -13,11 +14,12 @@ import 'package:clipious/music/views/components/music_offline_recovery.dart';
 import 'package:clipious/music/views/components/music_pagination_boundary.dart';
 import 'package:clipious/music/views/components/music_screen_privacy.dart';
 import 'package:clipious/music/views/components/music_selection_row.dart';
+import 'package:clipious/music/views/components/music_browse_preload.dart';
 import 'package:clipious/music/views/components/music_track_results.dart';
 import 'package:clipious/network/network_proxy.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/errors/invidious_service_error.dart';
-import 'package:clipious/utils.dart' show selectKeys;
+import 'package:clipious/utils.dart' show selectKeyShortcuts;
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -25,6 +27,26 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 bool artistSearchMatches(List<String> terms, Iterable<String?> fields) {
   final text = normalizeMusicSearchText(fields.nonNulls.join(' '));
   return terms.every(text.contains);
+}
+
+List<T> artistSongSearchResults<T>(
+  String query,
+  Iterable<T> songs,
+  (String title, String? album) Function(T) fields,
+) {
+  final terms = musicSearchTerms(query);
+  late final matcher = MusicSongSearchMatcher(query);
+  final exact = <T>[];
+  final close = <T>[];
+  for (final song in songs) {
+    final (title, album) = fields(song);
+    if (artistSearchMatches(terms, [title, album])) {
+      exact.add(song);
+    } else if (matcher.matchesLoosely([title])) {
+      close.add(song);
+    }
+  }
+  return exact..addAll(close);
 }
 
 class MusicArtistSearchScaffold extends StatefulWidget {
@@ -63,11 +85,21 @@ class _MusicArtistSearchScaffoldState extends State<MusicArtistSearchScaffold> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _buildPage);
+
+  Widget _buildPage(BuildContext context, BoxConstraints viewport) {
     final locals = AppLocalizations.of(context)!;
     final online = widget.onSearch != null;
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    // Keep Back beside the query when a separate toolbar would crowd the
+    // results. Scaffold still handles the keyboard inset.
+    final compact = !isTv &&
+        widget.isAvailable &&
+        keyboard > 0 &&
+        viewport.maxHeight - keyboard <
+            2 * kToolbarHeight + 2 * kMinInteractiveDimension;
     final page = Scaffold(
-      appBar: AppBar(title: Text(widget.artistName)),
+      appBar: compact ? null : AppBar(title: Text(widget.artistName)),
       body: SafeArea(
         child: !widget.isAvailable
             ? Center(child: Text(locals.musicSourceUnavailable))
@@ -75,9 +107,14 @@ class _MusicArtistSearchScaffoldState extends State<MusicArtistSearchScaffold> {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
                   child: Row(children: [
+                    if (compact) const BackButton(),
                     Expanded(
-                      child: TextField(
-                        key: const ValueKey('music-artist-search-query'),
+                      child: VoiceSearchField(
+                        mode: online
+                            ? VoiceSearchMode.online
+                            : VoiceSearchMode.filter,
+                        scope: widget.artistName,
+                        fieldKey: const ValueKey('music-artist-search-query'),
                         controller: _query,
                         autofocus: true,
                         enableIMEPersonalizedLearning: online,
@@ -89,7 +126,9 @@ class _MusicArtistSearchScaffoldState extends State<MusicArtistSearchScaffold> {
                         },
                         onSubmitted: (_) => _submit(),
                         decoration: InputDecoration(
-                          labelText: locals.musicSearchArtistCatalog,
+                          labelText: compact
+                              ? locals.musicSearchNamedArtist(widget.artistName)
+                              : locals.musicSearchArtistCatalog,
                           prefixIcon: online ? null : const Icon(Icons.search),
                           counterText: '',
                           suffixIcon: _query.text.isEmpty
@@ -121,10 +160,7 @@ class _MusicArtistSearchScaffoldState extends State<MusicArtistSearchScaffold> {
     );
     return MusicScreenPrivacySurface(
       child: Shortcuts(
-        shortcuts: {
-          for (final key in selectKeys)
-            SingleActivator(key): const ActivateIntent(),
-        },
+        shortcuts: selectKeyShortcuts,
         child: isTv ? TvOverscan(child: page) : page,
       ),
     );
@@ -257,11 +293,10 @@ class _MusicCatalogArtistSearchState extends State<MusicCatalogArtistSearch> {
     _songs.clear();
     _songSourceIds.clear();
     if (query.isNotEmpty) {
-      final terms = musicSearchTerms(query);
-      for (final song in widget.cachedSongs) {
-        if (artistSearchMatches(terms, [song.title, song.albumTitle])) {
-          _songs.putIfAbsent(song.videoId, () => song);
-        }
+      final songs = artistSongSearchResults(
+          query, widget.cachedSongs, (song) => (song.title, song.albumTitle));
+      for (final song in songs) {
+        _songs.putIfAbsent(song.videoId, () => song);
       }
     }
     _songPage = 1;
@@ -280,6 +315,7 @@ class _MusicCatalogArtistSearchState extends State<MusicCatalogArtistSearch> {
 
   void _search(String query) {
     if (!_available || query.isEmpty) return;
+    if (query == _query && _songsLoading && _songPage == 1) return;
     setState(() => _reviseQuery(query));
     unawaited(_loadSongs());
     if (_needsFirstReleasePage) unawaited(_loadReleases());
@@ -297,6 +333,7 @@ class _MusicCatalogArtistSearchState extends State<MusicCatalogArtistSearch> {
     final revision = _revision;
     bool current() => _current(revision);
     if (!current()) return;
+    final route = ModalRoute.of(context);
     setState(() {
       _songsLoading = true;
       _songsFailure = null;
@@ -335,7 +372,7 @@ class _MusicCatalogArtistSearchState extends State<MusicCatalogArtistSearch> {
           _emptySongPages > 0 &&
           _emptySongPages < _emptyPageLimit &&
           _cooldown == null &&
-          ModalRoute.of(context)?.isCurrent != false);
+          route?.isCurrent != false);
     } on MusicCatalogUnsupported {
       if (current()) {
         setState(() => _moreSongs = false);
@@ -364,6 +401,7 @@ class _MusicCatalogArtistSearchState extends State<MusicCatalogArtistSearch> {
     final revision = _revision;
     bool current() => _current(revision);
     if (!current()) return;
+    final route = ModalRoute.of(context);
     setState(() {
       _releasesLoading = true;
       _releaseFailure = null;
@@ -405,7 +443,7 @@ class _MusicCatalogArtistSearchState extends State<MusicCatalogArtistSearch> {
           _emptyReleasePages > 0 &&
           _emptyReleasePages < _emptyPageLimit &&
           _cooldown == null &&
-          ModalRoute.of(context)?.isCurrent != false);
+          route?.isCurrent != false);
     } on MusicCatalogUnsupported {
       if (current()) {
         setState(() {
@@ -509,18 +547,24 @@ class _MusicCatalogArtistSearchState extends State<MusicCatalogArtistSearch> {
       children: [
         if (showSongs) ...[
           ListTile(title: Text(locals.musicSongs)),
-          for (final (song, _) in visible)
-            ListTile(
-              key: ValueKey('music-artist-search-song-${song.videoId}'),
-              leading: MusicSelectionRowIndicator(
-                  occurrence: occurrence(song),
-                  child: const Icon(Icons.audiotrack_outlined)),
-              title: Text(song.title),
-              subtitle: song.albumTitle == null ? null : Text(song.albumTitle!),
-              trailing: MusicLibraryActions(
-                  videos: [song.toVideo()], onPlay: () => play(song)),
-              onTap: () => play(song),
-            ),
+          for (final (index, (song, _)) in visible.indexed)
+            MusicBrowsePreload(
+                song: song.toVideo(),
+                index: index,
+                occurrence: occurrence(song),
+                isCurrent: () => _current(revision),
+                child: ListTile(
+                  key: ValueKey('music-artist-search-song-${song.videoId}'),
+                  leading: MusicSelectionRowIndicator(
+                      occurrence: occurrence(song),
+                      child: const Icon(Icons.audiotrack_outlined)),
+                  title: Text(song.title),
+                  subtitle:
+                      song.albumTitle == null ? null : Text(song.albumTitle!),
+                  trailing: MusicLibraryActions(
+                      videos: [song.toVideo()], onPlay: () => play(song)),
+                  onTap: () => play(song),
+                )),
           Builder(
             builder: (footer) => _sectionStatus(
               section: locals.musicSongs,

@@ -1,12 +1,14 @@
 import 'package:clipious/utils/motion.dart';
 import 'package:clipious/utils.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/downloads/states/download_manager.dart';
 import 'package:clipious/downloads/services/download_mux.dart';
 import 'package:clipious/downloads/services/download_space.dart';
+import 'package:clipious/downloads/services/download_stop_pending.dart';
 import 'package:clipious/music/views/components/music_library_actions.dart';
 import 'package:clipious/music/views/components/music_song_hold.dart';
 import 'package:clipious/player/states/player.dart';
@@ -43,17 +45,29 @@ class DownloadedVideoView extends StatelessWidget {
   final bool selected;
   final VoidCallback? onSelect;
 
+  Future<bool> _canPlay(BuildContext context) async {
+    try {
+      return await context
+          .read<DownloadManagerCubit>()
+          .verifyPlaybackFile(video);
+    } on PlatformException {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(AppLocalizations.of(context)!.downloadFolderError)));
+      }
+      return false;
+    }
+  }
+
   Future<void> _play(BuildContext context) async {
-    final downloads = context.read<DownloadManagerCubit>();
     final player = context.read<PlayerCubit>();
-    if (!await downloads.verifyPlaybackFile(video) || !context.mounted) return;
+    if (!await _canPlay(context) || !context.mounted) return;
     await player.playOfflineVideos([video]);
   }
 
   Future<void> _openSongMenu(BuildContext context) async {
     if (video.downloadComplete) {
-      final downloads = context.read<DownloadManagerCubit>();
-      if (!await downloads.verifyPlaybackFile(video) || !context.mounted) {
+      if (!await _canPlay(context) || !context.mounted) {
         return;
       }
     }
@@ -106,6 +120,23 @@ class DownloadedVideoView extends StatelessWidget {
   void openVideoSheet(BuildContext context) {
     final cubit = context.read<DownloadManagerCubit>();
     final locals = AppLocalizations.of(context)!;
+    final current =
+        video.downloadComplete ? null : cubit.captureDownloadControl(video);
+    Future<void> changeDownload(
+        Future<void> Function(DownloadedVideo) operation) async {
+      try {
+        if (current?.call() == true) await operation(video);
+      } catch (error) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content: Text(error is DownloadStopPending
+                  ? locals.downloadStopPending
+                  : locals.downloadFolderError)));
+        }
+      }
+    }
+
+    final delete = cubit.captureVideoDeletion(video);
     final formatSource =
         video.needsFormatChoice ? cubit.formatChoiceSource(video) : null;
     final transcriptAction = VideoMenuTranscriptAction.supportsDownload(video)
@@ -143,11 +174,9 @@ class DownloadedVideoView extends StatelessWidget {
                         onTap: waitUntil == null
                             ? () {
                                 Navigator.of(ctx).pop();
-                                if (paused) {
-                                  cubit.retryDownload(video);
-                                } else {
-                                  cubit.pauseDownload(video);
-                                }
+                                changeDownload(paused
+                                    ? cubit.retryDownload
+                                    : cubit.pauseDownload);
                               }
                             : null,
                       ),
@@ -168,7 +197,7 @@ class DownloadedVideoView extends StatelessWidget {
                             onTap: waitUntil == null
                                 ? () {
                                     Navigator.of(ctx).pop();
-                                    cubit.retryDownload(video);
+                                    changeDownload(cubit.retryDownload);
                                   }
                                 : null,
                           ),
@@ -184,7 +213,7 @@ class DownloadedVideoView extends StatelessWidget {
                 subtitle: Text(downloadFailureLabel(video, locals)),
                 onTap: () {
                   Navigator.of(ctx).pop();
-                  cubit.retryDownload(video);
+                  changeDownload(cubit.retryDownload);
                 },
               ),
             if (formatSource != null)
@@ -211,7 +240,7 @@ class DownloadedVideoView extends StatelessWidget {
                   onTap: waitUntil == null
                       ? () {
                           Navigator.of(ctx).pop();
-                          cubit.retryWithoutSponsorBlock(video);
+                          changeDownload(cubit.retryWithoutSponsorBlock);
                         }
                       : null,
                 ),
@@ -227,10 +256,17 @@ class DownloadedVideoView extends StatelessWidget {
                 title: Text(locals.copyToDownloadFolder),
                 onTap: () async {
                   Navigator.of(ctx).pop();
-                  await cubit.copyToDownloadFolder(video);
+                  var copied = false;
+                  try {
+                    copied = await cubit.copyToDownloadFolder(video);
+                  } on Exception {
+                    copied = false;
+                  }
                   if (context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                        content: Text(locals.fileCopiedToDownloadFolder)));
+                        content: Text(copied
+                            ? locals.fileCopiedToDownloadFolder
+                            : locals.downloadFolderError)));
                   }
                 },
               ),
@@ -241,11 +277,13 @@ class DownloadedVideoView extends StatelessWidget {
                 Navigator.of(ctx).pop();
                 final bool removed;
                 try {
-                  removed = await cubit.deleteVideo(video);
-                } catch (_) {
+                  removed = await delete();
+                } catch (error) {
                   if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text(locals.downloadFolderError)));
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        content: Text(error is DownloadStopPending
+                            ? locals.downloadStopPending
+                            : locals.downloadFolderError)));
                   }
                   return;
                 }
@@ -257,6 +295,9 @@ class DownloadedVideoView extends StatelessWidget {
                     cubit.isMusicDownloadRequiredByPlaylist(video.videoId)) {
                   ScaffoldMessenger.of(context).showSnackBar(SnackBar(
                       content: Text(locals.musicDownloadHeldByPlaylist)));
+                } else if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text(locals.downloadsClearFailed)));
                 }
               },
             ),
@@ -269,13 +310,25 @@ class DownloadedVideoView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final locals = AppLocalizations.of(context)!;
-    final cubit = context.watch<DownloadManagerCubit>();
-    final state = cubit.state;
-    final progress = state.downloadProgresses[video.videoId];
-    final paused = state.pausedVideoIds.contains(video.videoId);
-    final waitingForWifi = state.waitingForWifiFor(video);
-    final waitingForNetwork = state.waitingForNetworkFor(video);
-    final waitingForSpace = state.waitingForSpaceFor(video);
+    final (
+      progress,
+      paused,
+      retryAt,
+      waitingForWifi,
+      waitingForNetwork,
+      waitingForSpace
+    ) = context.select((DownloadManagerCubit cubit) {
+      final state = cubit.state;
+      final paused = state.pausedVideoIds.contains(video.videoId);
+      return (
+        state.downloadProgresses[video.videoId],
+        paused,
+        paused ? cubit.retryAtFor(video) : null,
+        state.waitingForWifiFor(video),
+        state.waitingForNetworkFor(video),
+        state.waitingForSpaceFor(video),
+      );
+    });
     final pending = !video.downloadComplete && !video.downloadFailed;
     Widget label(String text) =>
         Text(text, style: Theme.of(context).textTheme.bodySmall);
@@ -286,7 +339,7 @@ class DownloadedVideoView extends StatelessWidget {
       status = label(downloadFailureLabel(video, locals));
     } else if (paused) {
       status = DownloadRetryAvailability(
-        retryAt: cubit.retryAtFor(video),
+        retryAt: retryAt,
         builder: (context, waitUntil) => label(waitUntil == null
             ? locals.downloadPaused
             : locals.downloadResumeAfter(waitUntil)),

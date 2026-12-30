@@ -36,6 +36,9 @@ enum MusicOpeningState { unavailable, missing, buffered, complete }
 
 abstract final class PlaybackCache {
   static const _channel = MethodChannel('videre/proxy');
+  static int _lastOpeningRequestId = 0;
+
+  static int nextMusicOpeningRequestId() => ++_lastOpeningRequestId;
   static bool get supported =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
@@ -87,12 +90,16 @@ abstract final class PlaybackCache {
       });
 
   /// Uses the same progressive representation and byte cache as playback.
+  ///
+  /// [wifiOnlyIfIdle] skips the request while the worker is busy or the
+  /// active route is not unmetered Wi-Fi.
   static Future<MusicOpeningState> warmMusicOpening({
     required String uri,
     required Map<String, dynamic> playbackCache,
     Map<String, String>? headers,
     required int requestId,
     bool cacheOnly = false,
+    bool wifiOnlyIfIdle = false,
   }) =>
       _opening('warmMusicOpening', {
         'uri': uri,
@@ -100,7 +107,51 @@ abstract final class PlaybackCache {
         'headers': headers,
         'requestId': requestId,
         'cacheOnly': cacheOnly,
+        if (wifiOnlyIfIdle) 'wifiOnlyIfIdle': true,
       });
+
+  /// Prepare the player's bounded opening on idle, unmetered Wi-Fi. A completed
+  /// read returns up to 64 KiB for audio recognition. Declined or cancelled
+  /// work returns null. Transport errors retain the preparation error codes.
+  static Future<Uint8List?> probeMusicOpening({
+    required String uri,
+    required Map<String, dynamic> playbackCache,
+    Map<String, String>? headers,
+    required int requestId,
+  }) async {
+    if (!supported) return null;
+    try {
+      return await _channel.invokeMethod<Uint8List>('probeMusicOpening', {
+        'uri': uri,
+        'playbackCache': playbackCache,
+        'headers': headers,
+        'requestId': requestId,
+      });
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// Prepare a one-use in-memory response from an already approved companion.
+  static Future<Uint8List?> probeCompanionMusicOpening({
+    required String uri,
+    required Map<String, Object?> playbackCache,
+    required Map<String, Object?> mediaCompanions,
+    required int requestId,
+  }) async {
+    if (!supported) return null;
+    try {
+      return await _channel
+          .invokeMethod<Uint8List>('probeCompanionMusicOpening', {
+        'uri': uri,
+        'playbackCache': playbackCache,
+        'mediaCompanions': mediaCompanions,
+        'requestId': requestId,
+      });
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   static Future<void> cancelMusicOpening(int requestId) async {
     if (!supported) return;
@@ -112,6 +163,83 @@ abstract final class PlaybackCache {
     }
   }
 
+  static Future<bool> pausedPlaybackNetworkAllowed() async {
+    if (!supported) return false;
+    try {
+      return await _channel
+              .invokeMethod<bool>('pausedPlaybackNetworkAllowed') ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// Reserves the process-wide Android paused-decoder transport on unmetered Wi-Fi.
+  static Future<String?> beginPausedPlayback({
+    required String uri,
+    required Map<String, Object?> playbackCache,
+    required bool music,
+    Map<String, Object?>? mediaCompanions,
+    Set<String>? mediaUris,
+  }) async {
+    if (!supported) return null;
+    try {
+      return await _channel.invokeMethod<String>('beginPausedPlayback', {
+        'uri': uri,
+        'playbackCache': playbackCache,
+        'music': music,
+        if (mediaCompanions != null) 'mediaCompanions': mediaCompanions,
+        if (mediaUris != null) 'mediaUris': mediaUris.toList(),
+      });
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// Stops speculative reads and retains the paused decoder for a bounded hold.
+  static Future<bool> markPausedPlaybackReady(String token) async {
+    if (!supported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('markPausedPlaybackReady', {
+            'token': token,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  static Future<bool> promotePausedPlayback(String token) async {
+    if (!supported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('promotePausedPlayback', {
+            'token': token,
+          }) ??
+          false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  static Future<void> cancelPausedPlayback(String token) async {
+    if (!supported) return;
+    try {
+      await _channel.invokeMethod<void>('cancelPausedPlayback', {
+        'token': token,
+      });
+    } on MissingPluginException {
+      // This engine has no native paused decoder.
+    }
+  }
+
   static Future<List<Object?>> cachedMusicSongs(
       Map<String, Object?> owner) async {
     if (!supported) return const [];
@@ -119,6 +247,14 @@ abstract final class PlaybackCache {
             'cachedMusicSongs', owner) ??
         const [];
   }
+
+  /// Looks up a single verified public song in the current quality mode.
+  static Future<Object?> cachedMusicForPlayback(
+          Map<String, Object?> selection) async =>
+      supported
+          ? await _channel.invokeMethod<Object?>(
+              'cachedMusicForPlayback', selection)
+          : null;
 
   static Future<CachedMusicRemoval> removeCachedMusicSong(
       Map<String, Object?> selection) async {

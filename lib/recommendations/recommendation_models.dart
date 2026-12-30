@@ -1,7 +1,17 @@
+import '../content_filter/community_models.dart';
+import '../music/models/music_artist.dart';
 import '../music/models/music_track.dart';
 import '../videos/models/video.dart';
 
 enum RecommendationDomain { video, music }
+
+enum MusicDiscoveryVariety { familiar, balanced, newArtists }
+
+/// Local retrieval evidence for the current Home batch. Only ranking uses it.
+typedef VideoDiscoverySubject = ({String? query, String? relatedSeedId});
+
+const maximumRecommendationInterests = 32;
+const maximumRecommendationInterestLength = 80;
 
 enum RecommendationFeedback {
   like,
@@ -27,7 +37,11 @@ class RecommendationCandidate {
       'id': id,
       'title': _text(video.title, 1000),
       'author': _text(video.author, 300),
-      'authorId': _text(video.authorId, 128),
+      'authorId': _text(
+          normalizeChannelId(video.authorId) ??
+              channelIdFromAuthorUrl(video.authorUrl) ??
+              video.authorId,
+          128),
       'durationSeconds': _seconds(video.lengthSeconds),
       'keywords': video.keywords.take(64).map((s) => _text(s, 100)).toList(),
       'description': _text(video.description, 4000),
@@ -35,6 +49,7 @@ class RecommendationCandidate {
       'category': _text(video.genre, 100),
       // Stock Music search can return ordinary uploads with catalog labels.
       'isMusic': video.musicMetadata?.isArtTrack == true,
+      if (video.isShort) 'isShort': true,
       'publishedMs': video.published == null ? null : video.published! * 1000,
       'isLive': video.liveNow == true,
       'isUpcoming': video.isUpcoming == true,
@@ -49,22 +64,38 @@ class RecommendationCandidate {
 
   factory RecommendationCandidate.fromMusicVideo(Video video) {
     final metadata = video.musicMetadata;
-    final artist = _text(metadata?.artist ?? video.author, 300).trim();
-    // An Invidious uploader is not a verified YouTube Music artist entity.
-    // Keep the identity's provenance visible and never merge unknown artists.
-    final uploader = _text(video.authorId, 128);
-    final artistKey = uploader.isNotEmpty
-        ? 'uploader:$uploader'
-        : artist.isNotEmpty
-            ? 'name:${artist.toLowerCase()}'
-            : 'track:${video.videoId}';
+    final uploader =
+        musicUploaderChannelId(video.authorId, video.authorUrl) ?? '';
+    final catalogCredit = metadata?.artistCredits.firstOrNull;
+    // MusicTrack can synthesize unlinked credits from ordinary display names.
+    // A name without a channel link needs catalog or distributor evidence.
+    final primary = catalogCredit != null &&
+            !catalogCredit.inferredFromUploader &&
+            (normalizeChannelId(catalogCredit.id) != null ||
+                metadata?.isArtTrack == true)
+        ? catalogCredit
+        : video.stockArtTrackCredits.firstOrNull;
+    final creditedName = _text(primary?.name, 300).trim();
+    final creditedArtist = creditedName.isNotEmpty;
+    final performerId = creditedArtist ? normalizeChannelId(primary?.id) : null;
+    final artist = creditedArtist
+        ? creditedName
+        : _text(metadata?.artist ?? video.author, 300).trim();
+    // The same linked recording artist can perform on multiple upload channels.
+    final artistKey = switch (performerId) {
+      final id? => 'artist:$id',
+      _ when uploader.isNotEmpty && !creditedArtist => 'uploader:$uploader',
+      _ when artist.isNotEmpty => 'name:${artist.toLowerCase()}',
+      _ => 'track:${video.videoId}',
+    };
     return RecommendationCandidate._(video.videoId, {
       'id': video.videoId,
       'title': _text(metadata?.title ?? video.title, 1000),
-      'author': artist,
+      'author': _text(video.author ?? artist, 300),
       'authorId': uploader,
       'artist': artist,
       'artistKey': artistKey,
+      if (creditedArtist) 'creditedArtist': true,
       'durationSeconds': _seconds(video.lengthSeconds),
       // The upload category "Music" is not a musical genre.
       'genre': null,
@@ -73,13 +104,17 @@ class RecommendationCandidate {
   }
 
   static final _id = RegExp(r'^[A-Za-z0-9_-]{11}$');
-  bool get valid => _id.hasMatch(id) && (data['title'] as String).isNotEmpty;
+  bool get validId => _id.hasMatch(id);
+  bool get valid => validId && (data['title'] as String).isNotEmpty;
 
   String get creatorKey =>
       (data['artistKey'] ?? data['authorId'] ?? '') as String;
 
-  static String _text(String? text, int limit) =>
-      String.fromCharCodes((text ?? '').runes.take(limit));
+  static String _text(String? text, int limit) {
+    // A string cannot have more Unicode code points than UTF-16 code units.
+    if (text == null || text.length <= limit) return text ?? '';
+    return String.fromCharCodes(text.runes.take(limit));
+  }
 
   static int? _seconds(int? seconds) =>
       seconds != null && seconds >= 0 && seconds <= 604800 ? seconds : null;
@@ -99,9 +134,10 @@ class RecommendationInterest {
   final String? category;
   final List<String> topics;
   final List<String> queries;
+  final bool canPrefetch;
 
-  const RecommendationInterest._(
-      this.id, this.label, this.category, this.topics, this.queries);
+  const RecommendationInterest._(this.id, this.label, this.category,
+      this.topics, this.queries, this.canPrefetch);
 
   static RecommendationInterest? _parse(Object? value) {
     if (value is! Map) return null;
@@ -119,8 +155,13 @@ class RecommendationInterest {
         queries.isEmpty) {
       return null;
     }
-    return RecommendationInterest._(id, label, category as String?,
-        _boundedStrings(value['topics'], 5), queries);
+    return RecommendationInterest._(
+        id,
+        label,
+        category as String?,
+        _boundedStrings(value['topics'], 5),
+        queries,
+        value['canPrefetch'] != false);
   }
 }
 
@@ -147,8 +188,9 @@ class RecommendationResult<T> {
         : const [];
   }
 
+  // Keep all six native proposals for rotation across bounded requests.
   List<String> get discoveryQueries =>
-      _boundedStrings(summary['discoveryQueries'], 3);
+      _boundedStrings(summary['discoveryQueries'], 6);
 
   const RecommendationResult(
       {required this.items,

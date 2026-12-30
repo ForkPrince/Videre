@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../../music/models/music_version_origin.dart';
+
 import '../../downloads/models/downloaded_video.dart';
 import '../../downloads/services/explicit_music_download.dart';
 import '../../music/models/device_playlist_track.dart';
@@ -113,7 +115,8 @@ class PlaybackSession {
     if (offlineFingerprints.isNotEmpty ||
         (offlineIds.any(isLocalMusicPlaybackId) &&
             offlineIds.any((id) => !isLocalMusicPlaybackId(id))) ||
-        [...videos, ...playlistEntries]
+        videos
+            .followedBy(playlistEntries)
             .any((v) => devicePlaylistFileProof(v.videoId) != null) ||
         videos.any((v) => v.explicitMusicDownload != null)) {
       return 4;
@@ -124,9 +127,18 @@ class PlaybackSession {
   String encode({
     bool portableArtwork = false,
     AndroidMusicResumption? androidResumption,
+  }) =>
+      jsonEncode(toJson(
+          portableArtwork: portableArtwork,
+          androidResumption: androidResumption));
+
+  /// Compose optional transport state before encoding the saved queue once.
+  Map<String, Object?> toJson({
+    bool portableArtwork = false,
+    AndroidMusicResumption? androidResumption,
   }) {
     final version = _version;
-    return jsonEncode({
+    return <String, Object?>{
       'version': version,
       // Stream URLs expire. Save enough to show the queue, then fetch on play.
       'videos': (version >= 4 || portableArtwork
@@ -137,6 +149,7 @@ class PlaybackSession {
                 'title': v.title,
                 'author': v.author,
                 'lengthSeconds': v.lengthSeconds,
+                if (v.isShort) 'isShort': true,
                 if (v.queueEntryId != null) 'queueEntryId': v.queueEntryId,
                 if (v.explicitMusicDownload != null)
                   'explicitMusicDownload': v.explicitMusicDownload,
@@ -147,6 +160,8 @@ class PlaybackSession {
                 if (v.canRoutePublicly) 'isListed': true,
                 if (v.watchSourceForStorage case final source?)
                   'watchSource': source.toJson(),
+                if (v.musicMetadata?.versionOrigin case final origin?)
+                  'versionOrigin': origin.encode(),
                 if (v.musicMetadata != null)
                   'musicMetadata': v.musicMetadata!.toJson(),
                 'videoThumbnails':
@@ -191,12 +206,13 @@ class PlaybackSession {
                   'queueEntryId': video.queueEntryId,
                   if (video.index != null) 'index': video.index,
                   if (video.indexId != null) 'indexId': video.indexId,
+                  if (video.isShort) 'isShort': true,
                   if (video.canRoutePublicly) 'isListed': true,
                   if (video.watchSourceForStorage case final source?)
                     'watchSource': source.toJson(),
                 })
             .toList(),
-    });
+    };
   }
 
   static bool _isSavedCopy(String id) =>
@@ -265,6 +281,7 @@ class PlaybackSession {
       }
       Video decodeVideo(dynamic value, {bool source = false}) {
         final entry = Map<String, dynamic>.from(value);
+        final localOrigin = entry['versionOrigin'];
         final marked = entry.containsKey('explicitMusicDownload');
         final fingerprint = entry['explicitMusicDownload'];
         if (marked &&
@@ -293,11 +310,15 @@ class PlaybackSession {
                 'index',
                 'indexId',
                 'isListed',
+                'isShort',
                 'musicMetadata',
                 'videoThumbnails'
               }.contains(key));
         }
-        final video = Video.fromJson(entry).copyWith(
+        final row = Video.fromJson(entry);
+        final video = row.copyWith(
+            musicMetadata: row.musicMetadata?.withVersionOrigin(
+                MusicVersionOrigin.decode(localOrigin, row.videoId)),
             queueEntryId: entry['queueEntryId'] as String?,
             explicitMusicDownload: fingerprint as String?,
             watchSource: watchSource,

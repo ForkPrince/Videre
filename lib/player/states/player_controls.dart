@@ -22,6 +22,7 @@ class PlayerControlsCubit extends Cubit<PlayerControlsState>
     with WidgetsBindingObserver {
   final PlayerCubit player;
   final _timers = <String, Timer>{};
+  (String?, int)? _scrubOwner;
   Future<double?>? _brightnessStart;
   double _brightnessStartY = 0;
   bool _ownsBrightness = false;
@@ -34,50 +35,47 @@ class PlayerControlsCubit extends Cubit<PlayerControlsState>
   }
 
   void onReady() {
-    log.fine("Controls ready!");
-
+    final status = player.playbackStatus;
     emit(state.copyWith(
         duration: player.duration,
-        errored: player.playbackStatus == MediaState.error,
+        position: player.state.position,
+        buffer: player.state.bufferedPosition,
+        buffering: status.isWaiting,
+        errored: status == MediaState.error,
         muted: player.state.muted,
         fullScreenState: player.state.fullScreenState));
     showControls();
   }
 
-  onStreamEvent(MediaEvent event) {
-    log.fine('Event: ${event.state}, ${event.type}');
-    switch (event.state) {
-      case MediaState.buffering:
-        setBuffer(event.value ?? Duration.zero);
-        break;
-      case MediaState.loading:
-        emit(state.copyWith(buffering: true));
-        break;
-      case MediaState.ready:
-        // A paused decoder need not emit progress after loading completes.
-        // Metadata events also use ready, before the decoder itself is ready.
-        if (event.type == null) emit(state.copyWith(buffering: false));
-        break;
-      case MediaState.error:
-        hideControls();
-        setErrored();
-        break;
-      default:
-        break;
+  void onStreamEvent(MediaEvent event) {
+    if (_scrubOwner != null && _scrubOwner != _currentOwner) cancelScrub();
+    final buffer = event.bufferedPositionAfter(state.buffer);
+    if (event.reportsPlaybackStatus) {
+      final failed = event.state == MediaState.error;
+      if (failed) hideControls();
+      emit(state.copyWith(
+          buffering: event.state.isWaiting, errored: failed, buffer: buffer));
+    } else if (buffer != state.buffer) {
+      emit(state.copyWith(buffer: buffer));
     }
 
     switch (event.type) {
       case MediaEventType.miniDisplayChanged:
-        emit(state.copyWith(draggingPositionSlider: false));
+        cancelScrub();
         hideControls();
         break;
       case MediaEventType.progress:
         if (!state.draggingPositionSlider) {
           emit(state.copyWith(
-              position: event.value, buffering: false, errored: false));
+              position: event.value,
+              buffering: event.state.isWaiting,
+              errored: event.state == MediaState.error));
         }
         break;
       case MediaEventType.seek:
+        if (!state.draggingPositionSlider && event.value is Duration) {
+          emit(state.copyWith(position: player.state.position));
+        }
         hideControlsDebounce();
         break;
       case MediaEventType.fullScreenChanged:
@@ -89,20 +87,9 @@ class PlayerControlsCubit extends Cubit<PlayerControlsState>
       case MediaEventType.durationChanged:
         setDuration(event.value);
         break;
-      case MediaEventType.bufferChanged:
-        setBuffer(event.value);
-        break;
-      case MediaEventType.pause:
-      case MediaEventType.play:
-        emit(state.copyWith());
-        break;
       default:
         break;
     }
-  }
-
-  void setErrored() {
-    emit(state.copyWith(errored: true));
   }
 
   void _debounce(String name, Duration delay, VoidCallback callback) {
@@ -154,36 +141,80 @@ class PlayerControlsCubit extends Cubit<PlayerControlsState>
     hideControlsDebounce();
   }
 
-  void onScrubbed(double value) {
-    Duration seekTo = Duration(milliseconds: value.toInt());
-    player.seek(seekTo);
-    emit(state.copyWith(position: seekTo, draggingPositionSlider: false));
-    hideControlsDebounce();
+  (String?, int) get _currentOwner =>
+      (player.state.currentQueueId, player.playbackPositionGeneration);
+
+  Duration _bounded(Duration position, Duration duration) {
+    if (position.isNegative || duration.isNegative) return Duration.zero;
+    return position > duration ? duration : position;
+  }
+
+  void onScrubStart(double value) {
+    _scrubOwner = _currentOwner;
+    onScrubDrag(value);
   }
 
   void onScrubDrag(double value) {
-    Duration seekTo = Duration(milliseconds: value.toInt());
-    emit(state.copyWith(position: seekTo, draggingPositionSlider: true));
+    if (_scrubOwner == null) return;
+    if (_scrubOwner != _currentOwner || !value.isFinite) {
+      cancelScrub();
+      return;
+    }
+    final target =
+        _bounded(Duration(milliseconds: value.round()), state.duration);
+    emit(state.copyWith(position: target, draggingPositionSlider: true));
+  }
+
+  void cancelScrub() {
+    if (_scrubOwner == null) return;
+    _scrubOwner = null;
+    emit(state.copyWith(
+        position: player.state.position, draggingPositionSlider: false));
+    hideControlsDebounce();
+  }
+
+  void onScrubEnd(double value) {
+    if (_scrubOwner == null) return;
+    if (_scrubOwner != _currentOwner || !value.isFinite) {
+      cancelScrub();
+      return;
+    }
+    _scrubOwner = null;
+    onScrubbed(value);
+  }
+
+  void onScrubbed(double value) {
+    if (value.isFinite) seekTo(Duration(milliseconds: value.round()));
+  }
+
+  void seekTo(Duration position) {
+    final target = _bounded(position, state.duration);
+    player.seek(target);
+    emit(state.copyWith(position: target, draggingPositionSlider: false));
+    hideControlsDebounce();
   }
 
   void removeError() {
     emit(state.copyWith(errored: false));
   }
 
-  setDuration(Duration duration) {
-    emit(state.copyWith(duration: duration));
+  void setDuration(Duration duration) {
+    if (duration <= Duration.zero) cancelScrub();
+    emit(state.copyWith(
+        duration: duration,
+        position: state.draggingPositionSlider
+            ? _bounded(state.position, duration)
+            : state.position));
   }
 
-  setFullScreenState(FullScreenState fsState) {
+  void setFullScreenState(FullScreenState fsState) {
+    if (state.fullScreenState == fsState) return;
+    cancelScrub();
     emit(state.copyWith(fullScreenState: fsState));
   }
 
-  setMuted(bool muted) {
+  void setMuted(bool muted) {
     emit(state.copyWith(muted: muted));
-  }
-
-  setBuffer(Duration buffer) {
-    emit(state.copyWith(buffer: buffer));
   }
 
   void doubleTapFastForward() {
@@ -358,14 +389,18 @@ class PlayerControlsCubit extends Cubit<PlayerControlsState>
     if (movedBy.abs() > 0.05 || state.showVolumeSlider) {
       double volume = min(1, max(0, state.screenControlStartValue + movedBy));
 
+      if (isClosed) return;
+      // A delayed platform reply must not show the slider after the drag ends.
+      emit(state.copyWith(systemVolume: volume, showVolumeSlider: true));
       try {
         await FlutterVolumeController.setVolume(volume);
       } catch (error) {
         log.fine('System volume unavailable (${error.runtimeType})');
-        return;
       }
       if (isClosed) return;
+      // A delayed platform reply must not show the slider after the drag ends.
       emit(state.copyWith(systemVolume: volume, showVolumeSlider: true));
+      await FlutterVolumeController.setVolume(volume);
     }
   }
 

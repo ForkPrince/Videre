@@ -1,13 +1,16 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:clipious/globals.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/playlists/models/playlist.dart';
 import 'package:clipious/playlists/models/playlist_reference.dart';
+import 'package:clipious/playlists/services/playlist_load_session.dart';
 import 'package:clipious/playlists/services/playlist_progress.dart';
 import 'package:clipious/playlists/states/playlist.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/server.dart';
+import 'package:clipious/settings/models/errors/invidious_service_error.dart';
 import 'package:clipious/utils/interfaces/db.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/video.dart';
@@ -18,12 +21,14 @@ import 'package:flutter_test/flutter_test.dart';
 class _PlaylistService extends Service {
   final deletions = <Completer<void>>[];
   final pages = <Completer<Playlist>>[];
+  final requestedPages = <int?>[];
   final mutationOwners = <({IDbClient? database, Server? server})>[];
   final deletedPlaylists = <String>[];
 
   @override
   Future<Playlist> getUserPlaylist(String playlistId,
       {int? page, Server? serverOverride}) {
+    requestedPages.add(page);
     final response = Completer<Playlist>();
     pages.add(response);
     return response.future;
@@ -52,6 +57,26 @@ class _PlaylistService extends Service {
     mutationOwners.add((database: database, server: serverOverride));
     deletedPlaylists.add(playlistId);
   }
+}
+
+class _CountingRows extends UnmodifiableListView<Video> {
+  _CountingRows(super.source, this._onRead);
+  final void Function() _onRead;
+
+  @override
+  Video operator [](int index) {
+    _onRead();
+    return super[index];
+  }
+}
+
+class _CountingLoader extends PlaylistLoadSession {
+  _CountingLoader({required super.playlist, required super.database});
+
+  int reads = 0;
+
+  @override
+  List<Video> get videos => _CountingRows(super.videos, () => reads++);
 }
 
 class _UnusedPlayer implements PlayerCubit {
@@ -134,6 +159,29 @@ void main() {
     expect(cubit.state.loading, isFalse);
     expect(cubit.state.playlist.videos, isEmpty);
     expect(cubit.state.playlist.videoCount, 0);
+  });
+
+  test('retry reloads page one when the refresh after deletion failed',
+      () async {
+    final removal = cubit.removeVideoFromPlayList(video);
+    await waitForDeletion(1);
+    playlists.deletions.single.complete();
+    await waitForPages(1);
+    playlists.pages.single.completeError(StateError('offline'));
+    await removal;
+    expect(cubit.state.error, isNotEmpty);
+    expect(cubit.loader.complete, isFalse);
+
+    final retry = cubit.getAllVideos();
+    await waitForPages(2);
+    expect(playlists.requestedPages, [1, 1]);
+    playlists.pages.last.complete(playlist.copyWith(videoCount: 0, videos: []));
+    await retry;
+    expect(playlists.deletions, hasLength(1));
+    expect(cubit.state.error, isEmpty);
+    expect(cubit.loader.complete, isTrue);
+    expect(cubit.state.playlist.videos, isEmpty);
+    expect(cubit.loader.videos, isEmpty);
   });
 
   test('successful deletion invalidates a late page from the previous list',
@@ -226,6 +274,38 @@ void main() {
     expect(entries.map((entry) => entry.indexId), ['index', 'exact-copy']);
   });
 
+  test('playlist actions traverse each loaded occurrence at most once',
+      () async {
+    final rows = List.generate(
+        2048,
+        (i) =>
+            Video(videoId: 'copy${i % 2}', indexId: 'index$i', isListed: true));
+    final listing = playlist.copyWith(
+        playlistId: 'PLpublic',
+        type: 'playlist',
+        isListed: true,
+        videos: rows,
+        videoCount: rows.length);
+    final loader = _CountingLoader(playlist: listing, database: db);
+    await cubit.close();
+    cubit = PlaylistCubit(PlaylistState(playlist: listing), _UnusedPlayer(),
+        loadSession: loader);
+    await loader.ready;
+    final entries = loader.playlist.videos;
+    loader.reads = 0;
+    final preview = entries.first.copyWith(isListed: false);
+    expect(loader.watchEntry(preview).isListed, isTrue);
+    expect(loader.reads, 1);
+    expect(cubit.playbackInstanceEntry(entries.first)?.indexId, 'index0');
+    expect(loader.reads, 1);
+    for (final entry in entries.reversed.take(24)) {
+      expect(cubit.playbackInstanceEntry(entry)?.indexId, entry.indexId);
+    }
+    expect(cubit.playbackInstanceEntry(entries.last.copyWith(videoId: 'other')),
+        isNull);
+    expect(loader.reads, entries.length);
+  });
+
   for (final restrictedType in [false, true]) {
     test(
         'a later restricted page retires public row access (type=$restrictedType)',
@@ -246,6 +326,7 @@ void main() {
       await waitForPages(2);
       final oldPublic = cubit.loader.videos.first;
       final oldPending = cubit.loader.videos.last;
+      expect(cubit.playbackInstanceEntry(oldPublic)?.canRoutePublicly, isTrue);
       expect(oldPublic.canRoutePublicly, isTrue);
       expect(oldPending.watchSource?.isProvisionalPlaylistOrigin, isTrue);
 
@@ -441,6 +522,177 @@ void main() {
     expect(await cubit.playbackRequest(video: entries[1]), isNull);
     expect(await cubit.playbackRequest(video: entries[3]), isNull);
     expect(cubit.playableVideos, hasLength(2));
+  });
+
+  test(
+      'resume overlaps requests but publishes only an ordered, identified occurrence',
+      () async {
+    final entries = assignPlaylistEntryIds([
+      for (var i = 0; i < 4; i++) Video(videoId: 'row-$i', indexId: 'id-$i'),
+      video,
+      const Video(videoId: 'next', indexId: 'next'),
+    ]);
+    await PlaylistProgressService.forProfile(db, db.profileId)
+        .save(cubit.reference!, entries[4], entries: entries);
+    final listing = playlist.copyWith(videoCount: 8, videos: []);
+    await replacePlaylist(listing);
+    await waitForPages(1);
+    playlists.pages.first.complete(listing.copyWith(videos: [
+      video.copyWith(indexId: null),
+      entries.last,
+    ]));
+    await waitForPages(3);
+    expect(playlists.requestedPages, [1, 2, 3]);
+    expect(cubit.resumeDetails.target, isNull);
+
+    // Page three arrives first. Even an explicit continuation cannot skip a
+    // gap, use the earlier unnumbered duplicate or follow the saved neighbor.
+    playlists.pages[2].complete(listing.copyWith(videos: [video, entries[0]]));
+    await Future<void>.delayed(Duration.zero);
+    expect(cubit.loader.videos, hasLength(2));
+    expect(
+        await cubit.playbackRequest(resume: true, acceptMissing: true), isNull);
+    playlists.pages[1]
+        .complete(listing.copyWith(videos: entries.sublist(1, 3)));
+    await waitForPages(4);
+    expect(cubit.loader.complete, isFalse);
+    final request = await cubit.playbackRequest(resume: true);
+    expect(request?.startIndex, 4);
+    expect(request?.videos[4].indexId, video.indexId);
+    expect(request?.videos.map((row) => row.videoId),
+        ['saved', 'next', 'row-1', 'row-2', 'saved', 'row-0']);
+    playlists.pages.last.complete(listing.copyWith(videos: [
+      entries[3],
+      const Video(videoId: 'last'),
+    ]));
+    await Future<void>.delayed(Duration.zero);
+    expect(cubit.loader.complete, isTrue);
+  });
+
+  test('page retries preserve occurrence IDs and refresh starts a new list',
+      () async {
+    const repeat = Video(videoId: 'saved');
+    const first = Video(videoId: 'saved', indexId: 'a', queueEntryId: 'q');
+    const second = Video(videoId: 'saved', indexId: 'b', queueEntryId: 'q');
+    const third = Video(videoId: 'saved', indexId: 'c', queueEntryId: 'q#1');
+    final listing = playlist.copyWith(videoCount: 6, videos: []);
+    await replacePlaylist(listing);
+    await waitForPages(1);
+    playlists.pages.first.complete(listing.copyWith(videos: [first, repeat]));
+    await waitForPages(2);
+    final prefix = cubit.loader.videos;
+    playlists.pages[1]
+        .complete(listing.copyWith(videos: [first, third, repeat]));
+    await waitForPages(3);
+    final failure = cubit.loader.changes.firstWhere((s) => s.error != null);
+    playlists.pages[2].completeError(StateError('offline'));
+    await failure;
+    final retry = cubit.getAllVideos();
+    await waitForPages(4);
+    playlists.pages.last
+        .complete(listing.copyWith(videos: [third, second, repeat]));
+    await retry;
+    expect(playlists.requestedPages, [1, 2, 3, 3]);
+    expect(prefix, hasLength(2));
+    expect(cubit.loader.videos.take(2), prefix);
+    expect(cubit.loader.videos.map((e) => e.queueEntryId), [
+      'q',
+      'playlist:["video","saved",1]',
+      'q#1',
+      'playlist:["video","saved",3]',
+      'q#2',
+      'playlist:["video","saved",5]',
+    ]);
+
+    final refresh = cubit.loader.refresh();
+    await waitForPages(5);
+    playlists.pages.last
+        .complete(listing.copyWith(videoCount: 2, videos: [second, repeat]));
+    await refresh;
+    expect(cubit.loader.videos.map((e) => e.queueEntryId),
+        ['q', 'playlist:["video","saved",1]']);
+  });
+
+  test('a failed lookahead waits for retry before offering a missing successor',
+      () async {
+    final entries = assignPlaylistEntryIds([
+      for (var i = 0; i < 4; i++) Video(videoId: 'row-$i', indexId: 'id-$i'),
+      video,
+      const Video(videoId: 'next', indexId: 'next'),
+    ]);
+    await PlaylistProgressService.forProfile(db, db.profileId)
+        .save(cubit.reference!, entries[4], entries: entries);
+    final listing = playlist.copyWith(videoCount: 6, videos: []);
+    await replacePlaylist(listing);
+    await waitForPages(1);
+    playlists.pages.first
+        .complete(listing.copyWith(videos: [entries[0], entries.last]));
+    await waitForPages(3);
+    playlists.pages[2].completeError(StateError('offline'));
+    await Future<void>.delayed(Duration.zero);
+    playlists.pages[1]
+        .complete(listing.copyWith(videos: entries.sublist(1, 3)));
+    await Future<void>.delayed(Duration.zero);
+    expect(cubit.state.error, contains('offline'));
+    expect(cubit.playableVideos, hasLength(4));
+    expect(cubit.resumeDetails.target, isNull);
+    final retry = cubit.getAllVideos();
+    await waitForPages(4);
+    expect(playlists.requestedPages, [1, 2, 3, 3]);
+    playlists.pages.last.complete(listing.copyWith(videos: [
+      entries[3],
+      const Video(videoId: 'replacement'),
+    ]));
+    await retry;
+    expect(cubit.state.error, isEmpty);
+    expect(cubit.resumeDetails.target?.missing, isTrue);
+    expect(await cubit.playbackRequest(resume: true), isNull);
+    expect(
+        (await cubit.playbackRequest(resume: true, acceptMissing: true))
+            ?.startIndex,
+        1);
+  });
+
+  test('an early rate limit stops resume paging until the failed page recovers',
+      () async {
+    final entries = assignPlaylistEntryIds([
+      for (var i = 0; i < 12; i++) Video(videoId: 'row-$i', indexId: 'id-$i'),
+    ]);
+    await PlaylistProgressService.forProfile(db, db.profileId)
+        .save(cubit.reference!, entries[8], entries: entries);
+    final listing = playlist.copyWith(videoCount: entries.length, videos: []);
+    Playlist page(int number) =>
+        listing.copyWith(videos: entries.sublist((number - 1) * 2, number * 2));
+    await replacePlaylist(listing);
+    await waitForPages(1);
+    playlists.pages.first.complete(page(1));
+    await waitForPages(3);
+    final limited = InvidiousServiceError('Rate limited',
+        statusCode: 429, retryAfter: const Duration(seconds: 30));
+    playlists.pages[2].completeError(limited);
+    await Future<void>.delayed(Duration.zero);
+    playlists.pages[1].complete(page(2));
+    await Future<void>.delayed(Duration.zero);
+    expect(playlists.requestedPages, [1, 2, 3]);
+    expect(cubit.loader.error, same(limited));
+    expect(cubit.playableVideos, hasLength(4));
+    expect(cubit.resumeDetails.target, isNull);
+
+    final retry = cubit.getAllVideos();
+    await waitForPages(4);
+    expect(playlists.requestedPages, [1, 2, 3, 3]);
+    playlists.pages[3].complete(page(3));
+    await waitForPages(6);
+    expect(playlists.requestedPages, [1, 2, 3, 3, 4, 5]);
+    playlists.pages[4].complete(page(4));
+    playlists.pages[5].complete(page(5));
+    await waitForPages(7);
+    expect(cubit.resumeDetails.target?.index, 8);
+    playlists.pages.last.complete(page(6));
+    await retry;
+    expect(cubit.loader.complete, isTrue);
+    expect(cubit.loader.error, isNull);
+    expect(cubit.playableVideos, hasLength(12));
   });
 
   test('explicit resume keeps precise time beyond the watched threshold',

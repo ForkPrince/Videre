@@ -23,6 +23,7 @@ import com.ryanheise.audioservice.AudioServiceActivity
 import com.kasem.receive_sharing_intent.ReceiveSharingIntentPlugin
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.embedding.engine.plugins.PluginRegistry
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -47,6 +48,7 @@ class MainActivity : AudioServiceActivity() {
     private var gatewayChannel: MethodChannel? = null
     private var gatewayBrowser: GatewayAuthBrowser? = null
     private var torBrowserChannel: MethodChannel? = null
+    private var instancePlayerChannel: MethodChannel? = null
     private var musicAndroidSettingsChannel: MethodChannel? = null
     private var autoPip = false
     private var watchSubtitlePickerActive = false
@@ -58,6 +60,8 @@ class MainActivity : AudioServiceActivity() {
     private class FileRequest(val result: MethodChannel.Result, val bytes: ByteArray?, val method: String) {
         val image get() = method == "openPlaylistCover"
         val takeout get() = method == "openTakeout"
+        val opml get() = method == "openOpml"
+        val playlistExport get() = method == "openPlaylistExport"
         val m3u get() = method == "openM3u" || method == "createM3u"
     }
     private data class M3uOutput(val token: String, val uri: Uri)
@@ -136,6 +140,12 @@ class MainActivity : AudioServiceActivity() {
         torBrowserChannel = MethodChannel(messenger, "videre/tor_browser").also {
             it.setMethodCallHandler(torBrowser::handle)
         }
+        instancePlayerChannel = MethodChannel(messenger, "videre/instance_player").also {
+            it.setMethodCallHandler { call, result ->
+                if (call.method == "open") result.success(openInstancePlayer(call.arguments))
+                else result.notImplemented()
+            }
+        }
         val musicAndroidSettings = MusicAndroidSettingsLauncher(this)
         musicAndroidSettingsChannel = MethodChannel(messenger, "videre/music_android_settings").also {
             it.setMethodCallHandler(musicAndroidSettings::handle)
@@ -147,7 +157,8 @@ class MainActivity : AudioServiceActivity() {
             finishM3uOutput(call, result)
             return
         }
-        if (call.method !in setOf("save", "open", "openTakeout", "openPlaylistCover", "openM3u", "createM3u")) {
+        if (call.method !in setOf("save", "open", "openTakeout", "openPlaylistCover", "openM3u", "createM3u",
+                "openOpml", "openPlaylistExport")) {
             result.notImplemented()
             return
         }
@@ -208,6 +219,14 @@ class MainActivity : AudioServiceActivity() {
                 putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/csv", "text/comma-separated-values",
                     "text/plain", "application/csv", "application/zip", "application/x-zip-compressed",
                     "application/octet-stream"))
+            }
+            else if (request.opml || request.playlistExport) {
+                addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+                val types = arrayOf("application/xml", "text/xml", "text/plain", "application/octet-stream")
+                val extraTypes = if (request.opml) {
+                    arrayOf("text/x-opml", "application/x-opml", "application/opml+xml", "text/opml")
+                } else arrayOf("application/json")
+                putExtra(Intent.EXTRA_MIME_TYPES, types + extraTypes)
             }
             else if (!saving) putExtra(Intent.EXTRA_MIME_TYPES,
                 arrayOf("application/json", "text/plain", "application/octet-stream"))
@@ -290,15 +309,21 @@ class MainActivity : AudioServiceActivity() {
                     }
                     mapOf("name" to name.take(1024), "text" to text, "location" to location)
                 } else if (request.image) readDocument(uri)
-                else decodeUtf8(readDocument(uri))
+                else decodeUtf8(readDocument(uri, if (request.opml) 1024 * 1024 else MAX_FILE_BYTES))
                 mainHandler.post { finishFile(request, value) }
             } catch (error: TakeoutFiles.ReadError) {
                 mainHandler.post { finishFile(request, error = error.code, message = error.message) }
             } catch (_: FileTooLarge) {
-                mainHandler.post { finishFile(request, error = "FILE_TOO_LARGE", message = "Files must be no larger than 10 MiB.") }
+                mainHandler.post { finishFile(request, error = "FILE_TOO_LARGE", message =
+                    if (request.opml) "OPML files must be no larger than 1 MiB." else "Files must be no larger than 10 MiB.") }
             } catch (_: CharacterCodingException) {
                 mainHandler.post { finishFile(request, error = "INVALID_UTF8", message =
-                    if (request.m3u) "Choose an M3U8 file encoded in UTF-8." else "Choose a UTF-8 JSON file.") }
+                    when {
+                        request.m3u -> "Choose an M3U8 file encoded in UTF-8."
+                        request.opml -> "Choose an OPML file encoded in UTF-8."
+                        request.playlistExport -> "Choose a playlist export file encoded in UTF-8."
+                        else -> "Choose a UTF-8 JSON file."
+                    }) }
             } catch (_: Exception) {
                 if (creatingM3u) discardM3uOutput(uri)
                 mainHandler.post {
@@ -316,14 +341,14 @@ class MainActivity : AudioServiceActivity() {
             }
         }
 
-    private fun readDocument(uri: Uri): ByteArray =
+    private fun readDocument(uri: Uri, maxBytes: Int = MAX_FILE_BYTES): ByteArray =
         (contentResolver.openInputStream(uri) ?: throw IOException()).use { input ->
             val output = ByteArrayOutputStream()
             val buffer = ByteArray(8192)
             while (true) {
                 val count = input.read(buffer)
                 if (count == -1) break
-                if (output.size() + count > MAX_FILE_BYTES) throw FileTooLarge()
+                if (output.size() + count > maxBytes) throw FileTooLarge()
                 output.write(buffer, 0, count)
             }
             output.toByteArray()
@@ -384,6 +409,8 @@ class MainActivity : AudioServiceActivity() {
         musicAndroidSettingsChannel = null
         torBrowserChannel?.setMethodCallHandler(null)
         torBrowserChannel = null
+        instancePlayerChannel?.setMethodCallHandler(null)
+        instancePlayerChannel = null
         gatewayChannel?.setMethodCallHandler(null)
         gatewayChannel = null
         gatewayBrowser?.close()
@@ -463,43 +490,26 @@ class MainActivity : AudioServiceActivity() {
 internal fun prepareMediaFlutterEngine(engine: FlutterEngine) {
     // Remove the legacy parser before Activity attachment so only Videre's
     // retained inbox interprets incoming links.
-    engine.plugins.remove(ReceiveSharingIntentPlugin::class.java)
-    if (!engine.plugins.has(VidereNetworkPlugin::class.java)) {
-        engine.plugins.add(VidereNetworkPlugin())
-    }
-    if (!engine.plugins.has(DownloadStoragePlugin::class.java)) {
-        engine.plugins.add(DownloadStoragePlugin())
-    }
-    if (!engine.plugins.has(LocalMusicPlugin::class.java)) {
-        engine.plugins.add(LocalMusicPlugin())
-    }
-    if (!engine.plugins.has(IncomingLinksPlugin::class.java)) {
-        engine.plugins.add(IncomingLinksPlugin())
-    }
-    if (!engine.plugins.has(MusicVoiceSearchPlugin::class.java)) {
-        engine.plugins.add(MusicVoiceSearchPlugin())
-    }
-    if (!engine.plugins.has(MusicHomeWidgetPlugin::class.java)) {
-        engine.plugins.add(MusicHomeWidgetPlugin())
-    }
-    if (!engine.plugins.has(MusicLyricsScreenPlugin::class.java)) {
-        engine.plugins.add(MusicLyricsScreenPlugin())
-    }
-    if (!engine.plugins.has(MusicScreenPrivacyPlugin::class.java)) {
-        engine.plugins.add(MusicScreenPrivacyPlugin())
-    }
-    if (!engine.plugins.has(LocalMusicVideoPairingPlugin::class.java)) {
-        engine.plugins.add(LocalMusicVideoPairingPlugin())
-    }
-    if (!engine.plugins.has(MusicOutputPlugin::class.java)) {
-        engine.plugins.add(MusicOutputPlugin())
-    }
-    if (!engine.plugins.has(MusicWaveformPlugin::class.java)) {
-        engine.plugins.add(MusicWaveformPlugin())
-    }
-    if (!engine.plugins.has(AndroidAutoMediaPlugin::class.java)) {
-        engine.plugins.add(AndroidAutoMediaPlugin())
-    }
+    val plugins = engine.plugins
+    plugins.remove(ReceiveSharingIntentPlugin::class.java)
+    plugins.addIfMissing(::VidereNetworkPlugin)
+    plugins.addIfMissing(::OfflineDiscoveryPlugin)
+    plugins.addIfMissing(::DownloadStoragePlugin)
+    plugins.addIfMissing(::LocalMusicPlugin)
+    plugins.addIfMissing(::IncomingLinksPlugin)
+    plugins.addIfMissing(::MusicVoiceSearchPlugin)
+    plugins.addIfMissing(::MusicHomeWidgetPlugin)
+    plugins.addIfMissing(::MusicLyricsScreenPlugin)
+    plugins.addIfMissing(::MusicScreenPrivacyPlugin)
+    plugins.addIfMissing(::LocalMusicVideoPairingPlugin)
+    plugins.addIfMissing(::WatchCastPlugin)
+    plugins.addIfMissing(::MusicOutputPlugin)
+    plugins.addIfMissing(::MusicWaveformPlugin)
+    plugins.addIfMissing(::AndroidAutoMediaPlugin)
+}
+
+private inline fun <reified T : FlutterPlugin> PluginRegistry.addIfMissing(create: () -> T) {
+    if (!has(T::class.java)) add(create())
 }
 
 // The Dart subscription belongs to the engine, not to any individual Activity.
@@ -534,75 +544,125 @@ private class VidereNetworkPlugin : FlutterPlugin {
         }
     }
 
-    private fun readConnectivity(): Map<String, Boolean?> = runCatching {
-        val network = connectivity.activeNetwork
-        networkState(network?.let { connectivity.getNetworkCapabilities(it) }, network != null)
-    }.getOrElse { mapOf("wifi" to false, "connected" to null) }
+    // Opaque process-local tokens avoid exposing Android network handles,
+    // interface names, SSIDs, IP addresses, or other identifying information.
+    private val routeTokens = LinkedHashMap<Network, String>()
+    private var revision = 0L
+    private var lastState: Map<String, Any?>? = null
 
-    private fun networkState(
+    private fun token(network: Network): String = routeTokens.getOrPut(network) {
+        if (routeTokens.size >= 16) routeTokens.remove(routeTokens.keys.first())
+        UUID.randomUUID().toString()
+    }
+
+    private fun state(
+        network: Network?,
         capabilities: NetworkCapabilities?,
-        connected: Boolean,
-    ): Map<String, Boolean> = mapOf(
-        "wifi" to (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true),
-        // A private server can be reachable on a network with no Internet capability.
-        "connected" to connected,
-    )
+        blocked: Boolean,
+    ): Map<String, Any?> {
+        val transports = listOf(
+            NetworkCapabilities.TRANSPORT_WIFI to "wifi",
+            NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
+            NetworkCapabilities.TRANSPORT_ETHERNET to "ethernet",
+            NetworkCapabilities.TRANSPORT_VPN to "vpn",
+            NetworkCapabilities.TRANSPORT_BLUETOOTH to "bluetooth",
+        ).filter { capabilities?.hasTransport(it.first) == true }.map { it.second }
+        val connected = network != null && !blocked
+        val ready = connected && capabilities != null &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED))
+        return mapOf(
+            "wifi" to (connected && transports.contains("wifi")),
+            "connected" to connected,
+            "ready" to ready,
+            "blocked" to blocked,
+            "routeId" to network?.let(::token),
+            "transports" to transports,
+        )
+    }
+
+    private fun revise(state: Map<String, Any?>): Map<String, Any?> {
+        if (lastState != state) {
+            ++revision
+            lastState = state
+        }
+        return state + ("revision" to revision)
+    }
+
+    private fun readConnectivity(): Map<String, Any?> = runCatching {
+        // Once callbacks are registered, their serialized snapshot is the
+        // authority, including blocked status which synchronous APIs lack.
+        val cached = lastState
+        if (networkCallback != null && cached != null) {
+            cached + ("revision" to revision)
+        } else {
+            val network = connectivity.activeNetwork
+            revise(state(network, network?.let { connectivity.getNetworkCapabilities(it) }, false))
+        }
+    }.getOrElse { mapOf("wifi" to false, "connected" to null) }
 
     private fun watchNetwork(events: EventChannel.EventSink) {
         stopWatchingNetwork()
+        val initialNetwork = runCatching { connectivity.activeNetwork }.getOrNull()
+        val initialCapabilities = runCatching {
+            initialNetwork?.let { connectivity.getNetworkCapabilities(it) }
+        }.getOrNull()
         val callback = object : ConnectivityManager.NetworkCallback() {
-            private var currentNetwork: Network? = null
-            private var currentCapabilities: NetworkCapabilities? = null
+            // Callback state and method reads are serialized on the main thread.
+            private var currentNetwork: Network? = initialNetwork
+            private var currentCapabilities: NetworkCapabilities? = initialCapabilities
             private var blocked = false
 
             override fun onAvailable(network: Network) {
-                currentNetwork = network
-                currentCapabilities = null
-                blocked = false
-                // Android 7 does not always send capabilities after onAvailable.
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-                    mainHandler.post {
-                        if (networkCallback === this) events.success(readConnectivity())
-                    }
+                mainHandler.post {
+                    if (networkCallback !== this) return@post
+                    if (currentNetwork == network && currentCapabilities != null) return@post
+                    currentNetwork = network
+                    currentCapabilities = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                        runCatching { connectivity.getNetworkCapabilities(network) }.getOrNull()
+                    } else null
+                    blocked = false
+                    publish()
                 }
             }
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                if (network == currentNetwork) {
+                mainHandler.post {
+                    if (networkCallback !== this || currentNetwork != network) return@post
                     currentCapabilities = capabilities
-                    publishCurrentNetwork()
+                    publish()
                 }
             }
 
             override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
-                if (network == currentNetwork) {
+                mainHandler.post {
+                    if (networkCallback !== this || currentNetwork != network) return@post
                     this.blocked = blocked
-                    publishCurrentNetwork()
+                    publish()
                 }
             }
 
             override fun onLost(network: Network) {
-                if (network == currentNetwork) {
+                mainHandler.post {
+                    if (networkCallback !== this || currentNetwork != network) return@post
                     currentNetwork = null
                     currentCapabilities = null
-                    publishCurrentNetwork()
+                    blocked = false
+                    publish()
                 }
             }
 
-            private fun publishCurrentNetwork() {
-                val status = networkState(
-                    if (blocked) null else currentCapabilities,
-                    currentNetwork != null && !blocked,
-                )
-                mainHandler.post { if (networkCallback === this) events.success(status) }
+            private fun publish() {
+                events.success(revise(state(currentNetwork, currentCapabilities, blocked)))
             }
         }
         networkCallback = callback
         try {
             connectivity.registerDefaultNetworkCallback(callback)
-            events.success(readConnectivity())
+            events.success(revise(state(initialNetwork, initialCapabilities, false)))
         } catch (_: RuntimeException) {
             networkCallback = null
+            lastState = null
             events.error("NETWORK_UNAVAILABLE", "Could not monitor this device's connection.", null)
         }
     }
@@ -610,6 +670,7 @@ private class VidereNetworkPlugin : FlutterPlugin {
     private fun stopWatchingNetwork() {
         networkCallback?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
         networkCallback = null
+        lastState = null
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {

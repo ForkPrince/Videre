@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:clipious/music/models/music_artist.dart';
+import 'package:clipious/music/models/music_library_entry.dart';
 import 'package:clipious/utils/models/image_object.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/video.dart';
@@ -76,6 +77,53 @@ void main() {
     expect(catalog.artistNavigationCredits.last.id, 'UC1234567890123456789012');
   });
 
+  test('playback keeps a matching Topic link when replacing the upload label',
+      () {
+    const id = 'UC1234567890123456789012';
+    const response =
+        Video(videoId: 'song', author: 'Singer - Topic', authorId: id);
+    const queued = Video(
+        videoId: 'song',
+        musicMetadata: MusicMetadata(title: 'Song', artist: 'Singer'));
+    final resolved = response.preservingMusicMetadataFrom(queued);
+    expect(resolved.author, 'Singer');
+    final credit = resolved.musicMetadata!.artistCredits.single;
+    expect(credit.name, 'Singer');
+    expect(credit.id, id);
+    expect(credit.inferredFromUploader, isTrue);
+    for (final author in ['Other - Topic', 'Singer Fan']) {
+      final other =
+          response.copyWith(author: author).preservingMusicMetadataFrom(queued);
+      expect(other.musicMetadata!.artistCredits, isEmpty);
+    }
+    const original = 'UCabcdefghijklmnopqrstuv';
+    const explicit = MusicArtistCredit(name: 'Singer', id: original);
+    const guest = MusicArtistCredit(name: 'Singer');
+    for (final credits in [
+      [explicit],
+      [guest, guest]
+    ]) {
+      final metadata = MusicMetadata(
+          title: 'Song', artist: 'Singer', artistCredits: credits);
+      expect(
+          response.resolveMusicMetadata(metadata).artistCredits, same(credits));
+    }
+  });
+
+  test('a saved Topic label cannot redirect an artist to another uploader', () {
+    const queued = Video(
+        videoId: 'song',
+        musicMetadata: MusicMetadata(title: 'Song', artist: 'Singer - Topic'));
+    const response = Video(
+        videoId: 'song', author: 'Other', authorId: 'UC1234567890123456789012');
+    final resolved = response.preservingMusicMetadataFrom(queued);
+    expect(resolved.author, 'Singer - Topic');
+    expect(playingArtistCredits(resolved.musicMetadata!, resolved).single.id,
+        isNull);
+    expect(resolved.resolveMusicMetadata(resolved.musicMetadata!).artistCredits,
+        isEmpty);
+  });
+
   test('playback fills a saved song ID and missing artist with upload details',
       () {
     const id = 'abcdefghijk';
@@ -133,13 +181,20 @@ void main() {
     expect(resolved.musicMetadata!.thumbnails, isEmpty);
     expect(resolved.queueEntryId, queued.queueEntryId);
     expect(resolved.genre, response.genre);
+    final hydrated = response.copyWith(
+        videoThumbnails: [freshFrame]).preservingMusicMetadataFrom(queued);
+    expect(hydrated.videoThumbnails.map((image) => image.url),
+        [freshFrame.url, '/vi/$id/mqdefault.jpg']);
     expect(
-        response
-            .copyWith(videoThumbnails: [freshFrame])
+        hydrated
             .preservingMusicMetadataFrom(queued)
             .videoThumbnails
-            .single,
-        same(freshFrame));
+            .map((image) => image.url),
+        [freshFrame.url, '/vi/$id/mqdefault.jpg']);
+    expect(
+        hydrated.preservingMusicMetadataFrom(queued
+            .copyWith(videoId: 'otherSong01', videoThumbnails: [wrongFrame])),
+        same(hydrated));
     expect(
         response
             .preservingMusicMetadataFrom(queued.copyWith(musicMetadata: null))
@@ -177,5 +232,45 @@ void main() {
     expect(video.formatStreams!.single.container, isNull);
     expect(video.formatStreams!.single.qualityLabel, isNull);
     expect(video.adaptiveFormats, hasLength(1));
+  });
+
+  test('numeric stream fields normalize without inventing byte identity', () {
+    final video = Video.fromJson({
+      'videoId': 'recording',
+      'adaptiveFormats': [
+        {
+          'url': '/videoplayback?itag=140',
+          'type': 'audio/mp4',
+          'itag': 140,
+          'bitrate': 128000,
+          'clen': 8300
+        },
+        {
+          'url': '/videoplayback?itag=251',
+          'type': 'audio/webm',
+          'itag': '251',
+          'lmt': 123,
+          'bitrate': '160000'
+        },
+        {'url': 42, 'itag': 1, 'type': 'audio/mp4'},
+        {'url': '/videoplayback', 'itag': [], 'type': 'audio/mp4'},
+      ],
+      'formatStreams': [
+        {'url': '/videoplayback?itag=18', 'itag': 18, 'type': 'video/mp4'},
+        {'url': '/videoplayback', 'itag': true, 'type': 'video/mp4'},
+      ],
+    });
+    final audio = video.adaptiveFormats!;
+    expect(audio.map((row) => row.itag), ['140', '251']);
+    expect(audio.map((row) => row.bitrate), ['128000', '160000']);
+    expect(audio.map((row) => row.clen), ['8300', null]);
+    expect(audio.map((row) => row.lmt), [null, '123']);
+    expect(video.formatStreams!.single.itag, '18');
+    expect(
+        Video.fromJson(jsonDecode(jsonEncode(video)))
+            .adaptiveFormats!
+            .first
+            .lmt,
+        isNull);
   });
 }

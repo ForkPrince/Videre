@@ -485,6 +485,15 @@ void main() {
     await tester.pumpAndSettle();
     expect(player.chronologicalQueues.last.ids, ['a', 'a']);
     expect(player.chronologicalQueues.last.startIndex, 1);
+
+    await tester.enterText(query, '   ');
+    await tester.pumpAndSettle();
+    expect(songB, findsOneWidget);
+    await tester.enterText(query, '  ARTIST   alpha ');
+    await tester.pumpAndSettle();
+    expect(songB, findsNothing);
+    expect(newerA, findsOneWidget);
+    expect(olderA, findsOneWidget);
   });
 
   testWidgets('Every listen removes only confirmed occurrences of a song',
@@ -677,6 +686,37 @@ void main() {
     expect(find.text('Original profile song'), findsNothing);
     expect(find.text('Other profile song'), findsNothing);
   });
+
+  for (final everyListen in [false, true]) {
+    testWidgets(
+        'history refresh keeps keyboard focus on the same event (every listen: $everyListen)',
+        (tester) async {
+      await tester.runAsync(() => seed(db, 'original', 'First song'));
+      await show(tester);
+      if (everyListen) {
+        await tester.tap(find.text('Every listen'));
+        await tester.pumpAndSettle();
+      }
+      final title = find.text('First song');
+      Focus.of(tester.element(title)).requestFocus();
+      await tester.pumpAndSettle();
+      expect(Focus.of(tester.element(title)).hasFocus, isTrue);
+
+      await tester.runAsync(() => seed(db, 'later', 'New song', order: 1));
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(find.text('New song')).dy,
+          lessThan(tester.getTopLeft(title).dy));
+      expect(Focus.of(tester.element(title)).hasFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      if (everyListen) {
+        expect(player.chronologicalQueues.single.ids, ['later', 'original']);
+        expect(player.chronologicalQueues.single.startIndex, 1);
+      } else {
+        expect(player.queues.single, ['original']);
+      }
+    });
+  }
 
   testWidgets('TV Select opens Find and Back returns focus after selection',
       (tester) async {

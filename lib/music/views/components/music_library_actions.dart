@@ -1,3 +1,4 @@
+import 'package:clipious/downloads/views/components/playable_downloads.dart';
 import 'dart:async';
 import 'dart:ui' show SemanticsRole;
 
@@ -27,6 +28,7 @@ import 'package:clipious/music/services/on_device_music_downloads.dart';
 import 'package:clipious/music/services/music_catalog_service.dart';
 import 'package:clipious/music/services/local_music_video_pairings.dart';
 import 'package:clipious/music/services/music_library_service.dart';
+import 'package:clipious/network/activity_instance_route.dart';
 import 'package:clipious/network/network_proxy.dart';
 import 'package:clipious/music/services/music_passage_bookmarks.dart';
 import 'package:clipious/music/services/music_song_radio.dart';
@@ -44,6 +46,8 @@ import 'package:clipious/playlists/models/playlist_reference.dart';
 import 'package:clipious/recommendations/recommendation_service.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/server.dart';
+import 'package:clipious/settings/models/instance_activity_preferences.dart'
+    show InstanceActivityPreferences;
 import 'package:clipious/utils/interfaces/db.dart';
 import 'package:clipious/utils.dart'
     show showSafeModalBottomSheet, showSharingSheet;
@@ -104,9 +108,15 @@ class MusicLibrarySession {
   final MusicLibraryService library;
   final RecommendationService _recommendations;
   final int _recommendationGeneration;
+  final PlaylistReference? _recommendationSource;
+  final String? _recommendationSourceKey;
 
-  MusicLibrarySession(this.app)
+  MusicLibrarySession(this.app,
+      {PlaylistReference? recommendationSource,
+      String? recommendationSourceKey})
       : _initial = app.state,
+        _recommendationSource = recommendationSource,
+        _recommendationSourceKey = recommendationSourceKey,
         _profileId = db.profileId,
         _service = service,
         _playlistOwner = db.forProfile(db.profileId),
@@ -126,6 +136,20 @@ class MusicLibrarySession {
       app.state.sessionRevision == _initial.sessionRevision &&
       app.state.server == _initial.server;
 
+  Server? get _mixServer {
+    final preference = InstanceActivityPreferences.preference(
+        _playlistOwner, InstanceActivity.music);
+    if (preference.primaryChoice == null) return _initial.server;
+    return InstanceActivityPreferences.resolvePrimary(
+        _playlistOwner, InstanceActivity.music, _initial.server,
+        preference: preference);
+  }
+
+  late final Server? _menuMixServer = _mixServer;
+
+  bool get _mixCurrent =>
+      isCurrent && _menuMixServer != null && _menuMixServer == _mixServer;
+
   Future<T?> showDialog<T>(BuildContext context, WidgetBuilder builder) async {
     if (!isCurrent) return null;
     final navigator = Navigator.of(context);
@@ -138,7 +162,9 @@ class MusicLibrarySession {
     try {
       return await navigator.push(route);
     } finally {
-      await changes.cancel();
+      // Cancellation stops delivery immediately. The caller can show the
+      // dialog result while the stream finishes cleaning up.
+      unawaited(changes.cancel());
     }
   }
 
@@ -149,6 +175,47 @@ class MusicLibrarySession {
   List<Playlist> get playlists {
     _requireCurrent();
     return _service.getLocalPlaylists(database: _playlistOwner);
+  }
+
+  Future<bool> hasOfflineSource(Video entry, bool Function() isCurrent) async {
+    final database = db;
+    if (database.getDownloadByVideoId(entry.videoId) == null) return false;
+    final account = entry.watchSource?.resolve(database);
+    if (entry.watchSource != null && account == null) {
+      throw const MusicPlaylistAccessChanged();
+    }
+    // Match player startup. A public song may have a Music first choice,
+    // while a playlist member can be bound to its originating account.
+    final activity = entry.canRoutePublicly || account != null
+        ? await ActivityInstanceRoute.resolve(database, InstanceActivity.music,
+            publicContent: entry.canRoutePublicly,
+            originatingAccount: account,
+            allowSharedBackups: false)
+        : null;
+    final route = activity?.requiresScopedPlayback == true ? activity : null;
+    bool current() =>
+        isCurrent() &&
+        identical(database, db) &&
+        activity?.isCurrentPrimary() != false &&
+        activity?.hasCurrentPreference != false;
+    if (!current()) throw const MusicPlaylistAccessChanged();
+    final saved = admittedMusicDownload(await prepareDownloadedPlaybackVideo(
+      database: database,
+      video: entry,
+      server: route?.primary,
+      requireSelectedAccount: route == null,
+      audioOnly: true,
+      isCurrent: current,
+    ));
+    if (!current()) throw const MusicPlaylistAccessChanged();
+    if (saved == null) return false;
+    final proof =
+        await DownloadStorage().musicFileProof(saved, verifyCompletion: true);
+    if (!current()) throw const MusicPlaylistAccessChanged();
+    if (proof == null) {
+      throw StateError('The saved Music file could not be verified.');
+    }
+    return true;
   }
 
   List<DeletedMusicPlaylist> get recentlyDeletedPlaylists {
@@ -173,7 +240,7 @@ class MusicLibrarySession {
     bool Function()? canSave,
   }) async {
     _requireCurrent();
-    final changed = await _service.appendLocalPlaylistEntries(
+    final result = await _service.appendLocalPlaylistEntriesWithResult(
       playlistId,
       videos,
       allowDuplicates: allowDuplicates,
@@ -182,19 +249,25 @@ class MusicLibrarySession {
       isCurrent: () => isCurrent && canSave?.call() != false,
     );
     _requireCurrent();
-    if (changed == 0) return 0;
+    if (result.changed == 0) return 0;
     library.notifyChanged();
-    _learnPlaylistSave(videos);
-    return changed;
+    if (result.appended > 0) _learnPlaylistAdds(videos, [playlistId]);
+    return result.changed;
   }
 
-  void _learnPlaylistSave(List<Video> videos) {
+  void _learnPlaylistAdds(List<Video> videos, Iterable<String> playlistIds) {
     // An explicit single-song save is useful feedback. A whole imported or
     // bulk-saved playlist must not look like listening to every recording.
     if (videos.length == 1 &&
         videos.single.musicMetadata != null &&
         !isLocalMusicPlaybackId(videos.single.videoId)) {
-      unawaited(_learnSaved(videos.single));
+      for (final id in playlistIds) {
+        unawaited(_learnSaved(videos.single,
+            destination: PlaylistReference(
+                kind: PlaylistSourceKind.local,
+                playlistId: id,
+                profileId: _profileId)));
+      }
     }
   }
 
@@ -212,8 +285,11 @@ class MusicLibrarySession {
     final result = await _service.updateLocalPlaylistMemberships(song, draft,
         database: db.forProfile(_profileId), isCurrent: canApply);
     if (deviceUnavailable) throw StateError('The device song is unavailable.');
-    if (result.changed > 0) library.notifyChanged();
-    return result;
+    if (result.changed > 0) {
+      library.notifyChanged();
+      _learnPlaylistAdds([song], result.added);
+    }
+    return (changed: result.changed, skipped: result.skipped);
   }
 
   Future<bool> createPlaylist(
@@ -233,8 +309,28 @@ class MusicLibrarySession {
     _requireCurrent();
     await library.markLocalPlaylist(id);
     _requireCurrent();
-    _learnPlaylistSave(videos);
+    _learnPlaylistAdds(videos, [id]);
     return true;
+  }
+
+  /// A populated Music playlist is recognized from its song metadata.
+  Future<String?> importPlaylist(
+    String name,
+    List<Video> videos, {
+    required bool Function() canSave,
+  }) async {
+    _requireCurrent();
+    if (videos.isEmpty || videos.any((video) => video.musicMetadata == null)) {
+      throw ArgumentError('An imported Music playlist must contain songs');
+    }
+    final id = await _service.createLocalPlaylistWithEntries(
+      name,
+      videos,
+      database: _playlistOwner,
+      isCurrent: () => isCurrent && canSave(),
+    );
+    if (id != null) library.notifyChanged();
+    return id;
   }
 
   Future<bool> renamePlaylist(PlaylistReference source, String name) async {
@@ -267,9 +363,11 @@ class MusicLibrarySession {
   }
 
   Future<void> setBookmark(MusicLibraryEntry entry,
-      {required bool saved, bool onlyIfAbsent = false}) async {
+      {required bool saved,
+      bool onlyIfAbsent = false,
+      String? recommendationSourceKey}) async {
     _requireCurrent();
-    var didSave = saved;
+    var didSave = saved && library.savedSong(entry.id) == null;
     if (saved && onlyIfAbsent) {
       didSave = await library.saveIfAbsent(entry);
     } else if (saved) {
@@ -279,7 +377,8 @@ class MusicLibrarySession {
     }
     _requireCurrent();
     if (didSave && entry.kind == MusicLibraryKind.song) {
-      unawaited(_learnSaved(entry.toVideo()));
+      unawaited(
+          _learnSaved(entry.toVideo(), sourceKey: recommendationSourceKey));
     }
   }
 
@@ -288,16 +387,20 @@ class MusicLibrarySession {
     return library.setSongLiked(song, liked: liked);
   }
 
-  Future<void> _learnSaved(Video video) async {
+  Future<void> _learnSaved(Video video,
+      {PlaylistReference? destination, String? sourceKey}) async {
     if (!isCurrent ||
-        !_recommendations.learningEnabled(RecommendationDomain.music) ||
+        !_recommendations.canDiscoverInterests(RecommendationDomain.music) ||
         _recommendations.generation(RecommendationDomain.music) !=
             _recommendationGeneration) {
       return;
     }
     try {
-      await _recommendations.feedback(
-          video, RecommendationDomain.music, RecommendationFeedback.save);
+      await _recommendations.recordMusicCollectionAction(video,
+          destination: destination,
+          source: _recommendationSource,
+          sourceKey: sourceKey ?? _recommendationSourceKey,
+          expectedGeneration: _recommendationGeneration);
     } catch (_) {
       // Saving succeeded independently of the optional local learning update.
       // Do not log titles, query terms or recommendation state.
@@ -451,6 +554,45 @@ class MusicLibrarySession {
   }
 }
 
+String musicRecommendationLearningActionLabel(
+    BuildContext context, Video song) {
+  final locals = AppLocalizations.of(context)!;
+  return RecommendationService.forCurrentProfile().isMusicSongIgnored(song)
+      ? locals.musicRestoreRecommendationLearning
+      : locals.musicIgnoreForRecommendations;
+}
+
+Future<void> changeMusicSongLearning(
+    BuildContext context, Video song, RecommendationService recommendations,
+    {required bool Function() isCurrent}) async {
+  if (!isCurrent() || !recommendations.isCurrent) return;
+  final ignored = recommendations.ignoredMusicSong(song);
+  if (ignored != null) {
+    await recommendations.restoreMusicSongLearning(ignored);
+    return;
+  }
+  final undo = await recommendations.ignoreMusicSong(song);
+  if (undo == null || !context.mounted || !isCurrent()) return;
+  final locals = AppLocalizations.of(context)!;
+  final messenger = ScaffoldMessenger.of(context);
+  messenger
+    ..removeCurrentSnackBar()
+    ..showSnackBar(SnackBar(
+      content: Text(locals.musicSongIgnoredForRecommendations),
+      action: SnackBarAction(
+        label: locals.musicUndoIgnoreRecommendation,
+        onPressed: () async {
+          try {
+            await undo();
+          } on Object {
+            if (context.mounted && recommendations.isCurrent)
+              _showActionError(context);
+          }
+        },
+      ),
+    ));
+}
+
 enum _LibraryAction {
   selectSong,
   preview,
@@ -472,6 +614,7 @@ enum _LibraryAction {
   removeFromPlaylist,
   hideInPlaylist,
   replacePlaylistEntry,
+  ignoreForRecommendations,
   download,
   timeline,
   trackDetails,
@@ -581,6 +724,7 @@ class _MusicPlaylistSelectionActionsState
     final locals = AppLocalizations.of(context)!;
     final wholePlaylist = widget._wholePlaylist;
     return PopupMenuButton<Future<void> Function()>(
+      useRootNavigator: true,
       key: ValueKey(wholePlaylist
           ? 'music-whole-playlist-actions'
           : 'music-playlist-selection-actions'),
@@ -1335,7 +1479,8 @@ class MusicLibraryActions extends StatefulWidget {
 
   static List<PopupMenuEntry<_LibraryAction>> _items(
       BuildContext context, List<Video> videos, String? playlistId,
-      {required Widget Function(Widget) first,
+      {required MusicLibrarySession session,
+      required Widget Function(Widget) first,
       List<DownloadedVideo>? downloads,
       bool canReplacePlaylistEntry = false,
       bool nowPlaying = false,
@@ -1379,7 +1524,7 @@ class MusicLibraryActions extends StatefulWidget {
               value: _LibraryAction.selectSong,
               child: Text(locals.musicSelectSong)),
         if (onlineSongActions &&
-            context.read<AppCubit>().state.server != null &&
+            session._menuMixServer != null &&
             !videos.single.filtered &&
             !videos.single.filterHide &&
             !videos.single.downloadPlaybackOnly &&
@@ -1481,6 +1626,13 @@ class MusicLibraryActions extends StatefulWidget {
         PopupMenuItem(
             value: _LibraryAction.hideInPlaylist,
             child: Text(locals.musicHideSongInPlaylist)),
+      if (videos.singleOrNull case final video?
+          when video.musicMetadata != null)
+        PopupMenuItem(
+            key: const ValueKey('music-song-ignore-recommendations'),
+            value: _LibraryAction.ignoreForRecommendations,
+            child:
+                Text(musicRecommendationLearningActionLabel(context, video))),
       if (!isTv &&
           showDownload &&
           !cachedSong &&
@@ -1545,6 +1697,13 @@ class MusicLibraryActions extends StatefulWidget {
     if (!context.mounted || !session.isCurrent || isCurrent?.call() == false) {
       return;
     }
+    if (action == _LibraryAction.ignoreForRecommendations) {
+      if (videos.singleOrNull case final song?) {
+        await changeMusicSongLearning(context, song, session._recommendations,
+            isCurrent: () => session.isCurrent && isCurrent?.call() != false);
+      }
+      return;
+    }
     if (action == _LibraryAction.replacePlaylistEntry) {
       final reference = replacementPlaylist;
       final entry = videos.singleOrNull;
@@ -1563,23 +1722,8 @@ class MusicLibraryActions extends StatefulWidget {
             identical(db, database) &&
             session.isCurrent &&
             isCurrent?.call() != false,
-        hasOfflineSource: (isCurrent) async {
-          final saved =
-              admittedMusicDownload(await prepareDownloadedPlaybackVideo(
-            database: database,
-            video: entry,
-            server: session.app.state.server,
-            audioOnly: true,
-            isCurrent: isCurrent,
-          ));
-          if (saved == null || !isCurrent()) return false;
-          final proof = await DownloadStorage()
-              .musicFileProof(saved, verifyCompletion: true);
-          if (proof == null) {
-            throw StateError('The saved Music file could not be verified.');
-          }
-          return true;
-        },
+        hasOfflineSource: (isCurrent) =>
+            session.hasOfflineSource(entry, isCurrent),
         onReplace: (replacement, isCurrent) async {
           final changed = await api.replaceLocalPlaylistMusicEntry(
               reference, entry, replacement,
@@ -1612,7 +1756,7 @@ class MusicLibraryActions extends StatefulWidget {
 
       final navigator = Navigator.of(context);
       final source = ModalRoute.of(context);
-      ({Video song, bool Function() isCurrent})? fullSong;
+      MusicPreviewSelection? fullSong;
       await showDialog<void>(
           context: context,
           useRootNavigator: false,
@@ -1626,40 +1770,43 @@ class MusicLibraryActions extends StatefulWidget {
                   session: session,
                   entry: MusicLibraryEntry.song(song),
                   isCurrent: isCurrent),
-              onPlayFullSong: (selected, isCurrent) {
-                fullSong = (song: selected, isCurrent: isCurrent);
-              }));
+              onPlayFullSong: (selection) => fullSong = selection));
       if (fullSong case final request?) {
-        if (!navigator.mounted ||
-            source?.isCurrent == false ||
-            !session.isCurrent ||
-            player.isClosed ||
-            !request.isCurrent()) {
-          return;
-        }
+        await request.released;
+        if (!request.isCurrent()) return;
         final selected = request.song;
+        final dismissed = request.dismissed() ||
+            !navigator.mounted ||
+            !context.mounted ||
+            source?.isCurrent == false;
         // The original row callback retains its collection and occurrence.
-        if (identical(selected, song) && onPlay != null && current()) {
+        if (!dismissed &&
+            identical(selected, song) &&
+            onPlay != null &&
+            current()) {
           await onPlay();
         } else if (inPlayer &&
             identical(selected, song) &&
             player.state.currentQueueId == playbackQueueId(selected)) {
           player.seek(Duration.zero);
           player.play();
-        } else if (isTv ? inPlayer : !context.mounted) {
-          await player.playVideo([selected],
+        } else if (dismissed || isTv && inPlayer) {
+          final playback = player.playVideo([selected],
               startAt: Duration.zero, audio: true, fromMusic: true);
+          if (dismissed) player.dismissMusicOpeningPlayer();
+          await playback;
         } else {
           await MusicScreen.playTracks(
               context.mounted ? context : navigator.context, [selected]);
         }
       }
     } else if (action == _LibraryAction.startMix) {
+      if (!session._mixCurrent) return;
       await MusicScreen.playSeededMix(context, videos.single,
           inPlayer: inPlayer,
           isCurrent: () =>
               context.mounted &&
-              session.isCurrent &&
+              session._mixCurrent &&
               isCurrent?.call() != false);
     } else if (action == _LibraryAction.request) {
       if (isCurrent?.call() == false) return;
@@ -1673,6 +1820,16 @@ class MusicLibraryActions extends StatefulWidget {
         action == _LibraryAction.enqueue) {
       final player = context.read<PlayerCubit>();
       if (player.isClosed) return;
+      if (downloads != null &&
+          (action != _LibraryAction.play || onPlay == null)) {
+        final verified = await playableDownloads(context, downloads,
+            isCurrent: () => session.isCurrent && isCurrent?.call() != false);
+        if (!context.mounted ||
+            !session.isCurrent ||
+            player.isClosed ||
+            isCurrent?.call() == false ||
+            verified.length != downloads.length) return;
+      }
       if (action != _LibraryAction.play &&
           player.state.hasVideo &&
           !player.state.isHidden &&
@@ -1760,6 +1917,8 @@ class MusicLibraryActions extends StatefulWidget {
       if (eligible.isEmpty) return;
       await _showSave(context, eligible,
           inPlayer: inPlayer,
+          recommendationSource: session._recommendationSource,
+          recommendationSourceKey: session._recommendationSourceKey,
           canSave: () =>
               isCurrent?.call() != false &&
               eligible
@@ -1884,10 +2043,13 @@ class MusicLibraryActions extends StatefulWidget {
       {required bool television}) async {
     final app = context.read<AppCubit>();
     final player = context.read<PlayerCubit>();
-    final session = MusicLibrarySession(app);
     final source = player.playlistReference;
     final recommendationSource =
         player.musicRecommendationSourceForCurrentEntry;
+    final session = MusicLibrarySession(app,
+        recommendationSource: recommendationSource,
+        recommendationSourceKey: player
+            .musicRecommendationSourceKeyForOccurrence(playbackQueueId(entry)));
     final current = _playingSongGuard(context, entry, session, player);
     if (!current()) return;
     final locals = AppLocalizations.of(context)!;
@@ -1901,6 +2063,8 @@ class MusicLibraryActions extends StatefulWidget {
     final song = catalogMusicVideoForPlayback(entry);
     final downloads = file != null && !onDevice ? [file] : null;
     final track = onDevice ? localMusicTrackForPlayback(entry.videoId) : null;
+    final deviceLearningSong =
+        track == null ? null : devicePlaylistVideo(track);
     final localLibrary = LocalMusicLibrary.instance;
     final localSelection = onDevice ? localLibrary.selectionId : null;
     final playlistEntry = player.currentLocalPlaylistEntry;
@@ -1913,7 +2077,7 @@ class MusicLibraryActions extends StatefulWidget {
         : normalizedQueueTitle(playlist?.title);
     final artists = <(String?, String?), _OpenPlayingArtist>{};
     if (!onDevice) {
-      for (final credit in music.artistNavigationCredits) {
+      for (final credit in playingArtistCredits(music, entry)) {
         final id = normalizeChannelId(credit.id);
         artists[(id, id == null ? credit.name : null)] =
             _OpenPlayingArtist(id, credit.name);
@@ -1943,6 +2107,7 @@ class MusicLibraryActions extends StatefulWidget {
       ),
       if (song != null)
         ..._items(context, [song], null,
+            session: session,
             first: (child) => child,
             downloads: downloads,
             nowPlaying: true,
@@ -1951,6 +2116,13 @@ class MusicLibraryActions extends StatefulWidget {
                 !video.downloadPlaybackOnly &&
                 video.explicitMusicDownload == null)
       else ...[
+        if (deviceLearningSong != null)
+          PopupMenuItem(
+            key: const ValueKey('music-song-ignore-recommendations'),
+            value: _LibraryAction.ignoreForRecommendations,
+            child: Text(musicRecommendationLearningActionLabel(
+                context, deviceLearningSong)),
+          ),
         if (canCopy) ...[
           PopupMenuItem(
               value: _LibraryAction.playNext, child: Text(locals.playNext)),
@@ -1991,7 +2163,7 @@ class MusicLibraryActions extends StatefulWidget {
               value: _PlayingSongAction.localVideo,
               child: Text(locals.localMusicPairedVideo)),
       ],
-      if (player.captureMusicPassage() != null)
+      if (player.canCaptureMusicPassage)
         PopupMenuItem(
           key: const ValueKey('music-player-passage-bookmarks'),
           value: _PlayingSongAction.passageBookmarks,
@@ -2096,6 +2268,11 @@ class MusicLibraryActions extends StatefulWidget {
             isCurrentEntry: () =>
                 current() &&
                 identical(player.currentLocalPlaylistEntry, playlistEntry));
+      } else if (action == _LibraryAction.ignoreForRecommendations &&
+          deviceLearningSong != null) {
+        await changeMusicSongLearning(
+            context, deviceLearningSong, session._recommendations,
+            isCurrent: current);
       } else if (action == _LibraryAction.timeline && onDevice) {
         await showMusicListeningTimeline(context,
             trackId: localMusicTrackId(entry.videoId),
@@ -2267,7 +2444,10 @@ class MusicLibraryActions extends StatefulWidget {
   static Future<T?> showSongPopup<T>(
       BuildContext context, List<PopupMenuEntry<T>> items,
       {BoxConstraints? constraints}) async {
-    final overlay = Navigator.of(context).overlay?.context.findRenderObject();
+    final overlay = Navigator.of(context, rootNavigator: true)
+        .overlay
+        ?.context
+        .findRenderObject();
     if (overlay is! RenderBox || !overlay.hasSize) return null;
     final anchor = context.findRenderObject();
     // A sliver builder may supply its list's context instead of the row's box.
@@ -2277,6 +2457,7 @@ class MusicLibraryActions extends StatefulWidget {
         : overlay.size.center(Offset.zero);
     return showMenu<T>(
         context: context,
+        useRootNavigator: true,
         constraints: constraints ?? _songMenuConstraints(context),
         shape: _songMenuShape,
         menuPadding: _songMenuPadding,
@@ -2312,7 +2493,8 @@ class MusicLibraryActions extends StatefulWidget {
       VoidCallback? onSelectSong,
       MusicSongRecommendation? recommendation,
       bool Function()? isCurrent}) async {
-    final session = MusicLibrarySession(context.read<AppCubit>());
+    final session = MusicLibrarySession(context.read<AppCubit>(),
+        recommendationSource: recommendationSource);
     if (!session.isCurrent ||
         video.musicMetadata == null ||
         isCurrent?.call() == false ||
@@ -2346,6 +2528,7 @@ class MusicLibraryActions extends StatefulWidget {
     try {
       final items = [
         ..._items(context, videos, localPlaylistId,
+            session: session,
             downloads: saved,
             playbackInstanceAction: playbackAction,
             canHideInPlaylist: playlistVisibility != null,
@@ -2469,16 +2652,27 @@ class MusicLibraryActions extends StatefulWidget {
   }
 
   static Future<bool> save(BuildContext context, List<Video> videos,
-      {bool inPlayer = false, bool Function()? canSave}) async {
+      {bool inPlayer = false,
+      bool Function()? canSave,
+      String? recommendationSourceKey}) async {
     if (videos.isEmpty) return false;
-    return _showSave(context, videos, inPlayer: inPlayer, canSave: canSave);
+    return _showSave(context, videos,
+        inPlayer: inPlayer,
+        canSave: canSave,
+        recommendationSourceKey: recommendationSourceKey);
   }
 
   static Future<void> savePlayingSong(BuildContext context, IdedVideo entry,
       {required bool Function() isCurrent}) async {
     final song = catalogMusicVideoForPlayback(entry);
     if (song != null) {
-      await _showSave(context, [song], inPlayer: true, canSave: isCurrent);
+      await _showSave(context, [song],
+          inPlayer: true,
+          canSave: isCurrent,
+          recommendationSourceKey: context
+              .read<PlayerCubit?>()
+              ?.musicRecommendationSourceKeyForOccurrence(
+                  playbackQueueId(entry)));
     }
   }
 
@@ -2497,6 +2691,9 @@ class MusicLibraryActions extends StatefulWidget {
     await _showSave(context, [song],
         inPlayer: true,
         canSave: isCurrent,
+        recommendationSourceKey: context
+            .read<PlayerCubit?>()
+            ?.musicRecommendationSourceKeyForOccurrence(playbackQueueId(entry)),
         songTitle: song.musicMetadata?.title);
   }
 
@@ -2582,17 +2779,20 @@ class MusicLibraryActions extends StatefulWidget {
     bool creating = false,
     bool inPlayer = false,
     String? songTitle,
+    PlaylistReference? recommendationSource,
+    String? recommendationSourceKey,
     bool Function()? canSave,
   }) async {
     final app = context.read<AppCubit>();
-    final session = MusicLibrarySession(app);
+    final session = MusicLibrarySession(app,
+        recommendationSource: recommendationSource,
+        recommendationSourceKey: recommendationSourceKey);
     if (!session.isCurrent || canSave?.call() == false) return false;
     final locals = AppLocalizations.of(context)!;
-    final navigator = Navigator.of(context, rootNavigator: false);
     final selected = List<Video>.unmodifiable(videos);
-    final route = DialogRoute<_SaveMusicResult>(
-      context: context,
-      builder: (_) => _SaveMusicDialog(
+    final result = await session.showDialog<_SaveMusicResult>(
+      context,
+      (_) => _SaveMusicDialog(
         session: session,
         videos: selected,
         creating: creating,
@@ -2601,28 +2801,15 @@ class MusicLibraryActions extends StatefulWidget {
         canSave: canSave,
       ),
     );
-    final changes = app.stream.listen((_) {
-      if (!session.isCurrent && route.isActive && navigator.mounted) {
-        navigator.removeRoute(route);
-      }
-    });
-    try {
-      final result = await navigator.push(route);
-      if (result != null &&
-          (!creating || selected.isNotEmpty) &&
-          context.mounted &&
-          session.isCurrent) {
-        final message = result == _SaveMusicResult.saved
-            ? locals.musicSavedToPlaylist
-            : locals.musicPlaylistNoSongsAdded;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(message)));
-      }
-      return result == _SaveMusicResult.saved;
-    } finally {
-      await changes.cancel();
+    if (result == null || !session.isCurrent) return false;
+    if ((!creating || selected.isNotEmpty) && context.mounted) {
+      final message = result == _SaveMusicResult.saved
+          ? locals.musicSavedToPlaylist
+          : locals.musicPlaylistNoSongsAdded;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
     }
+    return result == _SaveMusicResult.saved;
   }
 
   static Future<int> download(BuildContext context, List<Video> videos,
@@ -2834,6 +3021,7 @@ class _MusicLibraryActionsState extends State<MusicLibraryActions> {
             onPressed: enabled ? () => widget.openSongMenu(context) : null);
       }
       return PopupMenuButton<_LibraryAction>(
+        useRootNavigator: true,
         tooltip: locals.musicLibraryActions,
         style: widget.iconStyle,
         constraints: MusicLibraryActions._songMenuConstraints(context),
@@ -2900,6 +3088,7 @@ class _MusicLibraryActionsState extends State<MusicLibraryActions> {
           return [
             ...MusicLibraryActions._items(
                 context, videos, widget.localPlaylistId,
+                session: session,
                 downloads: downloads,
                 playbackInstanceAction: playbackAction,
                 canHideInPlaylist: widget.playlistVisibility != null,
@@ -3258,52 +3447,48 @@ class _SaveMusicDialogState extends State<_SaveMusicDialog> {
     super.dispose();
   }
 
-  Future<bool?> _chooseDuplicates() async {
-    final session = widget.session;
+  Future<bool?> _chooseDuplicates() {
     final navigator = Navigator.of(context);
     final locals = AppLocalizations.of(context)!;
-    final route = DialogRoute<bool>(
-      context: context,
-      builder: (_) {
-        final dialog = AlertDialog(
-          title: Text(locals.musicPlaylistDuplicateTitle),
-          content: Text(locals.musicPlaylistDuplicateMessage),
-          actions: [
-            TextButton(
-              onPressed: () => navigator.pop(),
-              child: Text(locals.cancel),
-            ),
-            TextButton(
-              onPressed: () => navigator.pop(false),
-              child: Text(locals.musicPlaylistSkipDuplicates),
-            ),
-            TextButton(
-              onPressed: () => navigator.pop(true),
-              child: Text(locals.musicPlaylistAddDuplicates),
-            ),
-          ],
-        );
-        return widget.inPlayer
-            ? PlayerModalBackHandler(priority: 5, child: dialog)
-            : dialog;
-      },
-    );
-    final changes = session.app.stream.listen((_) {
-      if (!session.isCurrent && route.isActive && navigator.mounted) {
-        navigator.removeRoute(route);
-      }
+    return widget.session.showDialog<bool>(context, (_) {
+      final dialog = AlertDialog(
+        title: Text(locals.musicPlaylistDuplicateTitle),
+        content: Text(locals.musicPlaylistDuplicateMessage),
+        actions: [
+          TextButton(
+            onPressed: () => navigator.pop(),
+            child: Text(locals.cancel),
+          ),
+          TextButton(
+            onPressed: () => navigator.pop(false),
+            child: Text(locals.musicPlaylistSkipDuplicates),
+          ),
+          TextButton(
+            onPressed: () => navigator.pop(true),
+            child: Text(locals.musicPlaylistAddDuplicates),
+          ),
+        ],
+      );
+      return widget.inPlayer
+          ? PlayerModalBackHandler(priority: 5, child: dialog)
+          : dialog;
     });
-    try {
-      return await navigator.push(route);
-    } finally {
-      await changes.cancel();
-    }
   }
 
   Future<void> _save([String? playlistId]) async {
     if (_busy || !widget.session.isCurrent) return;
+    final route = ModalRoute.of<_SaveMusicResult>(context)!;
+    void close([_SaveMusicResult? result]) {
+      if (!route.isActive) return;
+      if (route.isCurrent) {
+        route.navigator!.pop(result);
+      } else {
+        route.navigator!.removeRoute(route, result);
+      }
+    }
+
     if (widget.canSave?.call() == false) {
-      Navigator.of(context).pop();
+      close();
       return;
     }
     final name = _name.text.trim();
@@ -3330,11 +3515,14 @@ class _SaveMusicDialogState extends State<_SaveMusicDialog> {
           : widget.videos.any((video) => !ids.add(video.videoId))
               ? await _chooseDuplicates()
               : false;
-      if (allowDuplicates == null || !mounted || !widget.session.isCurrent) {
+      if (allowDuplicates == null ||
+          !mounted ||
+          !route.isActive ||
+          !widget.session.isCurrent) {
         return;
       }
       if (widget.canSave?.call() == false) {
-        Navigator.of(context).pop();
+        close();
         return;
       }
       setState(() => _phase = _SaveMusicPhase.writing);
@@ -3359,7 +3547,7 @@ class _SaveMusicDialogState extends State<_SaveMusicDialog> {
             changed > 0 ? _SaveMusicResult.saved : _SaveMusicResult.unchanged;
       }
       if (mounted && widget.session.isCurrent) {
-        Navigator.of(context).pop(result);
+        close(result);
       }
     } catch (_) {
       if (mounted && widget.session.isCurrent) setState(() => _failed = true);

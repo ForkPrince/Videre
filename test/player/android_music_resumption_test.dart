@@ -11,6 +11,7 @@ import 'package:clipious/media_handler.dart';
 import 'package:clipious/player/models/android_music_resumption.dart';
 import 'package:clipious/player/models/media_event.dart';
 import 'package:clipious/player/models/playback_session.dart';
+import 'package:clipious/player/models/playback_session_persistence.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/server.dart';
@@ -573,6 +574,17 @@ void main() {
       expect(controller.state.currentQueueId, 'saved#2');
       expect(controller.state.playedVideos, ['saved']);
       expect(foregroundRequests, 1);
+
+      final request = _onlineSession().videos.first;
+      expect(controller.addMusicRequest(request), isTrue);
+      await PlaybackSessionPersistence.pendingWrites;
+      final raw = database.getSettings(playbackSessionSetting)!.value;
+      final checkpoint = PlaybackSession.decode(raw)!;
+      expect(checkpoint.currentId, 'saved#2');
+      expect(checkpoint.androidResumption?.occurrence, 'saved#2');
+      final pending = jsonDecode(raw)['musicRequests']['pending'] as List;
+      expect(PlaybackSession.decode(pending.single)?.videos.single.videoId,
+          request.videoId);
     });
 
     test(

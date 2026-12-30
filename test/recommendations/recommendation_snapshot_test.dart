@@ -106,6 +106,24 @@ void main() {
     }
   });
 
+  test('Music backups retain discovery variety without local impression IDs',
+      () async {
+    final database = await SembastSqfDb.createInMemory();
+    addTearDown(database.close);
+    await database.saveSetting(
+        _setting(RecommendationDomain.music, _musicState(), extraEnvelope: {
+      'musicDiscoveryVariety': 'newArtists',
+      'musicImpressions': {'aaaaaaaaaaa': 1800000000000}
+    }));
+    final backup = await database.exportBackup();
+    final portable = backup.sections['settings']!.single as Map;
+    final snapshot =
+        RecommendationSnapshot.tryParse(portable['value'] as String)!;
+    expect(snapshot.musicDiscoveryVariety, MusicDiscoveryVariety.newArtists);
+    expect(snapshot.musicImpressions, isEmpty);
+    expect(snapshot.state['totalPlays'], 1);
+  });
+
   test('co-watch and category indexes stay device local when backing up',
       () async {
     final database = await SembastSqfDb.createInMemory();
@@ -155,6 +173,33 @@ void main() {
       final setting = _setting(RecommendationDomain.video, _videoState(),
           extraEnvelope: {name: 'test-only-sensitive-value'});
       expect(UserBackup.validSetting(setting), isFalse, reason: name);
+    }
+  });
+
+  test('portable interests are bounded for video and music', () {
+    const valid = {
+      'explicitInterests': ['Solar astronomy'],
+      'subscriptionInterests': ['Stargazing'],
+    };
+    expect(
+        UserBackup.validSetting(
+            _setting(RecommendationDomain.video, {}, extraEnvelope: valid)),
+        isTrue);
+    expect(
+        UserBackup.validSetting(
+            _setting(RecommendationDomain.music, {}, extraEnvelope: valid)),
+        isTrue);
+    for (final invalid in [
+      ['space' * 17],
+      List.filled(maximumRecommendationInterests + 1, 'space'),
+      [3],
+      ['   '],
+      'space',
+    ]) {
+      expect(
+          UserBackup.validSetting(_setting(RecommendationDomain.video, {},
+              extraEnvelope: {'subscriptionInterests': invalid})),
+          isFalse);
     }
   });
 

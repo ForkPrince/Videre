@@ -37,10 +37,15 @@ class _SearchService extends Service {
     Completer<SearchResults> result
   })>[];
   bool deferred = false;
+  final suggestions = <String>[];
+  Completer<void>? suggestionDelay;
 
   @override
-  Future<SearchSuggestion> getSearchSuggestion(String query) async =>
-      SearchSuggestion(query, ['$query suggestion']);
+  Future<SearchSuggestion> getSearchSuggestion(String query) async {
+    suggestions.add(query);
+    await suggestionDelay?.future;
+    return SearchSuggestion(query, ['$query suggestion']);
+  }
 
   @override
   Future<SearchResults> search(String query,
@@ -97,6 +102,47 @@ void main() {
     field.onSubmitted!('dogs');
     await tester.pump();
   }
+
+  testWidgets('TV voice search presents a draft without online requests',
+      (tester) async {
+    const channel = MethodChannel('videre/music_voice_search');
+    final response = Completer<String?>();
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'isAvailable') return true;
+      expect(call.method, 'recognize');
+      return response.future;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await mountSearch(tester);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    expect(tester.takeException(), isNull);
+    response.complete('coastal walks');
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('coastal walks'), findsOneWidget);
+    expect(fakeService.suggestions, isEmpty);
+    expect(fakeService.requests, isEmpty);
+    final field = tester.widget<TvTextField>(find.byType(TvTextField));
+    field.onSubmitted!(field.controller.text);
+    await tester.pumpAndSettle();
+    expect(fakeService.requests, isNotEmpty);
+    expect(fakeService.requests.map((r) => r.query),
+        everyElement('coastal walks'));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   for (final searchNow in [false, true]) {
     testWidgets('TV initial query respects searchNow=$searchNow',
@@ -184,6 +230,34 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('TV ignores late results from the previous browsing country',
+      (tester) async {
+    await tester.runAsync(() => settings.setUseSearchHistory(false));
+    fakeService.deferred = true;
+    await showSearch(tester);
+    final requests = fakeService.requests;
+    expect(requests, hasLength(3));
+    await tester.runAsync(() => settings.selectCountry('Canada'));
+    await tester.pump();
+    expect(requests, hasLength(6));
+    for (final request in requests.skip(3)) {
+      expect(request.page, 1);
+      request.result.complete(SearchResults());
+    }
+    await tester.pumpAndSettle();
+    for (final request in requests.take(3)) {
+      final results = SearchResults();
+      if (request.type == SearchType.channel) {
+        results.channels.add(Channel('Old creator', 'UCabcdefghijklmnopqrstuv',
+            '', null, [], 0, null, null, false, null, '', null, null));
+      }
+      request.result.complete(results);
+    }
+    await tester.pumpAndSettle();
+    expect(find.text('Old creator'), findsNothing);
+    expect(find.text('Channels'), findsNothing);
+  });
+
   testWidgets('TV section headings belong to the current submission',
       (tester) async {
     fakeService.deferred = true;
@@ -230,6 +304,68 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('TV restores the same heading after a new query or country',
+      (tester) async {
+    await tester.runAsync(() => settings.setUseSearchHistory(false));
+    fakeService.deferred = true;
+    await showSearch(tester);
+    for (final creator in ['First', 'Next', 'Canadian']) {
+      if (creator == 'Next') {
+        final field = tester.widget<TvTextField>(find.byType(TvTextField));
+        field.controller.text = 'birds';
+        field.onSubmitted!('birds');
+      } else if (creator == 'Canadian') {
+        await tester.runAsync(() => settings.selectCountry('Canada'));
+      }
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+      expect(find.text('Channels'), findsNothing);
+      final pending = fakeService.requests.where((r) => !r.result.isCompleted);
+      expect(pending, hasLength(3));
+      // Resolve the matching section before either of the empty ones.
+      pending.singleWhere((r) => r.type == SearchType.channel).result.complete(
+          SearchResults()
+            ..channels.add(Channel(creator, 'UCabcdefghijklmnopqrstuv', '',
+                null, [], 0, null, null, false, null, '', null, null)));
+      await tester.pump();
+      for (final request in pending) {
+        request.result.complete(SearchResults());
+      }
+      await tester.pumpAndSettle();
+      expect(find.text(creator), findsOneWidget);
+      expect(find.text('Channels'), findsOneWidget, reason: creator);
+    }
+  });
+
+  testWidgets('TV search can reach the first channel after a full skipped page',
+      (tester) async {
+    fakeService.deferred = true;
+    await showSearch(tester);
+    final requests = fakeService.requests;
+    for (final request in requests) {
+      request.result.complete(SearchResults(
+          rawCount: request.type == SearchType.channel ? searchPageSize : 0));
+    }
+    await tester.pumpAndSettle();
+    final button = find.ancestor(
+      of: find.text('Load more'),
+      matching: find.byType(TvButton),
+    );
+    tester.widget<TvButton>(button).onPressed!(tester.element(button));
+    await tester.pump();
+    expect(requests.last.type, SearchType.channel);
+    expect(requests.last.page, 2);
+    requests.last.result.complete(SearchResults()
+      ..channels.add(Channel('Creator', 'UCabcdefghijklmnopqrstuv', '', null,
+          [], 0, null, null, false, null, '', null, null)));
+    await tester.pumpAndSettle();
+    expect(find.text('Channels'), findsOneWidget);
+    expect(find.text('Creator'), findsOneWidget);
+    expect(find.text('Load more'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('TV video search can page past locally hidden results',
@@ -313,6 +449,69 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('TV history follows edits when suggestions are disabled',
+      (tester) async {
+    const entry = 'saved history entry';
+    await tester.runAsync(() async {
+      await db.addToSearchHistory(SearchHistoryItem(entry, 1));
+      await settings.setDistractionFreeMode(true);
+    });
+    await mountSearch(tester);
+    await tester.pumpAndSettle();
+    expect(find.text(entry), findsOneWidget);
+    final field = tester.widget<TvTextField>(find.byType(TvTextField));
+    field.controller.text = 'cats';
+    await tester.pumpAndSettle();
+    expect(find.text(entry), findsNothing);
+    field.controller.clear();
+    await tester.pumpAndSettle();
+    expect(find.text(entry), findsOneWidget);
+    expect(fakeService.requests, isEmpty);
+    await tester.runAsync(() => settings.setUseSearchHistory(false));
+    await tester.pumpAndSettle();
+    expect(find.text(entry), findsNothing);
+    await tester.runAsync(() => settings.setUseSearchHistory(true));
+    await tester.pumpAndSettle();
+    expect(find.text(entry), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('TV skips blank and composing drafts until the IME commits',
+      (tester) async {
+    await mountSearch(tester);
+    final controller =
+        tester.widget<TvTextField>(find.byType(TvTextField)).controller;
+    const debounce = Duration(milliseconds: 500);
+    controller.text = '   ';
+    await tester.pump(debounce);
+    const draft = TextEditingValue(
+        text: 'cafe',
+        selection: TextSelection.collapsed(offset: 4),
+        composing: TextRange(start: 0, end: 4));
+    controller.value = draft;
+    await tester.pump(debounce);
+    expect(fakeService.suggestions, isEmpty);
+
+    fakeService.suggestionDelay = Completer<void>();
+    controller.clearComposing();
+    await tester.pump(debounce);
+    expect(fakeService.suggestions, ['cafe']);
+    controller.value = draft;
+    fakeService.suggestionDelay!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('cafe suggestion'), findsNothing);
+
+    controller.clearComposing();
+    await tester.pump(debounce);
+    await tester.pumpAndSettle();
+    expect(fakeService.suggestions, ['cafe', 'cafe']);
+    expect(find.text('cafe suggestion'), findsOneWidget);
+    controller.clear();
+    await tester.pumpAndSettle();
+    expect(find.text('cafe suggestion'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('TV search shows suggestions before submission', (tester) async {

@@ -10,6 +10,7 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' as app_main;
 import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/models/media_event.dart';
+import 'package:clipious/player/models/playback_session_persistence.dart';
 import 'package:clipious/player/models/media_command.dart';
 import 'package:clipious/player/models/video_display_mode.dart';
 import 'package:clipious/player/models/watch_audio_track.dart';
@@ -28,12 +29,14 @@ import 'package:clipious/player/views/components/minimize_on_swipe_down.dart';
 import 'package:clipious/player/views/components/player_controls.dart';
 import 'package:clipious/player/views/components/seek_preview.dart';
 import 'package:clipious/player/views/components/video_display_mode_picker.dart';
+import 'package:clipious/player/views/components/watch_chapter_markers.dart';
 import 'package:clipious/player/views/tv/components/player_controls.dart';
 import 'package:clipious/player/views/tv/components/player_settings.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
 import 'package:clipious/settings/models/video_left_hold.dart';
 import 'package:clipious/settings/states/settings.dart';
+import 'package:clipious/utils/models/pair.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/video_chapter.dart';
@@ -41,6 +44,7 @@ import 'package:clipious/videos/models/watch_video_selection.dart';
 import 'package:clipious/videos/views/components/flow_watch_body.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -50,13 +54,41 @@ import '../test_app_cubit.dart';
 import '../test_player_cubit.dart';
 import '../test_settings_cubit.dart';
 
+class _ChapterReads extends UnmodifiableListView<VideoChapter> {
+  _ChapterReads(super.source);
+
+  int reads = 0;
+
+  @override
+  VideoChapter operator [](int index) {
+    reads++;
+    return super[index];
+  }
+}
+
 class _ControlsTestPlayer extends TestPlayerCubit {
   _ControlsTestPlayer(super.initialState, super.settings);
 
   List<Server>? instanceChoices;
+  @override
+  String? savedWatchAudioTrackId;
   int choiceRevision = 0;
   int reloads = 0;
   final chosenInstances = <(Server, int)>[];
+  final queueModes = <bool>[];
+  final seeks = <Duration>[];
+
+  @override
+  void seek(Duration position) {
+    seeks.add(position);
+    super.seek(position);
+  }
+
+  @override
+  void generatePlayQueue() {
+    queueModes.add(musicQueueShuffled);
+    super.generatePlayQueue();
+  }
 
   @override
   int get playbackInstanceChoiceGeneration =>
@@ -84,6 +116,16 @@ class _ControlsTestPlayer extends TestPlayerCubit {
   void replaceOffline(DownloadedVideo download) =>
       emit(state.copyWith(offlineCurrentlyPlaying: download));
 
+  void showPip(bool active) => emit(state.copyWith(isPip: active));
+
+  void reportPosition(Duration position) => emit(state.copyWith(
+        position: position,
+        mediaEvent: MediaEvent<Duration>(
+            state: MediaState.playing,
+            type: MediaEventType.progress,
+            value: position),
+      ));
+
   void replaceWithChapteredVideo() => emit(state.copyWith(
         currentlyPlaying: const Video(
           videoId: 'description-chapters',
@@ -105,6 +147,9 @@ class _SpeedBoostVideo extends VideoPlayerCubit {
   List<String> audioTracks = [];
   List<String> subtitleTracks = [];
   final selectedAudioTracks = <int>[];
+  final audioChoices = <(int?, bool)>[];
+  @override
+  bool canResetUnlistedWatchAudioPreference = false;
   final selectedSubtitleTracks = <int>[];
   Completer<bool>? qualityPreparation;
   bool qualityPreparationResult = true;
@@ -129,7 +174,16 @@ class _SpeedBoostVideo extends VideoPlayerCubit {
   List<String> getSubtitles() => subtitleTracks;
 
   @override
-  void selectAudioTrack(int index) => selectedAudioTracks.add(index);
+  Future<void> selectAudioTrack(int index) async =>
+      selectedAudioTracks.add(index);
+
+  @override
+  Future<bool> chooseWatchAudioTrack(int? index,
+      {bool original = false}) async {
+    audioChoices.add((index, original));
+    if (index != null) await selectAudioTrack(index);
+    return true;
+  }
 
   @override
   void selectSubtitle(int index) => selectedSubtitleTracks.add(index);
@@ -193,8 +247,26 @@ class _SpeedBoostVideo extends VideoPlayerCubit {
 class _WatchTrackAudio extends AudioPlayerCubit {
   _WatchTrackAudio(super.initialState, super.player, super.settings);
 
-  final selections = <String>[];
+  final selections = <String?>[];
   bool switchSucceeds = true;
+  bool discoverySucceeds = true;
+  int discoveryCalls = 0;
+
+  @override
+  bool canCheckOtherAudioTracks = false;
+
+  @override
+  Future<bool> checkOtherAudioTracks() async {
+    discoveryCalls++;
+    if (discoverySucceeds) {
+      watchAudioTracks = [
+        ...watchAudioTracks,
+        (id: 'es.dub', label: 'Spanish'),
+      ];
+      canCheckOtherAudioTracks = false;
+    }
+    return discoverySucceeds;
+  }
 
   @override
   List<WatchAudioTrack> watchAudioTracks = const [
@@ -209,9 +281,12 @@ class _WatchTrackAudio extends AudioPlayerCubit {
   void onInit() {}
 
   @override
-  Future<bool> selectWatchAudioTrack(String trackId) async {
+  Future<bool> selectWatchAudioTrack(String? trackId) async {
     selections.add(trackId);
-    if (switchSucceeds) selectedWatchAudioTrackId = trackId;
+    if (switchSucceeds) {
+      selectedWatchAudioTrackId = trackId;
+      (player as _ControlsTestPlayer).savedWatchAudioTrackId = trackId;
+    }
     return switchSucceeds;
   }
 }
@@ -281,9 +356,14 @@ void main() {
   late TestSettingsCubit settings;
   late _ControlsTestPlayer player;
 
+  // Widget player teardown uses the real-time checkpoint queue.
+  setUpAll(() => PlaybackSessionPersistence.pendingWrites);
+
   setUp(() async {
     db = await createPlayerTestDatabase();
     app = TestAppCubit(AppState(0, null, HomeLayout()));
+    app.intentDataStreamSubscription =
+        const Stream<void>.empty().listen((_) {});
     settings = TestSettingsCubit(SettingsState.init(), app);
     player = _ControlsTestPlayer(
         PlayerState.init(null).copyWith(isMini: false), settings);
@@ -292,6 +372,7 @@ void main() {
   tearDown(() async {
     await player.close();
     await settings.close();
+    await app.close();
     await db.close();
   });
 
@@ -317,6 +398,7 @@ void main() {
       int lengthSeconds = 60,
       Video? source,
       DownloadedVideo? download,
+      List<Pair<int>> sponsorSegments = const [],
       bool playing = true,
       Orientation orientation = Orientation.portrait}) async {
     final video = download == null
@@ -330,6 +412,7 @@ void main() {
         isPlaying: playing,
         currentlyPlaying: video,
         offlineCurrentlyPlaying: download,
+        sponsorSegments: sponsorSegments,
         forwardStep: settings.state.skipStep,
         rewindStep: settings.state.skipStep,
         speed: 1.37,
@@ -457,6 +540,53 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('floating video updates only its progress line during playback',
+      (tester) async {
+    await createFloatingVideo(tester, floatingVideo, playing: true);
+    await tester.pumpWidget(floatingControls(wide: true));
+    await tester.pumpAndSettle();
+    final play = find.byKey(const ValueKey('watch-mini-play'));
+    final button = tester.widget<IconButton>(play);
+    final controls = tester.renderObject(find.byType(FlowFloatingMiniControls));
+    final page = tester.renderObject<RenderRepaintBoundary>(find
+        .ancestor(
+            of: find.byType(Scaffold), matching: find.byType(RepaintBoundary))
+        .first);
+    page.debugResetMetrics();
+    player.reportPosition(const Duration(seconds: 21));
+    await tester.pump(Duration.zero, EnginePhase.layout);
+    final repaint = controls.debugNeedsPaint;
+    tester.binding.scheduleFrame();
+    await tester.pump();
+    expect(
+        tester
+            .widget<LinearProgressIndicator>(
+                find.byType(LinearProgressIndicator))
+            .value,
+        0.6);
+    expect(repaint, isFalse);
+    expect(tester.widget<IconButton>(play), same(button));
+    expect(page.debugAsymmetricPaintCount + page.debugSymmetricPaintCount, 0);
+  });
+
+  testWidgets('floating video keeps buffering visible across range updates',
+      (tester) async {
+    await createFloatingVideo(tester, floatingVideo);
+    await tester.pumpWidget(floatingControls(wide: false));
+    player.setEvent(const MediaEvent(state: MediaState.buffering));
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    player.setEvent(const MediaEvent<Duration>(
+        state: MediaState.playing,
+        type: MediaEventType.bufferChanged,
+        value: Duration(seconds: 24)));
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    player.setEvent(const MediaEvent(state: MediaState.ready));
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
 
   testWidgets('floating video hides time seeks when compact or unseekable',
       (tester) async {
@@ -758,6 +888,65 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  for (final cancel in [false, true]) {
+    testWidgets(
+        'fullscreen volume slider hides after ${cancel ? 'cancel' : 'release'}',
+        (tester) async {
+      final setVolume = Completer<void>();
+      var volumeWrites = 0;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          const MethodChannel(
+              'com.yosemiteyss.flutter_volume_controller/method'),
+          (call) async {
+        if (call.method == 'getVolume') return '0.5';
+        if (call.method == 'setVolume' && ++volumeWrites == 2) {
+          await setVolume.future;
+        }
+        return null;
+      });
+
+      final video = await createPlayingVideo(tester);
+      player.setFullScreen(FullScreenState.fullScreen);
+      await tester.pumpWidget(hostControls(SizedBox(
+        width: 540,
+        height: 320,
+        child: PlayerControls(mediaPlayerCubit: video),
+      )));
+      await tester.pump(const Duration(seconds: 4));
+      final controls = find.byType(PlayerControls);
+      final cubit = tester
+          .element(find
+              .descendant(of: controls, matching: find.byType(LayoutBuilder))
+              .first)
+          .read<PlayerControlsCubit>();
+      final frame = tester.getRect(controls);
+      final touch = await tester.startGesture(
+          frame.topLeft + Offset(frame.width * .75, frame.height * .5));
+      await touch.moveBy(const Offset(0, -24));
+      await tester.pump();
+      await touch.moveBy(const Offset(0, -40));
+      await tester.pump();
+      expect(cubit.state.showVolumeSlider, isTrue);
+      await touch.moveBy(const Offset(0, -20));
+      await tester.pump();
+      expect(volumeWrites, 2);
+
+      if (cancel) {
+        await touch.cancel();
+      } else {
+        await touch.up();
+      }
+      await tester.pump();
+      final hiddenWhenSwipeStopped = !cubit.state.showVolumeSlider;
+      setVolume.complete();
+      await tester.pump();
+
+      expect(hiddenWhenSwipeStopped, isTrue);
+      expect(cubit.state.showVolumeSlider, isFalse);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('center swipe can exit with controls visible and sliders off',
       (tester) async {
     await tester.runAsync(() => settings.setScreenControls(false));
@@ -980,6 +1169,21 @@ void main() {
     expect(controls.state.duration, const Duration(seconds: 60));
     final initialPosition = player.state.position;
 
+    // A vertical gesture retains minimize ownership even if the finger
+    // subsequently moves horizontally over the video surface.
+    final bent = await tester
+        .startGesture(tester.getCenter(find.byType(PlayerControls)));
+    await bent.moveBy(const Offset(3, 24));
+    await bent.moveBy(const Offset(2, 20));
+    await bent.moveBy(const Offset(90, 0));
+    await tester.pump();
+    expect(updates, isNotEmpty);
+    expect(find.byType(SeekPreview), findsNothing);
+    await bent.cancel();
+    await tester.pump();
+    expect(player.state.position, initialPosition);
+    expect(player.state.isMini, isFalse);
+
     for (final finish in ['short', 'cancel', 'commit']) {
       updates.clear();
       endings.clear();
@@ -1043,10 +1247,10 @@ void main() {
         onSwipeDown: () => minimizes++,
         child: Column(children: [
           GestureDetector(
+            key: body,
             behavior: HitTestBehavior.opaque,
             onHorizontalDragUpdate: (_) => horizontalMoves++,
-            child:
-                const SizedBox(key: body, width: double.infinity, height: 200),
+            child: const SizedBox(width: double.infinity, height: 200),
           ),
           SizedBox(
             height: 150,
@@ -1073,6 +1277,7 @@ void main() {
 
     outer.jumpTo(80);
     await tester.pump();
+    expect(find.byKey(body).hitTestable(), findsOneWidget);
     await tester.fling(find.byKey(body), const Offset(0, 56), 1200);
     await tester.pumpAndSettle();
     expect(outer.pixels, lessThan(80));
@@ -1282,6 +1487,94 @@ void main() {
     await second.close();
   });
 
+  testWidgets('reopened controls show the current buffer only until a new load',
+      (tester) async {
+    const end = Duration(seconds: 33);
+    player.setEvent(const MediaEvent(
+        state: MediaState.playing,
+        type: MediaEventType.bufferChanged,
+        value: end));
+    final controls = PlayerControlsCubit(const PlayerControlsState(), player);
+    expect(controls.state.buffer, end);
+    controls.onStreamEvent(const MediaEvent(state: MediaState.loading));
+    expect(controls.state.buffer, Duration.zero);
+    await controls.close();
+  });
+
+  testWidgets(
+      'Watch actions stay mounted during ticks and follow speed changes',
+      (tester) async {
+    await createPlayingVideo(tester);
+    await tester.pumpWidget(
+        hostControls(const MiniPlayerControls(directActions: true)));
+    final speed = find.byKey(const ValueKey('watch-speed-open'));
+    var replacements = 0;
+    var previous = tester.widget<IconButton>(speed);
+    for (var second = 1; second <= 6; second++) {
+      player.reportPosition(Duration(seconds: second));
+      await tester.pump();
+      await tester.pump();
+      final current = tester.widget<IconButton>(speed);
+      if (!identical(previous, current)) replacements++;
+      previous = current;
+    }
+    expect(replacements, 0);
+    player.setEvent(const MediaEvent<double>(
+        state: MediaState.ready,
+        type: MediaEventType.speedChanged,
+        value: 1.5));
+    await tester.pump();
+    await tester.pump();
+    expect(tester.widget<IconButton>(speed).tooltip, contains('1.5'));
+  });
+
+  testWidgets('a paused retry clears the previous Watch error when ready',
+      (tester) async {
+    final controls = PlayerControlsCubit(const PlayerControlsState(), player);
+    controls.onStreamEvent(const MediaEvent(state: MediaState.loading));
+    controls.onStreamEvent(const MediaEvent(state: MediaState.error));
+    expect(controls.state.errored, isTrue);
+    expect(controls.state.buffering, isFalse);
+    controls.onStreamEvent(const MediaEvent(state: MediaState.loading));
+    expect(controls.state.errored, isFalse);
+    expect(controls.state.buffering, isTrue);
+    controls.onStreamEvent(const MediaEvent(state: MediaState.ready));
+    expect(controls.state.buffering, isFalse);
+    expect(controls.state.errored, isFalse);
+    expect(player.state.isPlaying, isFalse);
+    await controls.close();
+  });
+
+  testWidgets(
+      'Watch tracks buffering across mounting, range updates and recovery',
+      (tester) async {
+    await createPlayingVideo(tester, playing: false);
+    const waiting = MediaEvent(state: MediaState.buffering);
+    player.setEvent(waiting);
+    final controls = PlayerControlsCubit(const PlayerControlsState(), player);
+    expect(controls.state.buffering, isTrue);
+    controls.onStreamEvent(const MediaEvent(
+        state: MediaState.playing,
+        type: MediaEventType.bufferChanged,
+        value: Duration(seconds: 20)));
+    expect(controls.state.buffering, isTrue);
+    expect(controls.state.buffer, const Duration(seconds: 20));
+    controls.onStreamEvent(const MediaEvent(
+        state: MediaState.buffering,
+        type: MediaEventType.progress,
+        value: Duration(seconds: 6)));
+    expect(controls.state.position, const Duration(seconds: 6));
+    expect(controls.state.buffering, isTrue);
+    controls.onStreamEvent(const MediaEvent(state: MediaState.playing));
+    expect(controls.state.buffering, isFalse);
+    controls.onStreamEvent(waiting);
+    expect(controls.state.buffering, isTrue);
+    controls.onStreamEvent(const MediaEvent(state: MediaState.completed));
+    expect(controls.state.buffering, isFalse);
+    expect(controls.state.buffer, Duration.zero);
+    await controls.close();
+  });
+
   testWidgets('paused decoder readiness clears the loading overlay',
       (tester) async {
     final controls = PlayerControlsCubit(const PlayerControlsState(), player);
@@ -1297,6 +1590,44 @@ void main() {
     expect(player.state.isPlaying, isFalse);
     await controls.close();
   });
+
+  for (final fullscreen in [false, true]) {
+    for (final fraction in [.15, .85]) {
+      testWidgets(
+          'holding the timeline at $fraction keeps seeking (fullscreen=$fullscreen)',
+          (tester) async {
+        final video = await createPlayingVideo(tester, lengthSeconds: 180);
+        if (fullscreen) player.setFullScreen(FullScreenState.fullScreen);
+        await tester.pumpWidget(hostControls(SizedBox(
+          width: 640,
+          height: 360,
+          child: PlayerControls(mediaPlayerCubit: video),
+        )));
+        await tester.pumpAndSettle();
+        final track = tester.getRect(find.byType(Slider));
+        final gesture = await tester
+            .startGesture(track.centerLeft + Offset(track.width * fraction, 0));
+        await tester.pump(const Duration(milliseconds: 120));
+        await tester.pump(const Duration(milliseconds: 150));
+        expect(video.speedChanges, isEmpty);
+        expect(video.rewindChanges, isEmpty);
+        expect(player.state.position, Duration.zero);
+        final preview = find.byType(SeekPreview);
+        final first = tester.widget<SeekPreview>(preview).position;
+        await gesture.moveBy(Offset(fraction < .5 ? 32 : -32, 0));
+        await gesture.moveTo(track.center);
+        await tester.pump();
+        final target = tester.widget<SeekPreview>(preview).position;
+        expect(target, isNot(first));
+        expect(player.state.position, Duration.zero);
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(player.state.position, target);
+        expect(preview, findsNothing);
+        await tester.pumpWidget(const SizedBox.shrink());
+      });
+    }
+  }
 
   testWidgets('holding left rewinds and holding right boosts until release',
       (tester) async {
@@ -1565,6 +1896,166 @@ void main() {
     });
   }
 
+  for (final (label, stage, fullscreen) in [
+    ('inline wide', const Size(320, 180), false),
+    ('fullscreen tall', const Size(320, 600), true),
+  ]) {
+    testWidgets('portrait $label surface requires deliberate horizontal intent',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final seeks = <Duration>[];
+      final haptics = <MethodCall>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'HapticFeedback.vibrate') haptics.add(call);
+        return null;
+      });
+      addTearDown(() =>
+          messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+      await tester.pumpWidget(MaterialApp(
+        home: Center(
+          child: SizedBox.fromSize(
+            size: stage,
+            child: FlowVideoGestures(
+              video: null,
+              duration: const Duration(minutes: 3),
+              readPosition: () => const Duration(minutes: 1),
+              canSeek: true,
+              toggleControls: () {},
+              togglePlayback: () {},
+              rewind: () {},
+              fastForward: () {},
+              seek: seeks.add,
+              exitFullscreen: fullscreen ? () {} : null,
+              child: const SizedBox.expand(),
+            ),
+          ),
+        ),
+      ));
+      final start = tester.getCenter(find.byType(FlowVideoGestures));
+      final preview = find.byType(SeekPreview);
+
+      // Other recognizers can leave the arena before the new intent threshold.
+      // Many little horizontal moves still must not preview or seek.
+      final jitter = await tester.startGesture(start);
+      for (var i = 0; i < 7; i++) {
+        await jitter.moveBy(const Offset(4, 0));
+        await tester.pump();
+        expect(preview, findsNothing);
+      }
+      await jitter.up();
+      await tester.pump();
+      expect(seeks, isEmpty);
+      expect(haptics, isEmpty);
+
+      for (final moves in [
+        [const Offset(0, 22), const Offset(0, 8), const Offset(90, -30)],
+        [const Offset(12, 10), const Offset(12, 10), const Offset(80, -20)],
+      ]) {
+        final rejected = await tester.startGesture(start);
+        for (final delta in moves) {
+          await rejected.moveBy(delta);
+          await tester.pump();
+          expect(preview, findsNothing);
+        }
+        await rejected.up();
+        await tester.pump();
+        expect(seeks, isEmpty);
+        expect(haptics, isEmpty);
+      }
+
+      final deliberate = await tester.startGesture(start);
+      for (var i = 0; i < 8; i++) {
+        await deliberate.moveBy(const Offset(4, 0));
+        await tester.pump();
+      }
+      expect(preview, findsNothing); // no jump on intent activation
+      expect(haptics, isEmpty);
+      await deliberate.moveBy(const Offset(40, 0));
+      await tester.pump();
+      const target = Duration(milliseconds: 71250);
+      expect(tester.widget<SeekPreview>(preview).position, target);
+      expect(seeks, isEmpty);
+      await deliberate.up();
+      await tester.pump();
+      expect(preview, findsNothing);
+      expect(seeks, [target]);
+
+      // A single large first move retains only the travel beyond the gate.
+      final oneMove = await tester.startGesture(start);
+      await oneMove.moveBy(const Offset(72, 0));
+      await tester.pump();
+      expect(tester.widget<SeekPreview>(preview).position, target);
+      await oneMove.up();
+      await tester.pump();
+      expect(seeks, [target, target]);
+
+      final canceled = await tester.startGesture(start);
+      await canceled.moveBy(const Offset(-36, 0));
+      await canceled.moveBy(const Offset(-60, 4));
+      await tester.pump();
+      expect(preview, findsOneWidget);
+      await canceled.cancel();
+      await tester.pump();
+      expect(preview, findsNothing);
+      expect(seeks, [target, target]);
+    });
+  }
+
+  testWidgets('portrait surface honors a larger device touch slop',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final seeks = <Duration>[];
+    await tester.pumpWidget(MaterialApp(
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(
+          gestureSettings: const DeviceGestureSettings(touchSlop: 48),
+        ),
+        child: child!,
+      ),
+      home: Center(
+        child: SizedBox(
+          width: 320,
+          height: 180,
+          child: FlowVideoGestures(
+            video: null,
+            duration: const Duration(minutes: 3),
+            readPosition: () => const Duration(minutes: 1),
+            canSeek: true,
+            toggleControls: () {},
+            togglePlayback: () {},
+            rewind: () {},
+            fastForward: () {},
+            seek: seeks.add,
+            child: const SizedBox.expand(),
+          ),
+        ),
+      ),
+    ));
+    final start = tester.getCenter(find.byType(FlowVideoGestures));
+    final swipe = await tester.startGesture(start);
+    await swipe.moveBy(const Offset(42, 0));
+    await tester.pump();
+    expect(find.byType(SeekPreview), findsNothing);
+    await swipe.moveBy(const Offset(6, 0));
+    await tester.pump();
+    expect(find.byType(SeekPreview), findsNothing);
+    await swipe.moveBy(const Offset(40, 0));
+    await tester.pump();
+    const target = Duration(milliseconds: 71250);
+    expect(
+        tester.widget<SeekPreview>(find.byType(SeekPreview)).position, target);
+    await swipe.up();
+    await tester.pump();
+    expect(seeks, [target]);
+  });
+
   testWidgets(
       'Flow horizontal drag previews 90s across the stage and commits on release',
       (tester) async {
@@ -1745,6 +2236,28 @@ void main() {
     },
   );
 
+  for (final playing in [true, false]) {
+    testWidgets(
+        'buffering keeps the center control tappable (playing=$playing)',
+        (tester) async {
+      final videoPlayer = await createPlayingVideo(tester, playing: playing);
+      player.setEvent(const MediaEvent(state: MediaState.buffering));
+      await tester.pumpWidget(hostControls(SizedBox(
+        width: 640,
+        height: 360,
+        child: PlayerControls(mediaPlayerCubit: videoPlayer),
+      )));
+      await tester.pump(Duration.zero);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      final control = find.byIcon(playing ? Icons.pause : Icons.play_arrow);
+      expect(control.hitTestable(), findsOneWidget);
+      await tester.tap(control);
+      expect(player.state.mediaCommand?.type,
+          playing ? MediaCommandType.pause : MediaCommandType.play);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
   testWidgets('a quick Flow center-button tap pauses without a tap delay',
       (tester) async {
     final videoPlayer = await createPlayingVideo(tester);
@@ -1802,6 +2315,609 @@ void main() {
     expect(videoPlayer.rewindReleases, 1);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  for (final (width, seconds, count) in const [
+    (411.0, 1233, 40),
+    (910 / 3, 910, 29),
+  ]) {
+    test('chapter markers respect the 10 dp threshold at width $width', () {
+      final track = Rect.fromLTWH(0, 0, width, 5);
+      final duration = Duration(seconds: seconds);
+      final chapters = [
+        for (var i = 1; i <= count; i++)
+          VideoChapter(title: 'Part $i', start: Duration(seconds: 30 * i)),
+      ];
+      for (final direction in TextDirection.values) {
+        void Function(Canvas) draw(Duration length) =>
+            (canvas) => paintWatchChapterMarkers(canvas, track,
+                chapters: chapters, duration: length, textDirection: direction);
+        expect(draw(duration), paintsExactlyCountTimes(#drawRect, 2 * count));
+        expect(draw(duration + const Duration(microseconds: 1)),
+            paintsExactlyCountTimes(#drawRect, 2 * ((count + 1) ~/ 2)));
+      }
+    });
+  }
+
+  test('chapter markers keep contrasting, separated boundaries and mirror RTL',
+      () {
+    const chapters = [
+      VideoChapter(title: 'Start', start: Duration.zero),
+      VideoChapter(title: 'Middle', start: Duration(seconds: 25)),
+      VideoChapter(title: 'Close', start: Duration(seconds: 26)),
+      VideoChapter(title: 'Later', start: Duration(seconds: 60)),
+      VideoChapter(title: 'End', start: Duration(seconds: 100)),
+      VideoChapter(title: 'Past end', start: Duration(seconds: 110)),
+    ];
+    const track = Rect.fromLTWH(4, 8, 100, 5);
+    void Function(Canvas) draw(TextDirection direction, Duration duration) =>
+        (canvas) => paintWatchChapterMarkers(canvas, track,
+            chapters: chapters, duration: duration, textDirection: direction);
+    const duration = Duration(seconds: 100);
+    expect(draw(TextDirection.ltr, duration),
+        paintsExactlyCountTimes(#drawRect, 4));
+    expect(
+        draw(TextDirection.ltr, duration),
+        paints
+          ..rect(
+              rect: const Rect.fromLTRB(27.5, 8, 30.5, 13), color: Colors.black)
+          ..rect(
+              rect: const Rect.fromLTRB(28.5, 8, 29.5, 13), color: Colors.white)
+          ..rect(
+              rect: const Rect.fromLTRB(62.5, 8, 65.5, 13),
+              color: Colors.black));
+    expect(
+        draw(TextDirection.rtl, duration),
+        paints
+          ..rect(
+              rect: const Rect.fromLTRB(77.5, 8, 80.5, 13), color: Colors.black)
+          ..rect(
+              rect: const Rect.fromLTRB(78.5, 8, 79.5, 13), color: Colors.white)
+          ..rect(
+              rect: const Rect.fromLTRB(42.5, 8, 45.5, 13),
+              color: Colors.black));
+    expect(draw(TextDirection.ltr, Duration.zero), paintsNothing);
+  });
+
+  for (final (size, fullscreen) in const [
+    (Size(320, 180), false),
+    (Size(720, 405), false),
+    (Size(640, 360), true),
+  ]) {
+    testWidgets(
+        'Watch chapter picker follows the playhead and jumps in ${fullscreen ? 'fullscreen' : 'embedded video'} at ${size.width} dp',
+        (tester) async {
+      const source = Video(
+          videoId: 'transport-chapters',
+          lengthSeconds: 90,
+          description: '0:00 Opening\n0:30 Setup\n1:00 Final section');
+      final video = await createPlayingVideo(tester,
+          source: source,
+          playing: false,
+          sponsorSegments: const [Pair(20000, 40000)]);
+      if (fullscreen) player.setFullScreen(FullScreenState.fullScreen);
+      await tester.pumpWidget(hostControls(Builder(builder: (context) {
+        return MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(1.6)),
+          child: Directionality(
+            textDirection: TextDirection.rtl,
+            child: SizedBox(
+              width: size.width,
+              height: size.height,
+              child: PlayerControls(mediaPlayerCubit: video),
+            ),
+          ),
+        );
+      })));
+      await tester.pumpAndSettle();
+      final action = find.byKey(const ValueKey('watch-transport-chapters'));
+      expect(action.hitTestable(), findsOneWidget);
+      expect(tester.getSize(action).shortestSide,
+          greaterThanOrEqualTo(kMinInteractiveDimension));
+      expect(find.byTooltip('Chapters\n00:00 · Opening'), findsOneWidget);
+      player.reportPosition(const Duration(seconds: 35));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Chapters\n00:30 · Setup'), findsOneWidget);
+      if (size.width >= 600) {
+        expect(
+            find.descendant(of: action, matching: find.text('00:30 · Setup')),
+            findsOneWidget);
+      }
+      final slider = find
+          .byKey(ValueKey(fullscreen ? 'watch-seekbar' : 'flow-watch-seekbar'));
+      expect(slider.hitTestable(), findsOneWidget);
+      expect(Directionality.of(tester.element(slider)),
+          fullscreen ? TextDirection.rtl : TextDirection.ltr);
+      expect(tester.widget<Slider>(slider).semanticFormatterCallback!(35000),
+          '00:35 · Setup');
+      final trackPaint = paints;
+      if (!fullscreen) {
+        trackPaint.something((method, args) =>
+            method == #drawRect &&
+            (args[0] as Rect).left > 60 &&
+            (args[1] as Paint).color.toARGB32() == 0xff42bba9);
+      }
+      expect(
+          slider,
+          trackPaint
+            ..something((method, args) =>
+                method == #drawRect && (args[1] as Paint).color == Colors.black)
+            ..rect(color: Colors.white));
+      final initialBounds = tester.getRect(slider);
+      final pointer = await tester.startGesture(initialBounds.center);
+      await pointer.moveBy(const Offset(-40, 0));
+      await tester.pump();
+      expect(action, findsNothing);
+      expect(find.byKey(const ValueKey('flow-watch-time-pill')), findsNothing);
+      expect(tester.getRect(slider), initialBounds);
+      await pointer.cancel();
+      await tester.pumpAndSettle();
+      expect(player.state.position, const Duration(seconds: 35));
+      expect(action.hitTestable(), findsOneWidget);
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+      final setup = find.descendant(
+          of: find.byKey(const ValueKey('watch-chapter-list')),
+          matching: find.widgetWithText(ListTile, 'Setup'));
+      expect(tester.widget<ListTile>(setup).selected, isTrue);
+      await tester.tap(find.widgetWithText(ListTile, 'Final section'));
+      await tester.pumpAndSettle();
+      expect(player.state.position, const Duration(seconds: 60));
+      expect(player.state.isPlaying, isFalse);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  Future<PlayerControlsCubit> mountSeekbar(WidgetTester tester,
+      {bool fullscreen = true}) async {
+    final video = await createPlayingVideo(tester,
+        source: const Video(videoId: 'description-chapters', lengthSeconds: 60),
+        playing: false);
+    if (fullscreen) player.setFullScreen(FullScreenState.fullScreen);
+    await tester.pumpWidget(hostControls(SizedBox(
+      width: 640,
+      height: 360,
+      child: PlayerControls(mediaPlayerCubit: video),
+    )));
+    await tester.pumpAndSettle();
+    return tester.element(find.byType(Slider)).read<PlayerControlsCubit>();
+  }
+
+  for (final fullscreen in [false, true]) {
+    testWidgets(
+        'Watch updates the timeline without rebuilding controls (fullscreen: $fullscreen)',
+        (tester) async {
+      await mountSeekbar(tester, fullscreen: fullscreen);
+      final rewind = find.widgetWithIcon(IconButton, Icons.fast_rewind);
+      final before = tester.widget<IconButton>(rewind);
+      for (var second = 1; second <= 6; second++) {
+        player.reportPosition(Duration(seconds: second));
+        await tester.pump();
+        await tester.pump();
+        expect(
+            tester.widget<Slider>(find.byType(Slider)).value, second * 1000.0);
+        expect(tester.widget<IconButton>(rewind), same(before));
+      }
+    });
+  }
+
+  testWidgets(
+      'Watch seekbar preserves its buffered range when a seek starts buffering',
+      (tester) async {
+    final controls = await mountSeekbar(tester, fullscreen: false);
+    final slider = find.byKey(const ValueKey('flow-watch-seekbar'));
+    Future<void> observe(MediaEvent event, int expectedSeconds) async {
+      player.setEvent(event);
+      await tester.pump();
+      await tester.pump();
+      expect(player.state.bufferedPosition, Duration(seconds: expectedSeconds));
+      expect(controls.state.buffer, player.state.bufferedPosition);
+      expect(tester.widget<Slider>(slider).secondaryTrackValue,
+          expectedSeconds * 1000.0);
+    }
+
+    const range = MediaEvent<Duration>(
+        state: MediaState.playing,
+        type: MediaEventType.bufferChanged,
+        value: Duration(seconds: 33));
+    await observe(range, 33);
+    await observe(const MediaEvent(state: MediaState.buffering), 33);
+    await observe(const MediaEvent(state: MediaState.ready), 33);
+    await observe(
+        const MediaEvent<Duration>(
+            state: MediaState.playing,
+            type: MediaEventType.bufferChanged,
+            value: Duration.zero),
+        0);
+    await observe(range, 33);
+    player.replaceOccurrence();
+    await observe(const MediaEvent(state: MediaState.loading), 0);
+    await observe(
+        const MediaEvent<Duration>(
+            state: MediaState.ready,
+            type: MediaEventType.durationChanged,
+            value: Duration(seconds: 20)),
+        0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(Duration.zero);
+  });
+
+  testWidgets(
+      'mounted and reopened Watch controls agree after terminal and invalid buffer updates',
+      (tester) async {
+    final video = await createPlayingVideo(tester);
+    Future<void> mount() async {
+      await tester.pumpWidget(hostControls(SizedBox(
+          width: 390,
+          height: 220,
+          child: PlayerControls(key: UniqueKey(), mediaPlayerCubit: video))));
+      await tester.pumpAndSettle();
+    }
+
+    await mount();
+    final slider = find.byKey(const ValueKey('flow-watch-seekbar'));
+    final clears = [
+      for (final state in [
+        MediaState.idle,
+        MediaState.completed,
+        MediaState.error
+      ])
+        MediaEvent(state: state),
+      const MediaEvent<Duration>(
+          state: MediaState.playing,
+          type: MediaEventType.bufferChanged,
+          value: Duration(seconds: -1)),
+      const MediaEvent(
+          state: MediaState.playing, type: MediaEventType.bufferChanged),
+    ];
+    for (final clear in clears) {
+      player.setEvent(const MediaEvent<Duration>(
+          state: MediaState.playing,
+          type: MediaEventType.bufferChanged,
+          value: Duration(seconds: 33)));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Slider>(slider).secondaryTrackValue, 33000);
+      final mounted = tester.element(slider).read<PlayerControlsCubit>();
+      player.setEvent(clear);
+      await tester.pumpAndSettle();
+      expect(player.state.bufferedPosition, Duration.zero);
+      expect(mounted.state.buffer, Duration.zero);
+      player.setEvent(const MediaEvent(state: MediaState.ready));
+      await mount();
+      expect(tester.element(slider).read<PlayerControlsCubit>(),
+          isNot(same(mounted)));
+      expect(tester.widget<Slider>(slider).secondaryTrackValue, 0);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final fullscreen in [false, true]) {
+    testWidgets(
+        'diagonal timeline drag seeks only on release (fullscreen=$fullscreen)',
+        (tester) async {
+      tester.view.physicalSize = const Size(540, 1080);
+      tester.view.devicePixelRatio = 1.5;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final video =
+          await createPlayingVideo(tester, lengthSeconds: 750, playing: false);
+      const initial = Duration(seconds: 32);
+      player.reportPosition(initial);
+      if (fullscreen) player.setFullScreen(FullScreenState.fullScreen);
+      final minimizeUpdates = <double>[];
+      final minimizeEndings = <bool>[];
+      await tester.pumpWidget(hostControls(MinimizeDragScope(
+          identity: video,
+          onUpdate: minimizeUpdates.add,
+          onEnd: minimizeEndings.add,
+          child: MinimizeOnSwipeDown(
+              enabled: !fullscreen,
+              onSwipeDown: player.showMiniPlayer,
+              child: SizedBox(
+                width: 360,
+                height: fullscreen ? 720 : 202.5,
+                child: PlayerControls(mediaPlayerCubit: video),
+              )))));
+      await tester.pumpAndSettle();
+      final mode = player.state.fullScreenState;
+      final slider = find
+          .byKey(ValueKey(fullscreen ? 'watch-seekbar' : 'flow-watch-seekbar'));
+      final bounds = tester.getRect(slider);
+      final start =
+          bounds.centerLeft + Offset(85 / tester.view.devicePixelRatio, 0);
+      final drag = await tester.startGesture(start);
+      Duration preview() =>
+          tester.widget<SeekPreview>(find.byType(SeekPreview)).position;
+      const steps = 60;
+      final travel = const Offset(248, 209) - const Offset(85, 399);
+      final step = travel / tester.view.devicePixelRatio / steps.toDouble();
+      final frame = const Duration(seconds: 3) ~/ steps;
+      await tester.pump();
+      if (!fullscreen) expect(preview(), const Duration(milliseconds: 110714));
+      late Duration from;
+      late Duration coarse;
+      late Duration beforeLast;
+      for (var i = 0; i < steps; i++) {
+        await drag.moveBy(step);
+        await tester.pump(frame);
+        expect(player.state.position, initial, reason: 'step $i');
+        if (i == steps ~/ 4) from = preview();
+        if (i == steps ~/ 4 + 1) coarse = preview() - from;
+        if (i == steps - 2) beforeLast = preview();
+      }
+      expect(find.text('¼×'), findsOneWidget);
+      final target = preview();
+      expect(coarse, greaterThan(Duration.zero));
+      expect((target - beforeLast).inMilliseconds,
+          closeTo(coarse.inMilliseconds / 4, 1));
+      expect(player.seeks, isEmpty);
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(player.seeks, [target]);
+      expect(player.state.fullScreenState, mode);
+      expect(player.state.isPlaying, isFalse);
+      if (!fullscreen) {
+        final horizontal = await tester.startGesture(start);
+        await horizontal.moveTo(
+            bounds.centerLeft + Offset(279 / tester.view.devicePixelRatio, 0));
+        await horizontal.up();
+        await tester.pumpAndSettle();
+        expect(player.state.position, const Duration(milliseconds: 387857));
+      }
+      await tester.tapAt(bounds.centerRight - const Offset(1, 0));
+      await tester.pumpAndSettle();
+      expect(player.state.position, const Duration(seconds: 750));
+      await tester.tapAt(bounds.centerLeft + const Offset(1, 0));
+      await tester.pumpAndSettle();
+      expect(player.state.position, Duration.zero);
+      final down = await tester.startGesture(bounds.center);
+      await down.moveBy(const Offset(15, 80));
+      await down.moveTo(bounds.center + const Offset(25, 235));
+      await down.up();
+      await tester.pumpAndSettle();
+      expect(minimizeUpdates, isEmpty);
+      expect(minimizeEndings, isEmpty);
+      expect(player.state.isMini, isFalse);
+      expect(player.state.fullScreenState, mode);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('timeline keeps Material keyboard and accessibility adjustments',
+      (tester) async {
+    final semantics = tester.ensureSemantics();
+    await mountSeekbar(tester);
+    final slider = find.byType(Slider);
+    final data = tester.getSemantics(slider).getSemanticsData();
+    expect(data.hasAction(SemanticsAction.increase), isTrue);
+    semantics.dispose();
+    final track = find.descendant(
+        of: slider, matching: find.byType(CompositedTransformTarget));
+    Focus.of(tester.element(track)).requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    expect(player.state.position, greaterThan(Duration.zero));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('fading Watch controls leaves every seek target in place',
+      (tester) async {
+    final controls = await mountSeekbar(tester, fullscreen: false);
+    final timeline = find.byKey(const ValueKey('flow-watch-seekbar'));
+    final bounds = tester.getRect(timeline);
+    final point = bounds.centerLeft + Offset(bounds.width / 6, 0);
+    await tester.tapAt(point);
+    await tester.pumpAndSettle();
+    final target = player.seeks.single;
+    controls.hideControls();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('flow-watch-time-pill')), findsNothing);
+    final drag = await tester.startGesture(bounds.center);
+    await drag.moveTo(point);
+    await tester.pump();
+    expect(
+        tester.widget<SeekPreview>(find.byType(SeekPreview)).position, target);
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(player.seeks, [target, target]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  const scrubStep = Offset(40, 0);
+  Future<TestGesture> startScrub(
+      WidgetTester tester, PlayerControlsCubit controls) async {
+    final drag =
+        await tester.startGesture(tester.getCenter(find.byType(Slider)));
+    await drag.moveBy(scrubStep);
+    await tester.pump();
+    expect(controls.state.draggingPositionSlider, isTrue);
+    return drag;
+  }
+
+  Future<void> finishScrub(WidgetTester tester, PlayerControlsCubit controls,
+      TestGesture drag) async {
+    final before = controls.state.position;
+    final playingAt = player.state.position;
+    await drag.moveBy(scrubStep);
+    await tester.pump();
+    final target =
+        tester.widget<SeekPreview>(find.byType(SeekPreview)).position;
+    expect(player.state.position, playingAt);
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(controls.state.draggingPositionSlider, isFalse);
+    expect(find.byType(SeekPreview), findsNothing);
+    expect(target, greaterThan(before));
+    expect(player.state.position, target);
+    expect(player.state.isPlaying, isFalse);
+  }
+
+  for (final left in [true, false]) {
+    testWidgets(
+        'fullscreen drag stays at the endpoint in the ${left ? "left" : "right"} gutter',
+        (tester) async {
+      final controls = await mountSeekbar(tester);
+      final bounds = tester.getRect(find.byType(Slider));
+      final edge = left ? bounds.centerLeft : bounds.centerRight;
+      final inward = Offset(left ? 1 : -1, 0);
+      final endpoint = left ? Duration.zero : controls.state.duration;
+      final inset = const RoundSliderOverlayShape().overlayRadius;
+      final drag = await tester.startGesture(edge + inward);
+      await drag.moveTo(edge + inward * inset);
+      await tester.pump();
+      expect(controls.state.position, endpoint);
+      await drag.moveTo(edge - inward * inset);
+      await drag.moveTo(edge - inward);
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(player.seeks, [endpoint]);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final fullscreen in [false, true]) {
+    testWidgets(
+        'a missing timeline duration cancels a held touch (fullscreen=$fullscreen)',
+        (tester) async {
+      final controls = await mountSeekbar(tester, fullscreen: fullscreen);
+      final drag = await startScrub(tester, controls);
+      await drag.moveBy(const Offset(0, -80));
+      await tester.pump();
+      expect(find.text('¼×'), findsOneWidget);
+      controls.setDuration(Duration.zero);
+      await tester.pumpAndSettle();
+      expect(find.text('¼×'), findsNothing);
+      if (!fullscreen) expect(find.byType(Slider), findsNothing);
+      controls.setDuration(const Duration(minutes: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('¼×'), findsNothing);
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(controls.state.draggingPositionSlider, isFalse);
+      expect(player.seeks, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('a fullscreen seek survives chapters arriving mid-drag',
+      (tester) async {
+    final controls = await mountSeekbar(tester);
+    final drag = await startScrub(tester, controls);
+    final preview = find.byType(SeekPreview);
+    expect(tester.widget<SeekPreview>(preview).chapterTitle, isNull);
+    expect(player.state.position, Duration.zero);
+    player.replaceWithChapteredVideo();
+    await tester.pumpAndSettle();
+    expect(tester.widget<SeekPreview>(preview).chapterTitle, 'Setup');
+    expect(player.state.position, Duration.zero);
+    await finishScrub(tester, controls, drag);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  for (final entering in [true, false]) {
+    testWidgets(
+        '${entering ? "entering" : "leaving"} fullscreen cancels a seek mid-drag',
+        (tester) async {
+      final controls = await mountSeekbar(tester, fullscreen: !entering);
+      final slider = find.byType(Slider);
+      final drag = await startScrub(tester, controls);
+      expect(find.byType(SeekPreview), findsOneWidget);
+      player.setFullScreen(entering
+          ? FullScreenState.fullScreen
+          : FullScreenState.notFullScreen);
+      await tester.pumpAndSettle();
+      expect(controls.state.draggingPositionSlider, isFalse);
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(controls.state.draggingPositionSlider, isFalse);
+      expect(find.byType(SeekPreview), findsNothing);
+      expect(player.state.position, Duration.zero);
+      expect(controls.state.position, player.state.position);
+      await tester.tap(slider);
+      await tester.pumpAndSettle();
+      expect(player.state.position, greaterThan(Duration.zero));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final fullscreen in [true, false]) {
+    testWidgets(
+        'picture-in-picture retires the held seek (fullscreen=$fullscreen)',
+        (tester) async {
+      final controls = await mountSeekbar(tester, fullscreen: fullscreen);
+      final drag = await startScrub(tester, controls);
+      player.showPip(true);
+      await tester.pumpAndSettle();
+      expect(controls.state.draggingPositionSlider, isFalse);
+      expect(find.byType(Slider), findsNothing);
+      await drag.up();
+      player.showPip(false);
+      await tester.pumpAndSettle();
+      expect(player.state.position, Duration.zero);
+      expect(find.byType(SeekPreview), findsNothing);
+      player.reportPosition(const Duration(seconds: 7));
+      await tester.pumpAndSettle();
+      expect(controls.state.position, const Duration(seconds: 7));
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
+    testWidgets(
+        'fullscreen change retires a picture drag (fullscreen=$fullscreen)',
+        (tester) async {
+      await mountSeekbar(tester, fullscreen: fullscreen);
+      final surface = tester.getRect(find.byType(FlowVideoGestures));
+      final drag =
+          await tester.startGesture(surface.topLeft + const Offset(120, 110));
+      await drag.moveBy(scrubStep);
+      await drag.moveBy(scrubStep);
+      await tester.pump();
+      expect(find.byType(SeekPreview), findsOneWidget);
+      player.setFullScreen(fullscreen
+          ? FullScreenState.notFullScreen
+          : FullScreenState.fullScreen);
+      await tester.pumpAndSettle();
+      await drag.moveBy(scrubStep);
+      await drag.up();
+      await tester.pumpAndSettle();
+      expect(player.state.position, Duration.zero);
+      expect(find.byType(SeekPreview), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final hidden in [true, false]) {
+    testWidgets(
+        'fullscreen double-tap feedback expires mid-drag (controls hidden: $hidden)',
+        (tester) async {
+      final controls = await mountSeekbar(tester);
+      if (hidden) {
+        controls.hideControls();
+        await tester.pumpAndSettle();
+      }
+      final bounds = tester.getRect(find.byType(PlayerControls));
+      final right =
+          bounds.topLeft + Offset(bounds.width * .85, bounds.height * .3);
+      await tester.tapAt(right);
+      await tester.pump(kDoubleTapMinTime);
+      await tester.tapAt(right);
+      await tester.pumpAndSettle();
+      expect(controls.state.justDoubleTappedSkip, isTrue);
+      expect(controls.state.displayControls, !hidden);
+      final skipped = player.state.position;
+      expect(skipped, greaterThan(Duration.zero));
+      final slider = find.byKey(const ValueKey('watch-seekbar'));
+      final drag = await startScrub(tester, controls);
+      await tester.pump(const Duration(seconds: 2));
+      expect(controls.state.justDoubleTappedSkip, isFalse);
+      expect(slider, findsOneWidget);
+      expect(player.state.position, skipped);
+      await finishScrub(tester, controls, drag);
+      expect(slider, hidden ? findsNothing : findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('fullscreen chapter controls and gestures seek while paused',
       (tester) async {
@@ -1872,7 +2988,8 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('chapter actions require fullscreen and loaded chapters',
+  testWidgets(
+      'previous and next chapter actions require fullscreen and loaded chapters',
       (tester) async {
     final videoPlayer = await createPlayingVideo(tester);
     player.setFullScreen(FullScreenState.fullScreen);
@@ -1882,13 +2999,16 @@ void main() {
       child: PlayerControls(mediaPlayerCubit: videoPlayer),
     )));
     final chapterAction = find.byTooltip('Next chapter');
+    final picker = find.byKey(const ValueKey('watch-transport-chapters'));
     expect(chapterAction, findsNothing);
+    expect(picker, findsNothing);
     expect(player.skipFullscreenChapter(forward: true), isFalse);
 
     player.setFullScreen(FullScreenState.notFullScreen);
     player.replaceWithChapteredVideo();
-    await tester.pump();
+    await tester.pumpAndSettle();
     expect(chapterAction, findsNothing);
+    expect(picker.hitTestable(), findsOneWidget);
     expect(player.skipFullscreenChapter(forward: true), isFalse);
 
     player.setFullScreen(FullScreenState.fullScreen);
@@ -1913,6 +3033,226 @@ void main() {
       VideoChapter(title: 'Saved results', start: Duration(seconds: 60)),
     ],
   );
+
+  Future<void> mountSavedQueue(WidgetTester tester) async {
+    await tester.runAsync(() => settings.setShuffle(true));
+    await tester.runAsync(player.close);
+    player = _ControlsTestPlayer(
+        PlayerState.init(null).copyWith(
+          isMini: false,
+          isHidden: false,
+          offlineCurrentlyPlaying: offlineChapters,
+          offlineVideos: [
+            for (final id in ['past', 'saved-chapters', 'next', 'last'])
+              offlineChapters.copyWith(videoId: id),
+          ],
+          playedVideos: const ['past'],
+          playQueue: ListQueue.of(['last', 'next']),
+        ),
+        settings);
+    await tester.pumpWidget(hostControls(const MiniPlayerControls()));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('mini transport pauses without rewinding in the last percent',
+      (tester) async {
+    await createPlayingVideo(tester, lengthSeconds: 100);
+    player.showMiniPlayer();
+    const nearEnd = Duration(milliseconds: 99500);
+    player.reportPosition(nearEnd);
+    await tester.pumpWidget(hostControls(const MiniPlayerControls()));
+    await tester.tap(find.byIcon(Icons.pause));
+    expect(player.state.mediaCommand?.type, MediaCommandType.pause);
+    expect(player.state.position, nearEnd);
+  });
+
+  testWidgets('mini transport ignores progress ticks while playing',
+      (tester) async {
+    await createPlayingVideo(tester);
+    player.showMiniPlayer();
+    await tester.pumpWidget(hostControls(const MiniPlayerControls()));
+    final button = find.widgetWithIcon(IconButton, Icons.pause);
+    final first = tester.widget<IconButton>(button);
+    for (var second = 1; second < 10; second++) {
+      player.reportPosition(Duration(seconds: second));
+      await tester.pump();
+      expect(tester.widget<IconButton>(button), same(first));
+    }
+  });
+
+  Future<void> finishPlayback(WidgetTester tester) async {
+    // EOF also writes Watch history using a real asynchronous transaction.
+    await tester.runAsync(() async {
+      player.setEvent(const MediaEvent(state: MediaState.completed));
+      await PlaybackSessionPersistence.pendingWrites;
+    });
+  }
+
+  testWidgets('floating video replays after a late range update at completion',
+      (tester) async {
+    await createFloatingVideo(tester, floatingVideo);
+    await tester.pumpWidget(floatingControls(wide: false));
+    player.pause();
+    player.reportPosition(const Duration(milliseconds: 34900));
+    await finishPlayback(tester);
+    player.setEvent(const MediaEvent<Duration>(
+        state: MediaState.playing,
+        type: MediaEventType.bufferChanged,
+        value: Duration(seconds: 35)));
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.replay_rounded));
+    expect(player.state.mediaCommand?.type, MediaCommandType.play);
+    expect(player.state.position, Duration.zero);
+  });
+
+  testWidgets('floating video honors repeat at the end of a video',
+      (tester) async {
+    await createFloatingVideo(tester, floatingVideo);
+    player.reportPosition(const Duration(seconds: 35));
+    await tester.pumpWidget(floatingControls(wide: false));
+    expect(find.byIcon(Icons.replay_rounded), findsOneWidget);
+    await tester.runAsync(() => settings.setRepeatMode(PlayerRepeat.repeatOne));
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.play_arrow_rounded));
+    expect(player.state.mediaCommand?.type, MediaCommandType.play);
+    expect(player.state.position, const Duration(seconds: 35));
+  });
+
+  for (final mini in [true, false]) {
+    testWidgets(
+        '${mini ? "mini" : "Watch"} transport resumes a long video until completion',
+        (tester) async {
+      final video =
+          await createPlayingVideo(tester, lengthSeconds: 3600, playing: false);
+      if (mini) player.showMiniPlayer();
+      await tester.pumpWidget(hostControls(mini
+          ? const MiniPlayerControls()
+          : SizedBox(
+              width: 390,
+              height: 220,
+              child: PlayerControls(mediaPlayerCubit: video))));
+      const nearEnd = Duration(minutes: 59, seconds: 30);
+      player.reportPosition(nearEnd);
+      await tester.pump(Duration.zero);
+      await tester.tap(find.byIcon(Icons.play_arrow));
+      expect(player.state.mediaCommand?.type, MediaCommandType.play);
+      expect(player.state.position, nearEnd);
+      player.pause();
+      player.reportPosition(const Duration(milliseconds: 3599900));
+      await finishPlayback(tester);
+      await tester.pump();
+      await tester.tap(find.byIcon(Icons.refresh));
+      expect(player.state.mediaCommand?.type, MediaCommandType.play);
+      expect(player.state.position, Duration.zero);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('mini transport resumes a seek away from the completed position',
+      (tester) async {
+    await createPlayingVideo(tester, lengthSeconds: 3600, playing: false);
+    player.showMiniPlayer();
+    player.pause();
+    player.reportPosition(const Duration(hours: 1));
+    await finishPlayback(tester);
+    await tester.pumpWidget(hostControls(const MiniPlayerControls()));
+    expect(find.byIcon(Icons.refresh), findsOneWidget);
+    const target = Duration(minutes: 59, seconds: 30);
+    player.seek(target);
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.play_arrow));
+    expect(player.state.mediaCommand?.type, MediaCommandType.play);
+    expect(player.state.position, target);
+  });
+
+  testWidgets('mini transport honors repeat at the end of a video',
+      (tester) async {
+    await createPlayingVideo(tester, playing: false);
+    player.showMiniPlayer();
+    player.reportPosition(const Duration(seconds: 60));
+    await tester.pumpWidget(hostControls(const MiniPlayerControls()));
+    expect(find.byIcon(Icons.refresh), findsOneWidget);
+    await tester.runAsync(() => settings.setRepeatMode(PlayerRepeat.repeatOne));
+    await tester.pump();
+    await tester.tap(find.byIcon(Icons.play_arrow));
+    expect(player.state.mediaCommand?.type, MediaCommandType.play);
+    expect(player.state.position, const Duration(seconds: 60));
+  });
+
+  testWidgets('mini transport resumes unknown duration without seeking',
+      (tester) async {
+    await createPlayingVideo(tester, lengthSeconds: 0, playing: false);
+    player.showMiniPlayer();
+    player.reportPosition(const Duration(seconds: 8));
+    await tester.pumpWidget(hostControls(const MiniPlayerControls()));
+    await tester.tap(find.byIcon(Icons.play_arrow));
+    expect(player.state.mediaCommand?.type, MediaCommandType.play);
+    expect(player.state.position, const Duration(seconds: 8));
+  });
+
+  testWidgets('saved video shuffle restores original order after turning off',
+      (tester) async {
+    await mountSavedQueue(tester);
+    final shuffle = find.byIcon(Icons.shuffle);
+    await tester.tap(shuffle);
+    await tester.pumpAndSettle();
+    expect(settings.state.playerShuffleMode, isFalse);
+    expect(player.queueModes, [false]);
+    expect(player.state.playQueue.toList(), ['next', 'last']);
+    expect(player.state.currentQueueId, 'saved-chapters');
+    expect(player.state.playedVideos, ['past']);
+    await tester.tap(shuffle);
+    await tester.tap(shuffle);
+    await tester.pumpAndSettle();
+    expect(settings.state.playerShuffleMode, isFalse);
+    expect(player.queueModes, [false, true, false]);
+    expect(player.state.playQueue.toList(), ['next', 'last']);
+  });
+
+  testWidgets('a stale saved shuffle button cannot reorder the replacement',
+      (tester) async {
+    await mountSavedQueue(tester);
+    final press = tester
+        .widget<IconButton>(find.widgetWithIcon(IconButton, Icons.shuffle))
+        .onPressed!;
+    // The replacement owns a real database checkpoint. Let it commit before
+    // the fake widget clock is disposed.
+    await tester.runAsync(() async {
+      player.replaceOffline(offlineChapters.copyWith(videoId: 'next'));
+      press();
+      await PlaybackSessionPersistence.pendingWrites;
+    });
+    await tester.pumpAndSettle();
+    expect(settings.state.playerShuffleMode, isTrue);
+    expect(player.queueModes, isEmpty);
+    expect(player.state.playQueue.toList(), ['last', 'next']);
+  });
+
+  testWidgets('an open saved chapter picker avoids full scans on progress',
+      (tester) async {
+    final chapters = _ChapterReads(List.generate(
+        512,
+        (i) =>
+            VideoChapter(title: 'Part $i', start: Duration(seconds: i * 10))));
+    await createPlayingVideo(tester,
+        download:
+            offlineChapters.copyWith(chapters: chapters, lengthSeconds: 5120),
+        playing: false);
+    await tester.pumpWidget(hostControls(const MiniPlayerControls()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('watch-open-chapters')));
+    await tester.pumpAndSettle();
+    const current = ValueKey('watch-current-chapter');
+    expect(tester.widget<Text>(find.byKey(current)).data, 'Part 0');
+    chapters.reads = 0;
+    player.reportPosition(const Duration(seconds: 2));
+    await tester.pump();
+    expect(chapters.reads, lessThan(chapters.length));
+    player.reportPosition(const Duration(seconds: 12));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(find.byKey(current)).data, 'Part 1');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('saved chapter touch actions seek and reject a stale list',
       (tester) async {
@@ -2613,7 +3953,8 @@ void main() {
             AppLocalizations.of(tester.element(find.byType(PlayerControls)))!;
         await tester.tap(find.byIcon(Icons.more_vert));
         await tester.pumpAndSettle();
-        final option = find.text(subtitles ? locals.subtitles : locals.audio);
+        final option =
+            find.text(subtitles ? locals.subtitles : locals.audioLanguage);
         await tester.ensureVisible(option);
         await tester.tap(option);
         await tester.pumpAndSettle();
@@ -2659,7 +4000,8 @@ void main() {
       await tester.pumpAndSettle();
       player.replaceOccurrence();
       await tester.pump();
-      final option = find.text(subtitles ? locals.subtitles : locals.audio);
+      final option =
+          find.text(subtitles ? locals.subtitles : locals.audioLanguage);
       await tester.ensureVisible(option);
       await tester.tap(option);
       await tester.pumpAndSettle();
@@ -2739,6 +4081,69 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets(
+      'TV audio language chooser focuses the selected option and switches a variant',
+      (tester) async {
+    final videoPlayer = (await createPlayingVideo(tester))
+      ..audioTracks = [
+        'French · Original · Stable Volume',
+        'French · Original',
+        'English · Dubbed',
+      ];
+    await tester.pumpWidget(hostControls(BlocProvider<VideoPlayerCubit>.value(
+      value: videoPlayer,
+      child: const TvPlayerSettings(),
+    )));
+    await tester.pumpAndSettle();
+
+    final language = find.text('Audio language');
+    Focus.of(tester.element(language)).requestFocus();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+
+    final defaultRow = find.text('Video default');
+    expect(Focus.of(tester.element(defaultRow)).hasPrimaryFocus, isTrue);
+    final variant = find.text('French · Original');
+    Focus.of(tester.element(variant)).requestFocus();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+
+    expect(videoPlayer.selectedAudioTracks, [1]);
+    expect(find.byKey(const ValueKey('audio-language-picker')), findsNothing);
+    expect(Focus.of(tester.element(language)).hasFocus, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets('TV chooser disables unavailable Original and focuses reset',
+      (tester) async {
+    final videoPlayer = (await createPlayingVideo(tester))
+      ..canResetUnlistedWatchAudioPreference = true;
+    player.savedWatchAudioTrackId = watchOriginalAudioPreference;
+    await tester.pumpWidget(hostControls(BlocProvider<VideoPlayerCubit>.value(
+      value: videoPlayer,
+      child: const TvPlayerSettings(),
+    )));
+    await tester.pumpAndSettle();
+    final language = find.text('Audio language');
+    Focus.of(tester.element(language)).requestFocus();
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+
+    final original = tester.widget<ListTile>(
+        find.byKey(const ValueKey('audio-language-original')));
+    expect(original.selected, isTrue);
+    expect(original.enabled, isFalse);
+    expect(original.onTap, isNull);
+    final defaultRow = find.text('Video default');
+    expect(Focus.of(tester.element(defaultRow)).hasPrimaryFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(videoPlayer.audioChoices, [(null, false)]);
+    expect(find.byKey(const ValueKey('audio-language-picker')), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
   testWidgets('TV remote activates local subtitle actions in the caption tab',
       (tester) async {
     final videoPlayer = (await createPlayingVideo(tester))
@@ -2801,9 +4206,16 @@ void main() {
     await openAudioOptions(tester, audio);
     await openWatchTrackPicker(tester);
 
-    final english = find.text('English (original)');
+    final english = find.byKey(const ValueKey('audio-language-0'));
     final spanish = find.text('Spanish');
-    expect(tester.getSemantics(english).flagsCollection.isSelected, true);
+    expect(
+        tester
+            .getSemantics(find.text('Video default'))
+            .flagsCollection
+            .isSelected,
+        true);
+    expect(
+        tester.getSemantics(english).flagsCollection.isSelected, isNot(true));
     expect(
         tester.getSemantics(spanish).flagsCollection.isSelected, isNot(true));
     await tester.tap(spanish);
@@ -2816,11 +4228,103 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('ordinary Listen exposes a direct language shortcut',
+      (tester) async {
+    final audio = await createPlayingAudio(tester);
+    await tester.pumpWidget(hostControls(SizedBox(
+      width: 320,
+      height: 220,
+      child: PlayerControls(mediaPlayerCubit: audio),
+    )));
+    await tester.pumpAndSettle();
+
+    final shortcut = find.byKey(const ValueKey('audio-language-shortcut'));
+    expect(shortcut, findsOneWidget);
+    await tester.tap(shortcut);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Playing now · English (original)'), findsOneWidget);
+    expect(find.text('Video default'), findsOneWidget);
+    await tester.tap(find.text('Spanish'));
+    await tester.pumpAndSettle();
+    expect(audio.selections, ['es.dub']);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets('Listen discovers alternate tracks and retries a failed check',
+      (tester) async {
+    final audio = (await createPlayingAudio(tester))
+      ..watchAudioTracks = const [(id: 'en.original', label: 'English')]
+      ..canCheckOtherAudioTracks = true
+      ..discoverySucceeds = false;
+    await openAudioOptions(tester, audio);
+    await openWatchTrackPicker(tester);
+    expect(find.text('Only one audio track is available.'), findsNothing);
+
+    final check = find.text('Check other audio tracks');
+    await tester.ensureVisible(check);
+    await tester.tap(check);
+    await tester.pumpAndSettle();
+    expect(audio.discoveryCalls, 1);
+    expect(find.text('Could not check other audio tracks'), findsOneWidget);
+
+    audio.discoverySucceeds = true;
+    final retry = find.text('Retry');
+    await tester.ensureVisible(retry);
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    expect(audio.discoveryCalls, 2);
+    expect(find.text('Spanish'), findsOneWidget);
+    await tester.ensureVisible(find.text('Spanish'));
+    await tester.tap(find.text('Spanish'));
+    await tester.pumpAndSettle();
+    expect(audio.selections, ['es.dub']);
+    expect(audio.selectedWatchAudioTrackId, 'es.dub');
+    expect(find.byKey(const ValueKey('audio-language-picker')), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets('ordinary audio can reset a saved choice with one labeled track',
+      (tester) async {
+    final audio = (await createPlayingAudio(tester))
+      ..watchAudioTracks = const [(id: 'es.dub', label: 'Spanish')]
+      ..selectedWatchAudioTrackId = 'es.dub';
+    player.savedWatchAudioTrackId = 'es';
+    await openAudioOptions(tester, audio);
+    await openWatchTrackPicker(tester);
+
+    expect(
+        tester
+            .getSemantics(find.byKey(const ValueKey('audio-language-0')))
+            .flagsCollection
+            .isSelected,
+        true);
+    final useDefault = find.text('Video default');
+    await tester.tap(useDefault);
+    await tester.pumpAndSettle();
+    expect(audio.selections, [null]);
+    expect(player.savedWatchAudioTrackId, isNull);
+    expect(find.byType(BottomSheet), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('ordinary audio offers a single dub for an unlabeled original',
+      (tester) async {
+    final audio = (await createPlayingAudio(tester))
+      ..watchAudioTracks = const [(id: 'es.dub', label: 'Spanish')]
+      ..selectedWatchAudioTrackId = null;
+    await openAudioOptions(tester, audio);
+    await openWatchTrackPicker(tester);
+
+    await tester.tap(find.text('Spanish'));
+    await tester.pumpAndSettle();
+    expect(audio.selections, ['es.dub']);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   for (final music in [false, true]) {
     testWidgets(
         music
             ? 'Music controls omit the ordinary audio track chooser'
-            : 'ordinary audio with a single track omits the chooser',
+            : 'ordinary audio with a single track explains the available options',
         (tester) async {
       final audio = await createPlayingAudio(tester,
           music: music
@@ -2828,7 +4332,11 @@ void main() {
               : null);
       if (!music) audio.watchAudioTracks = [audio.watchAudioTracks.first];
       await openAudioOptions(tester, audio);
-      expect(watchAudioTrackMenu, findsNothing);
+      expect(watchAudioTrackMenu, music ? findsNothing : findsOneWidget);
+      if (!music) {
+        await openWatchTrackPicker(tester);
+        expect(find.text('Only one audio track is available.'), findsOneWidget);
+      }
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
@@ -2876,6 +4384,11 @@ void main() {
     expect(audio.selections, ['es.dub']);
     expect(audio.selectedWatchAudioTrackId, isNull);
     expect(find.text('Could not switch audio tracks.'), findsOneWidget);
+    audio.switchSucceeds = true;
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(audio.selections, ['es.dub', 'es.dub']);
+    expect(audio.selectedWatchAudioTrackId, 'es.dub');
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -2889,8 +4402,9 @@ void main() {
       ];
     await openAudioOptions(tester, audio);
     await openWatchTrackPicker(tester);
-    expect(find.text('English (en.original)'), findsOneWidget);
-    await tester.tap(find.text('English (en.alternate)'));
+    expect(
+        find.widgetWithText(ListTile, 'English (en.original)'), findsWidgets);
+    await tester.tap(find.byKey(const ValueKey('audio-language-1')));
     await tester.pumpAndSettle();
     expect(audio.selections, ['en.alternate']);
     await tester.pumpWidget(const SizedBox.shrink());

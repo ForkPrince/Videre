@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:back_button_interceptor/back_button_interceptor.dart';
 import 'package:clipious/app/states/app.dart';
+import 'package:clipious/comments/models/video_comments.dart';
+import 'package:clipious/comments/views/components/comments_container.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
@@ -9,9 +11,12 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/offline_subscriptions/models/offline_subscription.dart';
 import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/models/media_command.dart';
+import 'package:clipious/player/models/playback_session_persistence.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/player/views/components/expanded_player.dart';
+import 'package:clipious/player/views/components/expanded_player_details.dart';
 import 'package:clipious/player/views/components/mini_player_controls.dart';
+import 'package:clipious/player/views/components/video_queue.dart';
 import 'package:clipious/player/views/tablet/expanded_player.dart';
 import 'package:clipious/player/views/tablet/expanded_side_bar.dart';
 import 'package:clipious/playlists/models/playlist.dart';
@@ -49,6 +54,11 @@ class _TranscriptService extends Service {
   @override
   Future<List<Playlist>> getUserPlaylists({bool postProcessing = true}) async =>
       [];
+
+  @override
+  Future<VideoComments> getComments(String videoId,
+          {String? continuation, String? sortBy, String? source}) async =>
+      VideoComments(0, videoId, null, []);
 
   @override
   Future<VideoTranscript> getTranscript(String videoId, Caption caption,
@@ -148,6 +158,9 @@ void main() {
     await tester.tap(action);
     await tester.pumpAndSettle();
   }
+
+  // Initialize the checkpoint queue outside the widget clock used by the first test.
+  setUpAll(() => PlaybackSessionPersistence.pendingWrites);
 
   setUp(() async {
     db = await createPlayerTestDatabase();
@@ -356,6 +369,120 @@ void main() {
     ));
     await tester.pumpAndSettle();
   }
+
+  for (final tablet in [false, true]) {
+    testWidgets(
+        'legacy ${tablet ? 'tablet' : 'phone'} keeps Comments and Queue '
+        'when suggestions change', (tester) async {
+      tester.view.physicalSize =
+          tablet ? const Size(1024, 768) : const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.runAsync(() async {
+        await settings.setDistractionFreeMode(false);
+        await settings.setHideCommentsByDefault(true);
+      });
+      await pumpLegacyNavigation(tester, tablet: tablet);
+      final bar = find.byType(tablet ? TabBar : NavigationBar);
+      Finder tab(IconData icon) =>
+          find.descendant(of: bar, matching: find.byIcon(icon));
+      int selected() => tablet
+          ? tester.widget<TabBar>(bar).controller!.index
+          : tester.widget<NavigationBar>(bar).selectedIndex;
+      Future<void> hideSuggestions(bool hide) async {
+        await tester.runAsync(() => settings.setHideSuggestedVideos(hide));
+        await tester.pumpAndSettle();
+        expect(tab(Icons.schema), hide ? findsNothing : findsOneWidget);
+        expect(tab(Icons.chat_bubble), findsOneWidget);
+      }
+
+      expect(selected(), 3);
+      await hideSuggestions(true);
+      expect(selected(), 2);
+      expect(player.state.selectedFullScreenIndex, 3);
+      expect(find.byType(CommentsContainer), findsNothing);
+      await tester.tap(tab(Icons.chat_bubble));
+      await tester.pumpAndSettle();
+      expect(player.state.selectedFullScreenIndex, 1);
+      expect(find.byType(CommentsContainer), findsOneWidget);
+      await hideSuggestions(false);
+      expect(selected(), 1);
+      await tester.tap(tab(Icons.schema));
+      await tester.pumpAndSettle();
+      expect(player.state.selectedFullScreenIndex, 2);
+      await hideSuggestions(true);
+      expect(selected(), 0);
+      await tester.tap(tab(Icons.playlist_play));
+      await tester.pumpAndSettle();
+      expect(player.state.selectedFullScreenIndex, 3);
+      await hideSuggestions(false);
+      expect(selected(), 3);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('legacy phone destinations remain fully tappable at large text',
+      (tester) async {
+    const size = Size(320, 640);
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.textScaleFactorTestValue = 2.5;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await pumpLegacyNavigation(tester, tablet: false, offline: true);
+    Future<void> checkTabs(List<int> logicalTabs) async {
+      await tester.pumpAndSettle();
+      final destinations = find.byType(NavigationDestination);
+      expect(destinations, findsNWidgets(logicalTabs.length));
+      final top = tester.getBottomLeft(find.byType(ExpandedPlayerDetails)).dy;
+      for (final (index, logicalTab) in logicalTabs.indexed) {
+        final item = destinations.at(index);
+        final icon = find.descendant(of: item, matching: find.byType(Icon));
+        final label = find.descendant(of: item, matching: find.byType(Text));
+        expect(tester.getTopLeft(icon).dy, greaterThanOrEqualTo(top));
+        expect(tester.getBottomLeft(label).dy, lessThanOrEqualTo(size.height));
+        expect(icon.hitTestable(), findsOneWidget);
+        await tester.tap(icon);
+        await tester.pumpAndSettle();
+        expect(player.state.selectedFullScreenIndex, logicalTab);
+      }
+    }
+
+    await checkTabs([0, 3]);
+    await tester.runAsync(() async {
+      await settings.setHideSuggestedVideos(true);
+      await settings.setDistractionFreeMode(false);
+    });
+    await checkTabs([0, 1, 3]);
+    await tester.runAsync(() => settings.setHideSuggestedVideos(false));
+    await checkTabs([0, 1, 2, 3]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('short offline player keeps controls above the bottom inset',
+      (tester) async {
+    const size = Size(640, 164);
+    const padding = FakeViewPadding(top: 24, bottom: 20);
+    tester.view.physicalSize = size;
+    tester.view.devicePixelRatio = 1;
+    tester.view.padding = padding;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPadding);
+    await pumpLegacyNavigation(tester, tablet: false, offline: true);
+    final navigation = find.byType(NavigationBar);
+    expect(tester.widget<NavigationBar>(navigation).labelBehavior,
+        NavigationDestinationLabelBehavior.alwaysHide);
+    expect(tester.getSize(find.byType(VideoQueue)).height, greaterThan(0));
+    final tabs = find.byType(NavigationDestination);
+    expect(tabs.hitTestable(), findsNWidgets(2));
+    expect(tester.getSize(tabs.last).height,
+        greaterThanOrEqualTo(kMinInteractiveDimension));
+    expect(tester.getBottomLeft(tabs.last).dy, size.height - padding.bottom);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('offline queue keeps logical selection across filtered tabs',
       (tester) async {
@@ -582,6 +709,51 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('active transcript lines keep source order for tied starts',
+      (tester) async {
+    await pumpWatch(tester, position: Duration.zero);
+    VideoTranscriptLine line(int start, String text, {bool heading = false}) =>
+        VideoTranscriptLine(
+          type: heading
+              ? VideoTranscriptLineType.heading
+              : VideoTranscriptLineType.regular,
+          startMs: start,
+          endMs: start + 1,
+          text: text,
+        );
+    final lines = [
+      line(3000, 'Last in time'),
+      line(-1, 'Negative start'),
+      line(1000, 'First duplicate'),
+      line(1000, 'Last duplicate'),
+      line(2000, 'Section heading', heading: true),
+    ];
+    (service as _TranscriptService).transcriptsByLanguage['English'] =
+        VideoTranscript(label: 'English', languageCode: 'en', lines: lines);
+    await tester.tap(shortcut);
+    await tester.pumpAndSettle();
+    expect(activeLine, findsNothing);
+
+    for (final (position, text) in [
+      (1000, 'Last duplicate'),
+      (2400, 'Last duplicate'),
+      (3000, 'Last in time'),
+      (1000, 'Last duplicate'),
+    ]) {
+      await reportProgress(tester, position);
+      await tester.pumpAndSettle();
+      expect(find.descendant(of: activeLine, matching: find.text(text)),
+          findsOneWidget);
+    }
+    expect(lines.map((line) => line.text), [
+      'Last in time',
+      'Negative start',
+      'First duplicate',
+      'Last duplicate',
+      'Section heading',
+    ]);
+  });
+
   testWidgets('late language and replaced video cannot move the transcript',
       (tester) async {
     await pumpWatch(tester, additionalCaptions: [
@@ -636,6 +808,30 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('returning to a pending caption reuses its request',
+      (tester) async {
+    final api = service as _TranscriptService;
+    final english = Completer<VideoTranscript>();
+    api.transcriptsByLanguage
+      ..['English'] = english.future
+      ..['Spanish'] = _timedTranscript('Spanish');
+    await pumpWatch(tester, additionalCaptions: [
+      Caption('Spanish', 'es', '/captions/spanish'),
+    ]);
+    await tester.tap(shortcut);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    await chooseLanguage(tester, 'Spanish');
+    expectActiveCue('Spanish', 42);
+    await chooseLanguage(tester, 'English');
+    english.complete(_timedTranscript('English'));
+    await tester.pumpAndSettle();
+    expectActiveCue('English', 42);
+    await chooseLanguage(tester, 'Spanish');
+    expectActiveCue('Spanish', 42);
+    expect(api.transcriptServers, hasLength(2));
+  });
+
   testWidgets(
       'watch exports the selected language and can retry a canceled save',
       (tester) async {
@@ -678,7 +874,7 @@ void main() {
     });
 
     await pumpWatch(tester, additionalCaptions: [
-      Caption('Espa\u00f1ol', 'es', '/api/v1/captions/watch-video?lang=es'),
+      Caption('Espa\u00f1ol', 'es', '/api/v1/captions/watch-video'),
     ]);
     await tester.tap(shortcut);
     await tester.pumpAndSettle();
@@ -1082,6 +1278,18 @@ void main() {
     expect(tester.widget<IconButton>(shortcut).onPressed, isNull);
     expect(
         tester.widget<IconButton>(watchAction('repeat')).onPressed, isNotNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('compact Watch details opens the playback output picker',
+      (tester) async {
+    await pumpWatch(tester, width: 320, textScale: 2);
+    final picker = watchAction('output-picker');
+    expect(picker.hitTestable(), findsOneWidget);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    expect(find.text('This device'), findsOneWidget);
+    expect(find.text('Videre TV'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

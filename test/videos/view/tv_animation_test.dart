@@ -36,6 +36,7 @@ import 'package:clipious/videos/models/dislike.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/states/tv_video.dart';
 import 'package:clipious/videos/views/components/recommended_videos.dart';
+import 'package:clipious/videos/views/tv/components/video_item.dart';
 import 'package:clipious/videos/views/tv/screens/video.dart';
 import 'package:file/local.dart';
 import 'package:flutter/material.dart';
@@ -88,6 +89,8 @@ class _Service extends Service {
   Future<VideosWithContinuation> getChannelVideos(
           String channelId, String? continuation,
           {bool saveLastSeen = true,
+          bool enrichResults = true,
+          Future<void> Function()? beforeRequest,
           Server? serverOverride,
           ChannelSortBy sortBy = ChannelSortBy.newest}) async =>
       VideosWithContinuation([], null);
@@ -125,11 +128,25 @@ class _Service extends Service {
 class _Router extends AppRouter {
   _Router() : super(hasServer: true);
 
+  TvVideoRouteArgs? watch;
   TvPlayerRouteArgs? playback;
+  int replacements = 0;
 
   @override
   Future<T?> push<T extends Object?>(PageRouteInfo route,
       {OnNavigationFailure? onFailure}) async {
+    if (route is TvVideoRoute) {
+      watch = route.args;
+    } else {
+      playback = route.args as TvPlayerRouteArgs;
+    }
+    return null;
+  }
+
+  @override
+  Future<T?> replace<T extends Object?>(PageRouteInfo route,
+      {OnNavigationFailure? onFailure}) async {
+    replacements++;
     playback = route.args as TvPlayerRouteArgs;
     return null;
   }
@@ -163,11 +180,16 @@ class _Downloads extends Cubit<DownloadManagerState>
 class _Settings extends Fake implements SettingsCubit {
   final bool autoplay;
   final bool distractionFree;
+  final bool hideSuggested;
+  final bool? playOnLoad;
   @override
   final AppCubit appCubit;
 
   _Settings(this.appCubit,
-      {this.autoplay = false, this.distractionFree = false});
+      {this.autoplay = false,
+      this.distractionFree = false,
+      this.hideSuggested = false,
+      this.playOnLoad});
   @override
   Stream<SettingsState> get stream => const Stream.empty();
 
@@ -180,6 +202,11 @@ class _Settings extends Fake implements SettingsCubit {
           SettingsValue(playRecommendedNextSettingName, '$autoplay'),
       distractionFreeModeSettingName:
           SettingsValue(distractionFreeModeSettingName, '$distractionFree'),
+      hideSuggestedVideosSettingName:
+          SettingsValue(hideSuggestedVideosSettingName, '$hideSuggested'),
+      if (playOnLoad != null)
+        playerAutoplayOnLoad:
+            SettingsValue(playerAutoplayOnLoad, '$playOnLoad'),
     });
   }
 }
@@ -227,6 +254,7 @@ void main() {
     PaintingBinding.instance.imageCache.clearLiveImages();
     await downloads.close();
     await app.close();
+    RecommendationService.forgetProfile(db, db.profileId);
     await db.close();
     service = originalService;
   });
@@ -289,17 +317,81 @@ void main() {
     expect(tester.takeException(), isNull);
   }
 
-  for (final (autoplay, distractionFree) in [
-    (false, false),
-    (true, false),
-    (true, true),
+  for (final preference in <bool?>[null, false, true]) {
+    testWidgets('TV card Select respects autoplay preference $preference',
+        (tester) async {
+      const recording =
+          Video(videoId: 'video', title: 'Public video', isListed: true);
+      final router = _Router();
+      addTearDown(router.dispose);
+      final settings = _Settings(app, playOnLoad: preference);
+      const size = Size(1280, 900);
+      await mount(
+        tester,
+        StackRouterScope(
+          controller: router,
+          stateHash: 0,
+          child: const Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 300,
+                height: 270,
+                child: TvVideoItem(video: recording, autoFocus: true),
+              ),
+            ),
+          ),
+        ),
+        size,
+        settings: settings,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      final watch = router.watch!;
+      expect(watch.videoId, recording.videoId);
+      expect(watch.playNow, isTrue);
+      expect(watch.selection?.publicContent, isTrue);
+
+      // Mount the actual Watch page using the route emitted by the card.
+      await mount(
+        tester,
+        StackRouterScope(
+          controller: router,
+          stateHash: 0,
+          child: TvVideoScreen(
+              videoId: watch.videoId,
+              selection: watch.selection,
+              playNow: watch.playNow),
+        ),
+        size,
+        settings: settings,
+      );
+      if (preference == false) {
+        expect(router.replacements, 0);
+        expect(router.playback, isNull);
+        expect(find.byIcon(Icons.play_arrow).hitTestable(), findsOneWidget);
+      } else {
+        expect(router.replacements, 1);
+        expect(router.playback?.videos.single.videoId, recording.videoId);
+      }
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final (autoplay, distractionFree, hideSuggested) in [
+    (false, false, false),
+    (true, false, false),
+    (true, true, false),
+    (true, false, true),
   ]) {
     testWidgets(
-        'TV Watch observes related-video settings ($autoplay, $distractionFree)',
+        'TV Watch observes related-video settings ($autoplay, $distractionFree, $hideSuggested)',
         (tester) async {
       service = _Service(recommendations: const [
-        Video(videoId: 'next', title: 'Recommended video'),
-        Video(videoId: 'filtered', title: 'Filtered video', filterHide: true),
+        Video(videoId: 'nextVideo01', title: 'Recommended video'),
+        Video(
+            videoId: 'filtered001', title: 'Filtered video', filterHide: true),
+        Video(videoId: 'short', title: 'Invalid recording ID'),
       ]);
       final router = _Router();
       addTearDown(router.dispose);
@@ -313,63 +405,107 @@ void main() {
         ),
         autoplay ? const Size(1280, 900) : const Size(720, 360),
         settings: _Settings(app,
-            autoplay: autoplay, distractionFree: distractionFree),
+            autoplay: autoplay,
+            distractionFree: distractionFree,
+            hideSuggested: hideSuggested),
       );
 
       final play = find.byIcon(Icons.play_arrow);
       expect(play.hitTestable(), findsOneWidget);
       expect(find.text('A video').hitTestable(), findsOneWidget);
+      final visible = !distractionFree && !hideSuggested;
+      expect(find.byType(RecommendedVideos),
+          visible ? findsOneWidget : findsNothing);
+      expect(find.text('Recommended'), visible ? findsOneWidget : findsNothing);
+      expect(router.playback, isNull,
+          reason: 'An explicit Details route does not auto-start.');
+      expect(router.replacements, 0);
       Focus.of(tester.element(play)).requestFocus();
       await tester.pump();
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await tester.pumpAndSettle();
       expect(router.playback?.startAt, const Duration(seconds: 12));
       expect(router.playback?.videos.map((video) => video.videoId),
-          ['video', if (autoplay && !distractionFree) 'next']);
-      expect(find.byType(RecommendedVideos),
-          distractionFree ? findsNothing : findsOneWidget);
+          ['video', if (autoplay && visible) 'nextVideo01']);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
 
-  testWidgets('TV Recommended dismisses a recording with the D-pad',
-      (tester) async {
-    const first = Video(videoId: 'related0001', title: 'Hide this recording');
-    const other =
-        Video(videoId: 'related0002', title: 'Another recommendation');
-    service = _Service(recommendations: const [first, other]);
-    final router = _Router();
-    addTearDown(router.dispose);
-    await mount(
-      tester,
-      StackRouterScope(
-        controller: router,
-        stateHash: 0,
-        child: const TvVideoScreen(videoId: 'video'),
-      ),
-      const Size(1280, 900),
-    );
+  for (final ranked in [false, true]) {
+    testWidgets(
+        'TV Recommended dismisses a recording with the D-pad (ranked: $ranked)',
+        (tester) async {
+      const first = Video(videoId: 'related0001', title: 'Hide this recording');
+      const other =
+          Video(videoId: 'related0002', title: 'Another recommendation');
+      const channel = MethodChannel('videre/recommendations');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (!ranked) throw MissingPluginException();
+        final candidates = (call.arguments as Map)['candidates'] as List;
+        return {
+          'state': <String, Object?>{},
+          'ranked': [
+            for (final row in candidates)
+              {'id': row['id'], 'score': 1.0, 'reason': 'Related'},
+          ],
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      service = _Service(recommendations: const [first, other]);
+      final router = _Router();
+      addTearDown(router.dispose);
+      await mount(
+        tester,
+        StackRouterScope(
+          controller: router,
+          stateHash: 0,
+          child: const TvVideoScreen(videoId: 'video'),
+        ),
+        const Size(1280, 900),
+      );
 
-    final card = find.byKey(const ValueKey('video-item-related0001'));
-    final action =
-        find.byKey(const ValueKey('video-not-interested-related0001'));
-    expect(card, findsOneWidget);
-    expect(action, findsOneWidget);
-    await tester.ensureVisible(action);
-    final label =
-        find.descendant(of: action, matching: find.text('Not interested'));
-    Focus.of(tester.element(label)).requestFocus();
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.select);
-    await tester.pumpAndSettle();
-    expect(card, findsNothing);
-    expect(
-        find.byKey(const ValueKey('video-item-related0002')), findsOneWidget);
-    expect(router.playback, isNull);
-    expect(tester.takeException(), isNull);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+      final card = find.byKey(const ValueKey('video-item-related0001'));
+      final action =
+          find.byKey(const ValueKey('video-not-interested-related0001'));
+      expect(card, findsOneWidget);
+      await tester.ensureVisible(card);
+      final title =
+          find.descendant(of: card, matching: find.text(first.title!));
+      Focus.of(tester.element(title)).requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      if (ranked) {
+        expect(action, findsNothing);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pumpAndSettle();
+        final menu = find.descendant(
+            of: find.byKey(ValueKey(first.videoId)),
+            matching: find.byIcon(Icons.tune_rounded));
+        expect(Focus.of(tester.element(menu)).hasFocus, isTrue);
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pumpAndSettle();
+      }
+      expect(action, findsOneWidget);
+      final label =
+          find.descendant(of: action, matching: find.text('Not interested'));
+      expect(Focus.of(tester.element(label)).hasFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(card, findsNothing);
+      expect(
+          find.byKey(const ValueKey('video-item-related0002')), findsOneWidget);
+      expect(router.playback, isNull);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('TV reveals masked related videos without ranking them',
       (tester) async {

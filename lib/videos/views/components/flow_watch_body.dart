@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
 import 'package:auto_route/auto_route.dart';
@@ -8,8 +9,10 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../comments/views/components/comments_container.dart';
 import '../../../comments/states/comments.dart';
 import '../../../l10n/generated/app_localizations.dart';
+import '../../../player/models/media_event.dart';
 import '../../../player/states/player.dart';
 import '../../../player/views/components/playback_instance_control.dart';
+import '../../../player/views/components/remote_control.dart';
 import '../../../player/views/components/watch_playback_actions.dart';
 import '../../../player/views/components/player_modal_back_handler.dart';
 import '../../../player/views/components/video_queue.dart';
@@ -31,6 +34,10 @@ import 'watch_video_actions.dart';
 
 typedef FlowWatchPanelPresenter = void Function(
     String title, Widget child, bool scrollable);
+
+String _watchCount(BuildContext context, int count) => count < 1000
+    ? MaterialLocalizations.of(context).formatDecimal(count)
+    : compactCurrency.format(count);
 
 /// Flow's continuous watch information, backed by Videre's existing actions.
 class FlowWatchBody extends StatelessWidget {
@@ -120,46 +127,70 @@ class FlowWatchBody extends StatelessWidget {
     }
   }
 
-  void _openComments(BuildContext context, Widget comments) {
+  void _openComments(BuildContext context) {
     final player = context.read<PlayerCubit>();
-    if (inPlayer && player.state.currentlyPlaying?.videoId != video.videoId) {
+    final playing = player.state.currentlyPlaying;
+    if (inPlayer && playing?.videoId != video.videoId) {
       return;
     }
 
-    // The wide Watch pane already closes when its queue occurrence changes.
-    final panel = inPlayer && onOpenPanel == null
-        ? BlocListener<PlayerCubit, PlayerState>(
-            bloc: player,
-            listenWhen: (_, state) =>
-                state.currentlyPlaying?.videoId != video.videoId,
-            listener: (context, _) {
-              final route = ModalRoute.of(context);
-              if (route == null || !route.isActive) return;
-              if (route.isCurrent) {
-                route.navigator?.pop();
-              } else {
-                route.navigator?.removeRoute(route);
-              }
-            },
-            child: comments,
-          )
-        : comments;
+    final owner = context.read<_WatchCommentPreview>();
+    CommentsContainer comments() {
+      final current = player.state.currentlyPlaying;
+      final preview = !inPlayer ||
+              current != null &&
+                  CommentsCubit.sourceKey(current) ==
+                      CommentsCubit.sourceKey(video)
+          ? owner.cubit
+          : null;
+      return CommentsContainer(
+        video: video,
+        topPreview: preview,
+        onTopPageLoaded: preview?.retainTopPage,
+        watchStyle: true,
+        followPlayingSource: inPlayer,
+      );
+    }
 
     _openPanel(
       context,
       AppLocalizations.of(context)!.comments,
       onOpenPanel != null
-          ? panel
+          ? comments()
           : Builder(
               builder: (context) {
                 final route = ModalRoute.of(context);
+                void dismiss() {
+                  if (route == null || !route.isActive) return;
+                  if (route.isCurrent) {
+                    route.navigator?.pop();
+                  } else {
+                    route.navigator?.removeRoute(route);
+                  }
+                }
+
+                if (inPlayer &&
+                    player.state.currentlyPlaying?.videoId != video.videoId) {
+                  WidgetsBinding.instance
+                      .addPostFrameCallback((_) => dismiss());
+                  return const SizedBox.shrink();
+                }
+                final panel = comments();
                 return CommentsPanelDismissal(
                   onDismiss: () {
                     if (route != null && route.isCurrent) {
                       route.navigator?.pop();
                     }
                   },
-                  child: panel,
+                  child: inPlayer
+                      ? BlocListener<PlayerCubit, PlayerState>(
+                          bloc: player,
+                          listenWhen: (_, state) =>
+                              state.currentlyPlaying?.videoId != video.videoId,
+                          listener: (_, __) => dismiss(),
+                          child: panel,
+                        )
+                      : panel,
                 );
               },
             ),
@@ -171,8 +202,11 @@ class FlowWatchBody extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final locals = AppLocalizations.of(context)!;
-    final distractionFree = context
-        .select((SettingsCubit cubit) => cubit.state.distractionFreeMode);
+    final (distractionFree, showSuggestions) =
+        context.select((SettingsCubit cubit) => (
+              cubit.state.distractionFreeMode,
+              showRelated && cubit.state.showSuggestedVideos,
+            ));
     final showDislikes = context
         .select((SettingsCubit cubit) => cubit.state.useReturnYoutubeDislike);
     final channelId = video.authorId;
@@ -180,12 +214,10 @@ class FlowWatchBody extends StatelessWidget {
     final channel = video.author ?? '';
     final title = video.title ?? '';
     final viewCount = video.viewCount;
-    final chapters = inPlayer
-        ? context.read<PlayerCubit>().watchChapters
-        : const <VideoChapter>[];
+    final player = inPlayer ? context.read<PlayerCubit>() : null;
     final metadata = [
       if (viewCount != null && viewCount > 0)
-        video.viewCountText ?? compactCurrency.format(viewCount),
+        video.viewCountText ?? _watchCount(context, viewCount),
       if (video.publishedText?.isNotEmpty == true) video.publishedText!,
       if (video.liveNow == true) locals.streamIsLive,
       '…${MaterialLocalizations.of(context).moreButtonTooltip.toLowerCase()}',
@@ -316,12 +348,30 @@ class FlowWatchBody extends StatelessWidget {
                       authorId: channelId, authorUrl: video.authorUrl),
                   titleLink,
                   if (inPlayer)
-                    const Align(
-                      alignment: AlignmentDirectional.centerStart,
-                      child: PlaybackInstanceButton(
-                        key: ValueKey('watch-instance-quick'),
+                    Row(children: [
+                      const Expanded(
+                        child: Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: PlaybackInstanceButton(
+                            key: ValueKey('watch-instance-quick'),
+                          ),
+                        ),
                       ),
-                    )
+                      BlocSelector<PlayerCubit, PlayerState, bool>(
+                        selector: (state) =>
+                            !state.isAudio &&
+                            !state.isClosing &&
+                            !state.isHidden &&
+                            state.currentlyPlaying?.videoId == video.videoId,
+                        builder: (context, available) => available
+                            ? RemoteControlButton(
+                                key: const ValueKey('watch-output-picker'),
+                                player: context.read<PlayerCubit>(),
+                                watchOutput: true,
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                    ])
                   else
                     Align(
                       alignment: AlignmentDirectional.centerStart,
@@ -424,31 +474,146 @@ class FlowWatchBody extends StatelessWidget {
                 showDislikes ? estimatedLikes : null),
           if (extraAction case final action?)
             Align(alignment: AlignmentDirectional.centerStart, child: action),
-          if (chapters.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            WatchChaptersSection(videoId: video.videoId, chapters: chapters),
-          ],
-          if (!distractionFree) ...[
-            const SizedBox(height: 16),
-            _FlowCommentsPreview(
+          if (player != null)
+            BlocSelector<PlayerCubit, PlayerState, List<VideoChapter>>(
+              bloc: player,
+              selector: (_) => player.watchChapters,
+              builder: (_, chapters) => WatchChaptersSection(
+                  videoId: video.videoId, chapters: chapters),
+            )
+          else
+            WatchChaptersSection.preview(video, onStartAt),
+          if (!distractionFree)
+            WatchPlaybackExtras(
               key: ValueKey(video.videoId),
-              video: video,
-              followPlayingSource: inPlayer,
-              onOpen: _openComments,
-            ),
-            if (showRelated) ...[
-              const SizedBox(height: 14),
-              RecommendedVideos(
-                video: video,
-                watchStyle: true,
-                activeWatch: inPlayer,
-                watchGrid: relatedGrid,
+              videoId: inPlayer ? video.videoId : null,
+              wrapChild: (child) => RepositoryProvider(
+                key: ValueKey(CommentsCubit.sourceKey(video)),
+                create: (_) => _WatchCommentPreview(video),
+                dispose: (preview) => preview.dispose(),
+                child: child,
               ),
-            ],
-          ],
+              waiting: Builder(
+                builder: (context) => TextButton.icon(
+                  icon: const Icon(Icons.chat_bubble_outline_rounded),
+                  label: Text(locals.comments),
+                  onPressed: () => _openComments(context),
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SizedBox(height: 16),
+                  _FlowCommentsPreview(video: video, onOpen: _openComments),
+                  if (showSuggestions) ...[
+                    const SizedBox(height: 14),
+                    RecommendedVideos(
+                      video: video,
+                      watchStyle: true,
+                      activeWatch: inPlayer,
+                      watchGrid: relatedGrid,
+                    ),
+                  ],
+                ],
+              ),
+            ),
         ],
       ),
     );
+  }
+}
+
+/// Keep initial comments, recommendations and their thumbnail requests off
+/// the decoder's startup path. Once mounted, keep them through rebuffering.
+class WatchPlaybackExtras extends StatefulWidget {
+  final String? videoId;
+  final Widget waiting;
+  final Widget Function(Widget)? wrapChild;
+  final Widget child;
+
+  const WatchPlaybackExtras(
+      {super.key,
+      required this.videoId,
+      this.waiting = const SizedBox.shrink(),
+      this.wrapChild,
+      required this.child});
+
+  @override
+  State<WatchPlaybackExtras> createState() => _WatchPlaybackExtrasState();
+}
+
+class _WatchPlaybackExtrasState extends State<WatchPlaybackExtras> {
+  Timer? _deadline;
+
+  bool _showForEvent(PlayerState state) {
+    final event = state.mediaEvent;
+    return event.type == MediaEventType.play ||
+        event.type == MediaEventType.pause ||
+        event.state == MediaState.pause ||
+        event.state == MediaState.error ||
+        event.state == MediaState.completed ||
+        (event.state == MediaState.playing &&
+            state.isPlaying &&
+            (event.reportsPlaybackStatus ||
+                event.type == MediaEventType.progress));
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.videoId == null) return;
+    final player = context.read<PlayerCubit>();
+    final state = player.state;
+    if (state.currentlyPlaying?.videoId == widget.videoId &&
+        !state.isAudio &&
+        player.playbackStatus.isWaiting &&
+        !_showForEvent(state)) {
+      // A stalled decoder must not indefinitely hide the rest of Watch.
+      _deadline = Timer(const Duration(seconds: 8), _show);
+    }
+  }
+
+  void _show() {
+    _deadline?.cancel();
+    if (_deadline != null) setState(() => _deadline = null);
+  }
+
+  @override
+  void dispose() {
+    _deadline?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final child = _deadline == null
+        ? widget.child
+        : BlocListener<PlayerCubit, PlayerState>(
+            listenWhen: (_, state) =>
+                state.currentlyPlaying?.videoId == widget.videoId &&
+                _showForEvent(state),
+            listener: (_, __) => _show(),
+            child: widget.waiting,
+          );
+    return widget.wrapChild?.call(child) ?? child;
+  }
+}
+
+class _WatchCommentPreview {
+  final Video video;
+  CommentsCubit? _cubit;
+  bool _disposed = false;
+
+  _WatchCommentPreview(this.video);
+
+  CommentsCubit? get cubit => _disposed
+      ? null
+      : (_cubit ??=
+          CommentsCubit.forVideo(video, source: 'youtube', sortBy: 'top'));
+
+  void dispose() {
+    _disposed = true;
+    _cubit?.close();
   }
 }
 
@@ -456,14 +621,9 @@ class FlowWatchBody extends StatelessWidget {
 /// Reuse a completed top page when opening or switching back to that sort.
 class _FlowCommentsPreview extends StatelessWidget {
   final Video video;
-  final bool followPlayingSource;
-  final void Function(BuildContext context, Widget comments) onOpen;
+  final ValueChanged<BuildContext> onOpen;
 
-  const _FlowCommentsPreview(
-      {super.key,
-      required this.video,
-      required this.followPlayingSource,
-      required this.onOpen});
+  const _FlowCommentsPreview({required this.video, required this.onOpen});
 
   @override
   Widget build(BuildContext context) {
@@ -471,88 +631,74 @@ class _FlowCommentsPreview extends StatelessWidget {
     final locals = AppLocalizations.of(context)!;
     final blurPreview = context
         .select((SettingsCubit cubit) => cubit.state.hideCommentsByDefault);
-    return BlocProvider(
-      key: ValueKey(CommentsCubit.sourceKey(video)),
-      create: (_) => CommentsCubit(
-        CommentsState.init(video: video, source: 'youtube', sortBy: 'top'),
-      ),
-      child: BlocBuilder<CommentsCubit, CommentsState>(
-        builder: (context, state) {
-          final page = !state.loadingComments && state.error.isEmpty
-              ? state.comments
-              : null;
-          final count = page?.commentCount;
-          final first = page?.comments.firstOrNull;
-          final snippet = first?.content.trim() ?? '';
-          return Material(
-            color: theme.colorScheme.surfaceContainerLow,
+    return BlocBuilder<CommentsCubit, CommentsState>(
+      bloc: context.read<_WatchCommentPreview>().cubit!,
+      builder: (context, state) {
+        final page = !state.loadingComments && state.error.isEmpty
+            ? state.comments
+            : null;
+        final count = page?.commentCount;
+        final first = page?.comments.firstOrNull;
+        final snippet = first?.content.trim() ?? '';
+        return Material(
+          color: theme.colorScheme.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+          child: InkWell(
+            key: const ValueKey('watch-open-comments'),
             borderRadius: BorderRadius.circular(12),
-            child: InkWell(
-              key: const ValueKey('watch-open-comments'),
-              borderRadius: BorderRadius.circular(12),
-              onTap: () => onOpen(
-                context,
-                CommentsContainer(
-                    video: video,
-                    topPage: page,
-                    onTopPageLoaded:
-                        context.read<CommentsCubit>().retainTopPage,
-                    watchStyle: true,
-                    followPlayingSource: followPlayingSource),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(children: [
-                      Expanded(
-                        child: Text(
-                          count != null && count > 0
-                              ? '${locals.comments} · ${compactCurrency.format(count)}'
-                              : locals.comments,
-                          style: theme.textTheme.titleSmall,
+            onTap: () => onOpen(context),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    Expanded(
+                      child: Text(
+                        count != null && count > 0
+                            ? '${locals.comments} · ${_watchCount(context, count)}'
+                            : locals.comments,
+                        style: theme.textTheme.titleSmall,
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right_rounded, size: 20),
+                  ]),
+                  if (first != null && snippet.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    ConditionalWrap(
+                      wrapIf: blurPreview,
+                      wrapper: (child) => ExcludeSemantics(
+                        child: ClipRect(
+                          child: ImageFiltered(
+                            imageFilter:
+                                ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                            child: child,
+                          ),
                         ),
                       ),
-                      const Icon(Icons.chevron_right_rounded, size: 20),
-                    ]),
-                    if (first != null && snippet.isNotEmpty) ...[
-                      const SizedBox(height: 10),
-                      ConditionalWrap(
-                        wrapIf: blurPreview,
-                        wrapper: (child) => ExcludeSemantics(
-                          child: ClipRect(
-                            child: ImageFiltered(
-                              imageFilter:
-                                  ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                              child: child,
-                            ),
+                      child: Row(children: [
+                        WatchArtworkScope(
+                          video: video,
+                          child: ChannelAvatar(
+                            name: first.author,
+                            images: first.authorThumbnails,
+                            size: 24,
                           ),
                         ),
-                        child: Row(children: [
-                          WatchArtworkScope(
-                            video: video,
-                            child: ChannelAvatar(
-                              name: first.author,
-                              images: first.authorThumbnails,
-                              size: 24,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(snippet,
-                                maxLines: 2, overflow: TextOverflow.ellipsis),
-                          ),
-                        ]),
-                      ),
-                    ],
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(snippet,
+                              maxLines: 2, overflow: TextOverflow.ellipsis),
+                        ),
+                      ]),
+                    ),
                   ],
-                ),
+                ],
               ),
             ),
-          );
-        },
-      ),
+          ),
+        );
+      },
     );
   }
 }

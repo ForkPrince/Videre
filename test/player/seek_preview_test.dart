@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' as ui;
 
@@ -7,7 +8,9 @@ import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' as app_main;
+import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/models/media_event.dart';
+import 'package:clipious/player/models/playback_instance_fallback.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/player/views/components/player_controls.dart';
 import 'package:clipious/player/views/components/seek_preview.dart';
@@ -19,6 +22,7 @@ import 'package:clipious/utils/invidious_image.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/storyboard.dart';
 import 'package:clipious/videos/models/video.dart';
+import 'package:clipious/videos/models/watch_video_selection.dart';
 import 'package:file/memory.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -39,6 +43,7 @@ class _SpriteCache extends cache.BaseCacheManager {
       <({String url, String? key, Map<String, String>? headers})>[];
   final shortSheets = <String>{};
   final failedSheets = <String>{};
+  final pendingSheets = <String, Completer<void>>{};
   final _fileSystem = MemoryFileSystem.test();
   late final _fullSprite = _fileSystem.file('sprite.png')
     ..writeAsBytesSync(base64Decode(
@@ -53,6 +58,7 @@ class _SpriteCache extends cache.BaseCacheManager {
       Map<String, String>? headers,
       bool withProgress = false}) async* {
     requests.add((url: url, key: key, headers: headers));
+    if (pendingSheets[url] case final pending?) await pending.future;
     if (failedSheets.contains(url)) throw StateError('unavailable storyboard');
     final file = shortSheets.contains(url) ? _shortSprite : _fullSprite;
     yield cache.FileInfo(file, cache.FileSource.Cache, DateTime.utc(2100), url);
@@ -203,12 +209,58 @@ void main() {
   const blue = [0, 0, 255];
   const yellow = [255, 255, 0];
 
+  for (final ratio in [1.0, 2.0]) {
+    testWidgets(
+        'portrait preview requests a sheet sized for its height at ${ratio}x',
+        (tester) async {
+      tester.view.devicePixelRatio = ratio;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      Storyboard portrait(int width, int height) => Storyboard.fromJson({
+            ...board.toJson(),
+            'width': width,
+            'height': height,
+            'templateUrl': '/sb/i/id/portrait-$width.png',
+          });
+      final expectedWidth = ratio == 1 ? 90 : 180;
+      final expectedUrl =
+          'https://instance.example/sb/i/id/portrait-$expectedWidth.png';
+      final held = Completer<void>();
+      cacheManager.pendingSheets[expectedUrl] = held;
+      await showPreview(
+          tester,
+          video.copyWith(storyboards: [
+            portrait(180, 320),
+            portrait(90, 160),
+          ]),
+          0);
+      expect(cacheManager.requests.map((entry) => entry.url), [expectedUrl]);
+      await tester.pumpWidget(const SizedBox.shrink());
+      held.complete();
+      await settleImage(tester);
+    });
+  }
+
   testWidgets('centers the current tile and reuses its sheet for nearby tiles',
       (tester) async {
     await showPreview(tester, video, 0);
     await expectTiles(tester, [null, red, green]);
     await showPreview(tester, video, 10);
     await expectTiles(tester, [red, green, blue]);
+    final crops = find.descendant(
+        of: find.byKey(previewBoundaryKey), matching: find.byType(ClipRRect));
+    expect(tester.getSize(crops.at(1)).width,
+        greaterThan(tester.getSize(crops.first).width));
+    expect(tester.getCenter(crops.at(1)).dx,
+        closeTo(tester.getCenter(find.byKey(previewBoundaryKey)).dx, 0.1));
+    final providerWidget = tester.widget<Image>(find.byType(Image));
+    final decode = providerWidget.image as ResizeImage;
+    expect((decode.width, decode.height, decode.policy),
+        (32, 18, ResizeImagePolicy.fit));
+    for (final seconds in [11, 16, 19]) {
+      await showPreview(tester, video, seconds);
+      expect(find.text('00:$seconds'), findsOneWidget);
+      expect(tester.widget<Image>(find.byType(Image)), same(providerWidget));
+    }
     await showPreview(tester, video, 20);
     await expectTiles(tester, [green, blue, yellow]);
     await showPreview(tester, video, 40);
@@ -263,6 +315,263 @@ void main() {
     expect(tester.getSize(find.byType(SeekPreview)).height, lessThan(50));
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a late sprite cannot flash over a newer drag position',
+      (tester) async {
+    final pending = cacheManager.pendingSheets[_secondSheetUrl] = Completer();
+    await showPreview(tester, twoSheetVideo, 10, duration: 60);
+    await expectTiles(tester, [red, green, blue]);
+    final firstSize = tester.getSize(find.byType(SeekPreview));
+    await showPreview(tester, twoSheetVideo, 50, duration: 60);
+    expect(find.text('00:50'), findsOneWidget);
+    expect(find.byType(RawImage), findsNothing);
+    expect(tester.getSize(find.byType(SeekPreview)), firstSize);
+
+    await showPreview(tester, twoSheetVideo, 0, duration: 60);
+    pending.complete();
+    await settleImage(tester);
+    await expectTiles(tester, [null, red, green]);
+    expect(cacheManager.requests.map((entry) => entry.url),
+        [_firstSheetUrl, _secondSheetUrl]);
+  });
+
+  const detailUrl = 'https://instance.example/sb/i/id/detail.png';
+  final partialDetailVideo = twoSheetVideo.copyWith(storyboards: [
+    Storyboard.fromJson({
+      ...board.toJson(),
+      'templateUrl': detailUrl,
+      'width': 32,
+      'height': 18,
+      'count': 3,
+      'interval': 15000,
+    }),
+    ...twoSheetVideo.storyboards,
+  ]);
+
+  testWidgets(
+      'a pending detail sheet uses only cached overview frames at the current time',
+      (tester) async {
+    final pending = cacheManager.pendingSheets[detailUrl] = Completer();
+    await showPreview(tester, partialDetailVideo, 50, duration: 60);
+    await expectTiles(tester, [red, green, null]);
+    await showPreview(tester, partialDetailVideo, 40, duration: 60);
+    expect(find.text('00:40'), findsOneWidget);
+    await expectTiles(tester, [null, red, green]);
+    await showPreview(tester, partialDetailVideo, 30, duration: 60);
+    expect(find.byType(RawImage), findsNothing);
+    await showPreview(tester, partialDetailVideo, 40, duration: 60);
+    await expectTiles(tester, [null, red, green]);
+    pending.complete();
+    await settleImage(tester);
+    await expectTiles(tester, [green, blue, null]);
+    expect(
+        cacheManager.requests.map((r) => r.url), [_secondSheetUrl, detailUrl]);
+  });
+
+  testWidgets('a cached overview includes its already decoded adjacent sheet',
+      (tester) async {
+    await showPreview(tester, twoSheetVideo, 30, duration: 60);
+    await expectTiles(tester, [blue, yellow, red]);
+    final detail = cacheManager.pendingSheets[detailUrl] = Completer();
+    await showPreview(tester, partialDetailVideo, 40, duration: 60);
+    await expectTiles(tester, [yellow, red, green]);
+    expect(cacheManager.requests.map((entry) => entry.url),
+        [_firstSheetUrl, _secondSheetUrl, detailUrl]);
+    detail.complete();
+    await settleImage(tester);
+    await expectTiles(tester, [green, blue, null]);
+  });
+
+  testWidgets(
+      'a held preview joins a pending overview and crops it at the new position',
+      (tester) async {
+    final overview = cacheManager.pendingSheets[_secondSheetUrl] = Completer();
+    final detail = cacheManager.pendingSheets[detailUrl] = Completer();
+    await showPreview(tester, partialDetailVideo, 50, duration: 60);
+    await showPreview(tester, partialDetailVideo, 40, duration: 60);
+    expect(find.byType(RawImage), findsNothing);
+    expect(find.text('00:40'), findsOneWidget);
+    overview.complete();
+    await settleImage(tester);
+    await expectTiles(tester, [null, red, green]);
+    detail.complete();
+    await settleImage(tester);
+    await expectTiles(tester, [green, blue, null]);
+    expect(cacheManager.requests.map((r) => r.key), [
+      invidiousImageCacheKey(_secondSheetUrl, server),
+      invidiousImageCacheKey(detailUrl, server),
+    ]);
+  });
+
+  testWidgets(
+      'a failed joined overview is not retried when the detail sheet fails',
+      (tester) async {
+    final overview = cacheManager.pendingSheets[_secondSheetUrl] = Completer();
+    final detail = cacheManager.pendingSheets[detailUrl] = Completer();
+    cacheManager.failedSheets.addAll([_secondSheetUrl, detailUrl]);
+    await showPreview(tester, partialDetailVideo, 50, duration: 60);
+    await showPreview(tester, partialDetailVideo, 40, duration: 60);
+    overview.complete();
+    await settleImage(tester);
+    detail.complete();
+    await settleImage(tester);
+    expect(find.text('00:40'), findsOneWidget);
+    expect(find.byType(RawImage), findsNothing);
+    expect(
+        cacheManager.requests.map((r) => r.url), [_secondSheetUrl, detailUrl]);
+  });
+
+  testWidgets(
+      'a pending preview never borrows an overview from another account on the same server',
+      (tester) async {
+    final other = server.copyWith(id: 'second');
+    await tester.runAsync(() => db.upsertServer(other));
+    await showPreview(tester, partialDetailVideo, 50, duration: 60);
+    await expectTiles(tester, [red, green, null]);
+    final pending = cacheManager.pendingSheets[detailUrl] = Completer();
+    await showPreview(
+        tester,
+        partialDetailVideo.copyWith(
+            watchSource: WatchVideoAccount.fromServer(other)),
+        40,
+        duration: 60);
+    expect(find.byType(RawImage), findsNothing);
+    expect(cacheManager.requests.map((r) => r.key), [
+      invidiousImageCacheKey(_secondSheetUrl, server),
+      invidiousImageCacheKey(detailUrl, other),
+    ]);
+    pending.complete();
+    await settleImage(tester);
+    await expectTiles(tester, [green, blue, null]);
+  });
+
+  testWidgets(
+      'returning to a missing sheet keeps the usable level during the drag',
+      (tester) async {
+    final cache = PaintingBinding.instance.imageCache;
+    final budget = cache.maximumSizeBytes;
+    addTearDown(() => cache.maximumSizeBytes = budget);
+    cache.maximumSizeBytes = 0;
+    final overview = Storyboard.fromJson({
+      ...board.toJson(),
+      'interval': 15000,
+      'templateUrl': '/sb/i/id/overview.png',
+    });
+    final detailed = Storyboard.fromJson({
+      ...twoSheetVideo.storyboards.single.toJson(),
+      'width': 32,
+      'height': 18,
+    });
+    final movie = twoSheetVideo.copyWith(storyboards: [detailed, overview]);
+    cacheManager.failedSheets.add(_secondSheetUrl);
+    await showPreview(tester, movie, 50, duration: 60);
+    await expectTiles(tester, [blue, yellow, null]);
+    await showPreview(tester, movie, 10, duration: 60);
+    await expectTiles(tester, [red, green, blue]);
+    final pending = cacheManager.pendingSheets[_secondSheetUrl] = Completer();
+    await showPreview(tester, movie, 50, duration: 60);
+    int misses() =>
+        cacheManager.requests.where((r) => r.url == _secondSheetUrl).length;
+    expect(misses(), 1);
+    await expectTiles(tester, [blue, yellow, null]);
+
+    // Another recording may advertise the same template. It gets a fresh attempt.
+    pending.complete();
+    cacheManager.failedSheets.clear();
+    await showPreview(tester, movie.copyWith(videoId: 'next'), 50,
+        duration: 60);
+    await expectTiles(tester, [red, green, null]);
+    expect(misses(), 2);
+  });
+
+  testWidgets('an omitted sprite row falls back to a usable private level',
+      (tester) async {
+    final overview = Storyboard.fromJson({
+      ...board.toJson(),
+      'templateUrl': '/sb/i/id/overview.png',
+    });
+    final detailed =
+        Storyboard.fromJson({...board.toJson(), 'width': 32, 'height': 18});
+    cacheManager.shortSheets.add(_firstSheetUrl);
+    await showPreview(
+        tester, video.copyWith(storyboards: [overview, detailed]), 20);
+    await expectTiles(tester, [green, blue, yellow]);
+    expect(cacheManager.requests.map((entry) => entry.url), [
+      _firstSheetUrl,
+      'https://instance.example/sb/i/id/overview.png',
+    ]);
+  });
+
+  testWidgets(
+      'a partial level cannot repeat its last frame across the rest of the video',
+      (tester) async {
+    final partial = Storyboard.fromJson({
+      ...board.toJson(),
+      'width': 32,
+      'height': 18,
+      'count': 2,
+      'templateUrl': '/sb/i/id/partial.png',
+    });
+    await showPreview(
+        tester, video.copyWith(storyboards: [partial, board]), 30);
+    await expectTiles(tester, [blue, yellow, null]);
+    expect(cacheManager.requests.single.url, _firstSheetUrl);
+  });
+
+  testWidgets(
+      'seek art follows the admitted fallback account and its revocation',
+      (tester) async {
+    const backup = Server(
+        url: 'https://backup.example', customHeaders: {'X-Test': 'backup'});
+    final route = (await tester.runAsync(() async {
+      await db.upsertServer(backup);
+      await PlaybackInstanceFallback.save(db, backup.accountId);
+      return BackendPlayback.instanceFallback(
+          await db.getCurrentlySelectedServer(), backup);
+    }))!;
+    final remote = twoSheetVideo.copyWith(playbackConnection: route);
+    await showPreview(tester, remote, 10);
+    await expectTiles(tester, [red, green, blue]);
+    final receipt = cacheManager.requests.single;
+    expect(receipt.url, 'https://backup.example/sb/i/id/L2/M0.png');
+    expect(receipt.key, invidiousImageCacheKey(receipt.url, backup));
+    expect(receipt.headers, backup.headersForUrl(receipt.url));
+
+    final nextUrl = receipt.url.replaceAll('M0.png', 'M1.png');
+    final pending = cacheManager.pendingSheets[nextUrl] = Completer();
+    await showPreview(tester, remote, 40, duration: 60);
+    expect(find.byType(RawImage), findsNothing);
+    expect(cacheManager.requests.last.url, nextUrl);
+    await tester.runAsync(() => PlaybackInstanceFallback.save(db, null));
+    pending.complete();
+    await settleImage(tester);
+    expect(find.byType(RawImage), findsNothing);
+    await showPreview(tester, remote, 20);
+    expect(find.byType(RawImage), findsNothing);
+    expect(find.text('00:20'), findsOneWidget);
+    expect(cacheManager.requests, hasLength(2));
+  });
+
+  testWidgets('download-only video shows its chapter without a sprite request',
+      (tester) async {
+    final local = video.copyWith(downloadPlaybackOnly: true);
+    const chapter =
+        'Part one · a chapter title longer than the available width';
+    await tester.pumpWidget(host(SeekPreview(
+        video: local,
+        position: const Duration(seconds: 10),
+        duration: const Duration(seconds: 40),
+        chapterTitle: chapter,
+        width: 160)));
+    await settleImage(tester);
+    expect(find.text('00:10'), findsOneWidget);
+    expect(tester.widget<Text>(find.text(chapter)).overflow,
+        TextOverflow.ellipsis);
+    expect(
+        tester.getSize(find.byType(SeekPreview)).width, lessThanOrEqualTo(160));
+    expect(cacheManager.requests, isEmpty);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('missing and failed storyboards retain the time without crashing',
@@ -383,7 +692,12 @@ void main() {
     await tester.runAsync(() async {
       player.changeVideo(video.copyWith(videoId: 'next', lengthSeconds: 5));
     });
+    await tester.pump();
+    expect(find.byType(SeekPreview), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    player.setEvent(const MediaEvent(state: MediaState.ready));
     await settleImage(tester);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
     expect(find.byType(SeekPreview), findsNothing);
     await drag.moveTo(slider.centerRight - Offset(30, 0));
     await drag.up();

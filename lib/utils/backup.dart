@@ -53,6 +53,7 @@ class UserBackup {
       _unidentifiedPlaylistEntries[playlistId] ?? const {};
 
   static const maxBytes = 10 * 1024 * 1024;
+  static const maxLocalPlaylistVideos = 10000;
   static final _videoId = RegExp(r'^[a-zA-Z0-9_-]{11}$');
   static final _channelId = RegExp(r'^UC[a-zA-Z0-9_-]{22}$');
   static final _deviceTrackId = RegExp(r'^device:[a-f0-9]{64}$');
@@ -169,12 +170,16 @@ class UserBackup {
                     RecommendationSnapshot.tryParse(setting.value)!;
                 final portable = {...snapshot.state}
                   ..remove('coWatchSources')
-                  ..remove('channelCategories');
+                  ..remove('channelCategories')
+                  ..remove(musicSearchEvidenceField);
                 return SettingsValue(
                         setting.name,
                         snapshot
                             .copyWith(
                                 state: portable,
+                                musicReplay: snapshot.musicReplay
+                                    ?.withoutSearchEvidence(),
+                                musicImpressions: const {},
                                 pendingPlayback: const [],
                                 learningEpoch: 0)
                             .encode())
@@ -232,26 +237,22 @@ class UserBackup {
                   id.length > 100 ||
                   (filter.value?.length ?? 0) > 1000 ||
                   filter.daysOfWeek.any((day) => day < 1 || day > 7) ||
-                  !RegExp(r'^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$')
-                      .hasMatch(filter.startTime) ||
-                  !RegExp(r'^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$')
-                      .hasMatch(filter.endTime)) {
+                  !VideoFilter.isClockTime(filter.startTime) ||
+                  !VideoFilter.isClockTime(filter.endTime)) {
                 throw const FormatException('Invalid filter.');
               }
-              if (filter.type == FilterType.length) {
-                if (int.tryParse(filter.value ?? '0') == null) {
-                  throw const FormatException('Invalid numeric filter.');
-                }
-              } else {
-                RegExp(filter.value ?? '', caseSensitive: false);
+              if (!filter.hasValidValue) {
+                throw FormatException(filter.type == FilterType.length
+                    ? 'Invalid numeric filter.'
+                    : 'Invalid filter pattern.');
               }
               return {...filter.toJson(), 'uuid': id};
             case 'playlists':
-              final playlist = Playlist.fromJson(value);
+              final playlist = decodeStoredLocalPlaylist(value);
               if (!playlist.playlistId.startsWith('local:') ||
                   playlist.playlistId.length > 100 ||
                   playlist.title.trim().isEmpty ||
-                  playlist.videos.length > 10000) {
+                  playlist.videos.length > maxLocalPlaylistVideos) {
                 throw const FormatException('Invalid local playlist.');
               }
               final videos = playlist.videos.map((video) {
@@ -289,14 +290,25 @@ class UserBackup {
                         _safeHttpUrl(video.authorUrl) ? video.authorUrl : null,
                     videoThumbnails: _safeThumbnails(video.videoThumbnails,
                         videoArtwork: true),
-                    musicMetadata: _safeMusicMetadata(video.musicMetadata),
+                    // A portable playlist carries no original account or
+                    // listing authority. Explicit user pins remain local choices.
+                    musicMetadata: _safeMusicMetadata(video.musicMetadata)
+                        ?.withVersionOrigin(
+                            video.musicMetadata?.versionOrigin?.manual == true
+                                ? video.musicMetadata?.versionOrigin
+                                : null),
                     lengthSeconds: video.lengthSeconds);
               }).toList();
+              final updated = value['updated'];
               final sanitized = Playlist(
                   playlistId: playlist.playlistId,
                   title: playlist.title,
                   type: 'local',
                   author: '',
+                  updated:
+                      updated is int && updated > 0 && updated < 8640000000000
+                          ? updated
+                          : null,
                   videos: videos,
                   videoCount: videos.length);
               final clean = normalizeLocalPlaylistEntries(sanitized);
@@ -306,10 +318,7 @@ class UserBackup {
                     if (video.indexId != videos[index].indexId) video.indexId!,
                 };
               }
-              return {
-                ...clean.toJson(),
-                'videos': clean.videos.map((video) => video.toJson()).toList()
-              };
+              return Map<String, dynamic>.of(encodeStoredLocalPlaylist(clean));
           }
           throw const FormatException('Unknown backup section.');
         }).toList();
@@ -502,6 +511,7 @@ class UserBackup {
       useSearchHistorySettingName,
       skipExponentialSettingName,
       distractionFreeModeSettingName,
+      hideSuggestedVideosSettingName,
       refreshOnActiveTabTapSettingName,
       videoRewindAudioSettingName,
       hideCommentsByDefaultSettingName,
@@ -528,8 +538,16 @@ class UserBackup {
         minSongTransitionSeconds,
         maxSongTransitionSeconds
       ),
+      manualReadyCrossfadeSecondsSettingName: (
+        manualCrossfadeOffSeconds,
+        maxSongTransitionSeconds
+      ),
+      manualLoadingCrossfadeSecondsSettingName: (
+        manualCrossfadeOffSeconds,
+        maxSongTransitionSeconds
+      ),
       searchHistoryLimitSettingName: (1, 100000),
-      skipStepSettingName: (1, 600),
+      skipStepSettingName: (1, maxSkipStep),
       lastVideoQualitySettingName: (0, 16384),
       videoPitchSettingName: (minimumPitchSemitones, maximumPitchSemitones),
       musicPitchSettingName: (minimumPitchSemitones, maximumPitchSemitones),
@@ -542,7 +560,7 @@ class UserBackup {
       lastSpeedSettingName: 10,
       videoSpeedSettingName: 10,
       musicSpeedSettingName: 10,
-      subtitleSizeSettingName: 200,
+      subtitleSizeSettingName: maxSubtitleSize,
     };
     final maximum = decimalLimits[name];
     if (maximum != null) {

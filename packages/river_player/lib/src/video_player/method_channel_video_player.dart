@@ -81,6 +81,9 @@ class MethodChannelVideoPlayer extends VideoPlayerPlatform {
           'uri': dataSource.uri,
           'formatHint': dataSource.rawFormalHint,
           if (dataSource.podcast) 'podcast': true,
+          if (dataSource.startPlaying) 'startPlaying': true,
+          if (dataSource.pausedPlaybackToken != null)
+            'pausedPlaybackToken': dataSource.pausedPlaybackToken,
           if (dataSource.inlineDashManifest != null)
             'inlineDashManifest': dataSource.inlineDashManifest,
           if (dataSource.initialPosition != null)
@@ -141,7 +144,7 @@ class MethodChannelVideoPlayer extends VideoPlayerPlatform {
         break;
     }
     await _channel.invokeMethod<void>(
-      'setDataSource',
+      dataSource.adoptPaused ? 'adoptPausedSource' : 'setDataSource',
       <String, dynamic>{
         'textureId': textureId,
         'dataSource': dataSourceDescription,
@@ -346,6 +349,29 @@ class MethodChannelVideoPlayer extends VideoPlayerPlatform {
   }
 
   @override
+  Future<Map<Object?, Object?>?> getSelectedAudioTrack(int? textureId) {
+    return _channel.invokeMapMethod<Object?, Object?>(
+        'getSelectedAudioTrack', {'textureId': textureId});
+  }
+
+  @override
+  Future<bool> confirmAudioTrack(int? textureId, String? name, int? index,
+      {String? adaptationSetId, String? language, bool isDash = false}) async {
+    return await _channel.invokeMethod<bool>(
+          'setAudioTrack',
+          <String, dynamic>{
+            'textureId': textureId,
+            'name': name,
+            'index': index,
+            'adaptationSetId': adaptationSetId,
+            'language': language,
+            'isDash': isDash,
+          },
+        ) ??
+        false;
+  }
+
+  @override
   Future<void> setMixWithOthers(int? textureId, bool mixWithOthers) {
     return _channel.invokeMethod<void>(
       'setMixWithOthers',
@@ -438,6 +464,7 @@ class MethodChannelVideoPlayer extends VideoPlayerPlatform {
                 : Duration.zero,
             size: size,
             isLiveStream: map['isLiveStream'] as bool,
+            startedEarly: map['startedEarly'] == true,
             position: map['position'] is int
                 ? Duration(milliseconds: map['position'] as int)
                 : null,

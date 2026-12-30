@@ -15,6 +15,82 @@ enum FullScreenState {
 
 abstract class MediaPlayerCubit<T extends MediaPlayerState> extends Cubit<T> {
   final PlayerCubit player;
+  int _parentPlaybackGeneration = 0;
+  int get parentPlaybackGeneration => _parentPlaybackGeneration;
+  int? _manualRetryGeneration;
+  final _sampleClock = Stopwatch()..start();
+  int _nextProgressMs = 0;
+  int _nextBufferMs = 0;
+  Duration? _lastBuffer;
+
+  @protected
+  void bindPlaybackGeneration() {
+    _parentPlaybackGeneration = player.backendPlaybackGeneration;
+  }
+
+  @protected
+  Future<void> retryAfterFailure(
+      {required bool audio, required int Function() decoderGeneration}) async {
+    final generation = decoderGeneration();
+    if (isClosed ||
+        player.state.isAudio != audio ||
+        parentPlaybackGeneration != player.backendPlaybackGeneration ||
+        _manualRetryGeneration == generation) {
+      return;
+    }
+    _manualRetryGeneration = generation;
+    final queueId = player.state.currentQueueId;
+    try {
+      final retry = player.retryCurrentVideo();
+      final parent = player.backendPlaybackGeneration;
+      await retry;
+      if (!isClosed &&
+          generation == decoderGeneration() &&
+          parent == player.backendPlaybackGeneration &&
+          queueId == player.state.currentQueueId &&
+          player.state.mediaEvent.state == MediaState.error) {
+        // A failed metadata retry keeps this decoder available for a later Play.
+        _parentPlaybackGeneration = parent;
+      }
+    } catch (_) {
+      // Keep the actionable playback error without exposing request details.
+    } finally {
+      if (_manualRetryGeneration == generation) _manualRetryGeneration = null;
+    }
+  }
+
+  // A decoder can be reused across tracks. Never let its previous source
+  // suppress the first position or buffered range of the next one.
+  @protected
+  void resetPlaybackSamples() {
+    _nextProgressMs = _nextBufferMs = 0;
+    _lastBuffer = null;
+  }
+
+  @protected
+  bool sampleProgress() {
+    final now = _sampleClock.elapsedMilliseconds;
+    if (now < _nextProgressMs) return false;
+    _nextProgressMs = now + Duration.millisecondsPerSecond;
+    return true;
+  }
+
+  @protected
+  bool sampleBuffer(Duration end, Duration? length) {
+    final now = _sampleClock.elapsedMilliseconds;
+    final previous = _lastBuffer;
+    // Native players may report a reset or the last range only once.
+    if (previous != null && now < _nextBufferMs) {
+      if (end == previous) return false;
+      final full = length != null && length > Duration.zero && end >= length;
+      if (previous > Duration.zero && end > previous && !full) {
+        return false;
+      }
+    }
+    _lastBuffer = end;
+    _nextBufferMs = now + Duration.millisecondsPerSecond;
+    return true;
+  }
 
   MediaPlayerCubit(super.initialState, this.player) {
     NetworkProxy.instance.addBeforeApply(_proxyChanging);

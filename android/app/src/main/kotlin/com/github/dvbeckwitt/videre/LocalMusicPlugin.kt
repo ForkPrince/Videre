@@ -8,7 +8,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
-import android.os.Bundle
 import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
@@ -17,8 +16,6 @@ import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.MediaStore
-import android.system.Os
-import android.system.OsConstants
 import android.webkit.MimeTypeMap
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
@@ -52,6 +49,7 @@ class LocalMusicPlugin : FlutterPlugin, ActivityAware, PluginRegistry.ActivityRe
     private var watchId: Int? = null
     private val observedCatalogs = mutableMapOf<String, ObservedCatalog>()
     private val worker = Executors.newSingleThreadExecutor()
+    private val trackLookup = LocalMusicTrackLookup()
     private val accessWorker = Executors.newSingleThreadExecutor()
     private val playbackProbeWorker = Executors.newSingleThreadExecutor()
     private var playbackProbe: CancellationSignal? = null
@@ -399,15 +397,7 @@ class LocalMusicPlugin : FlutterPlugin, ActivityAware, PluginRegistry.ActivityRe
                 val document = Uri.parse(uri)
                 if (roots().find(tree) != root || grant(source)?.isReadPermission != true ||
                     !catalog(source, selectionId).containsCommittedTrack(source, document)) false
-                else {
-                    // Match Media3's content source, which requests the original media.
-                    val options = Bundle().apply {
-                        putBoolean(MediaStore.EXTRA_ACCEPT_ORIGINAL_MEDIA_FORMAT, true)
-                    }
-                    context.contentResolver.openTypedAssetFileDescriptor(document, "*/*", options, signal)?.use {
-                        Os.lseek(it.fileDescriptor, 0L, OsConstants.SEEK_CUR)
-                    } != null
-                }
+                else context.contentResolver.originalAudioSeekable(document, signal) == true
             } catch (_: Exception) {
                 // Pipes, disconnected providers and lost grants cannot establish seekability.
                 false
@@ -430,16 +420,16 @@ class LocalMusicPlugin : FlutterPlugin, ActivityAware, PluginRegistry.ActivityRe
         main.post { if (channel != null) refreshScanWatcher() }
     }
 
-    private fun resolveOpenedAudio(call: MethodCall): Map<String, String?>? {
+    private fun resolveOpenedAudio(call: MethodCall): Map<String, Any?>? {
         val incoming = openedAudioContentUri(call.argument<String>("uri")) ?: return null
         val uri = Uri.parse(incoming.toString())
         if (!hasOpenedAudioReadGrant(context, uri)) return null
-        val title = openedAudioTitle(context, uri) ?: return null
+        val (title, seekable) = openedAudioDetails(context, uri) ?: return null
         val indexed = if (call.argument<Boolean>("allowIndexed") == false) null else runCatching {
             indexedOpenedAudio(uri, call.argument("treeUri"), call.argument("selectionId"))
         }.getOrNull()
         if (!hasOpenedAudioReadGrant(context, uri)) return null
-        return mapOf("uri" to uri.toString(), "title" to title, "indexedUri" to indexed)
+        return mapOf("uri" to uri.toString(), "title" to title, "indexedUri" to indexed, "seekable" to seekable)
     }
 
     private fun indexedOpenedAudio(uri: Uri, requestedTree: String?, requestedSelection: String?): String? {
@@ -1280,7 +1270,8 @@ class LocalMusicPlugin : FlutterPlugin, ActivityAware, PluginRegistry.ActivityRe
     private fun catalog(source: Uri, selectionId: String?, loadCovers: Boolean = true): LocalMusicCatalog {
         val key = cacheKey(source, selectionId)
         val visibilityAliases = File(context.noBackupFilesDir, "music-visibility-${cacheKey(source, null)}.json")
-        return LocalMusicCatalog(context, coverDirectory(key), indexFile(key), visibilityAliases, loadCovers, tagSeparators())
+        return LocalMusicCatalog(context, coverDirectory(key), indexFile(key), visibilityAliases,
+            trackLookup, loadCovers, tagSeparators())
     }
 
     private fun pendingRenames(): List<Map<String, String>> =

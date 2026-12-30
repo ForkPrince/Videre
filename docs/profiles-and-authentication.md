@@ -53,8 +53,18 @@ an eligible Watch title or in the item's actions. On TV, focus the video and
 hold Select to open its playback options. Subsequent entries follow the
 activity's first choice and backup order.
 
-Video and Music can use **Best saved instance** to choose one eligible backup
-from the active profile. An ordered list uses the accounts you choose.
+In **Settings → Instances**, open Music or Video and choose **Add backup**.
+Use **Best saved instance** for a single automatic choice. To let Videre try
+several eligible servers from your profile, select **Try multiple saved
+instances** and save. Videre ranks them by playback reliability and tries each
+server at most once within the retry limit. Each server tried receives the
+public recording ID. For a fixed order, add individual accounts instead.
+
+After saving, choose **Test all backups** to check a public sample. The test
+times the lookup and opens a small audio sample without playing it. Even for
+Video backups, it tests audio only. A successful check cannot guarantee that
+a particular recording or video stream will work.
+
 Primary choices, Music catalog requests, and downloads use the active person's
 own saved accounts. To let another profile use your saved instances as Video or
 Music playback backups, open **Instances → Playback recovery** in your profile
@@ -67,7 +77,14 @@ a limit of zero to four and a default of two. These attempts try alternative
 backends within an instance. **Playback reliability** shows successful starts
 and retry-eligible failures for saved instances and their configured backends.
 Videre keeps the counts in the active profile and uses them to rank eligible
-choices for **Best saved instance**.
+choices for both automatic backup modes.
+
+Automatic Video and Music backup rotation applies to eligible temporary
+playback failures on public recordings, for example a connection failure or
+HTTP 502, 503 or 504 without a positive Retry-After delay. A rate limit
+(HTTP 429) stops automatic backup rotation for that selection, including when
+the server supplies no Retry-After header. A reported wait can delay a retry
+on the original instance. Requests stay subject to access and cooldown rules.
 
 In **Settings → Profiles**, **Subscription account** sets which saved sign-in
 provides channel follows and the subscription feed. **Use the selected
@@ -193,6 +210,19 @@ decision takes priority over imported history. Each sync pass is bounded: up to
 unseen entries as deleted. Exact cross-device last-writer ordering is unavailable
 because the server API does not supply a comparable mutation timestamp.
 See the [Invidious authenticated API contract](https://docs.invidious.io/api/authenticated-endpoints/).
+
+### Resume videos and podcasts across devices
+
+Open **Settings → Sync playback position** in the profile you want to pair.
+Enter an existing HTTPS WebDAV folder and its login details, then test the
+connection. Once enabled, **Pair another device** displays the folder and
+private pairing key. Enter those on the second device in the matching Videre
+profile. The WebDAV server must support ETags and conditional writes.
+
+When you open the same video or subscribed podcast episode, Videre checks
+for a matching saved position. If devices played independently, open the sync
+settings to choose which position to use. Changes apply on the next open.
+**Disconnect this device** ends sync for that profile on the device.
 
 ## Authentik and other browser gateways
 

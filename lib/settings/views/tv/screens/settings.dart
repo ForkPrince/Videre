@@ -6,40 +6,38 @@ import 'package:clipious/settings/views/components/profile_picker.dart';
 import 'package:clipious/app/states/app.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/home/views/screens/home_tabs_editor.dart';
-import 'package:clipious/extensions.dart';
 import 'package:clipious/router.dart';
 import 'package:clipious/utils.dart';
 import 'package:clipious/utils/desktop_window.dart';
-
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import '../../components/app_language_picker.dart';
-import 'package:logging/logging.dart';
 
 import '../../../../feedback/views/open_feedback.dart';
 import '../../../../downloads/views/components/download_folder.dart';
 import '../../../states/settings.dart';
+import '../../../models/db/settings.dart' show hideSuggestedVideosSettingName;
 import '../../../models/theme_palette.dart';
 import '../../screens/community_filter_settings.dart';
+import '../../screens/app_updates.dart';
 import '../../screens/instances.dart';
 import '../../screens/music_settings.dart';
 import '../../screens/network_proxy.dart';
+import '../../screens/playback_sync_settings.dart';
 import '../../screens/release_notes.dart';
 import '../../screens/settings_search.dart';
 import '../../../../utils/motion.dart';
 import '../../../../recommendations/views/recommendation_settings.dart';
 import '../../components/playback_cache_settings.dart';
 
-var log = Logger('TvSettings');
-
 @RoutePage()
 class TVSettingsScreen extends StatelessWidget {
   const TVSettingsScreen({super.key});
 
-  openSelectCountry(BuildContext context) {
+  void openSelectCountry(BuildContext context) {
     AppLocalizations locals = AppLocalizations.of(context)!;
     var cubit = context.read<SettingsCubit>();
     var countryNames = countryCodes.map((e) => e.name).toList();
@@ -52,21 +50,11 @@ class TVSettingsScreen extends StatelessWidget {
     ));
   }
 
-  List<String> getCategories(BuildContext context) {
-    var locals = AppLocalizations.of(context)!;
-    return [
-      locals.popular,
-      locals.trending,
-      locals.subscriptions,
-      locals.playlists
-    ];
-  }
-
-  openSponsorBlockSettings(BuildContext context) {
+  void openSponsorBlockSettings(BuildContext context) {
     AutoRouter.of(context).push(const TvSponsorBlockSettingsRoute());
   }
 
-  openDearrowSettings(BuildContext context) {
+  void openDearrowSettings(BuildContext context) {
     AutoRouter.of(context).push(const TvDearrowSettingsRoute());
   }
 
@@ -74,15 +62,15 @@ class TVSettingsScreen extends StatelessWidget {
     AutoRouter.of(context).push(const TvReturnYoutubeDislikeSettingsRoute());
   }
 
-  openSearchHistorySettings(BuildContext context) {
+  void openSearchHistorySettings(BuildContext context) {
     AutoRouter.of(context).push(const TvSearchHistorySettingsRoute());
   }
 
-  openAppLayout(BuildContext context) {
+  void openAppLayout(BuildContext context) {
     AutoRouter.of(context).push(const TvAppLayoutSettingsRoute());
   }
 
-  selectTheme(BuildContext context) {
+  void selectTheme(BuildContext context) {
     var locals = AppLocalizations.of(context)!;
     var cubit = context.read<SettingsCubit>();
     AutoRouter.of(context).push(TvSelectFromListRoute(
@@ -91,8 +79,10 @@ class TVSettingsScreen extends StatelessWidget {
           ThemeMode.values.map((e) => cubit.getThemeLabel(locals, e)).toList(),
       selected: cubit.getThemeLabel(locals, cubit.state.themeMode),
       onSelect: (String selected) {
-        ThemeMode? theme = ThemeMode.values.firstWhereOrNull(
-            (element) => cubit.getThemeLabel(locals, element) == selected);
+        final theme = ThemeMode.values
+            .where(
+                (element) => cubit.getThemeLabel(locals, element) == selected)
+            .firstOrNull;
         cubit.setThemeMode(theme);
       },
     ));
@@ -147,10 +137,7 @@ class TVSettingsScreen extends StatelessWidget {
                       openSettingsSearch(context, television: true),
                 ),
                 Shortcuts(
-                  shortcuts: {
-                    for (final key in selectKeys)
-                      SingleActivator(key): const ActivateIntent(),
-                  },
+                  shortcuts: selectKeyShortcuts,
                   child: ListTile(
                     key: const ValueKey('open-music-settings'),
                     leading: const Icon(Icons.music_note_outlined),
@@ -161,7 +148,31 @@ class TVSettingsScreen extends StatelessWidget {
                     onTap: () => openMusicSettings(context, television: true),
                   ),
                 ),
+                SettingsTile(
+                  leading: const Icon(Icons.system_update_alt_outlined),
+                  title: locals.appUpdates,
+                  description: appUpdatesSummary(locals, state),
+                  onSelected: (context) =>
+                      openAppUpdates(context, television: true),
+                ),
                 SettingsTitle(title: locals.browsing),
+                _switchSetting(
+                  locals.distractionFreeMode,
+                  locals.distractionFreeModeDescription,
+                  state.distractionFreeMode,
+                  cubit.setDistractionFreeMode,
+                ),
+                _switchSetting(
+                  locals.hideSuggestedVideos,
+                  state.distractionFreeMode
+                      ? locals.hideSuggestedVideosOverride
+                      : locals.hideSuggestedVideosTvDescription,
+                  !state.showSuggestedVideos,
+                  state.distractionFreeMode
+                      ? null
+                      : cubit.setHideSuggestedVideos,
+                  key: const ValueKey(hideSuggestedVideosSettingName),
+                ),
                 SettingsTile(
                   title: locals.localRecommendations,
                   description: locals.recommendationLearningHint,
@@ -176,7 +187,7 @@ class TVSettingsScreen extends StatelessWidget {
                   title: locals.customizeAppLayout,
                   description:
                       state.appLayout.map((e) => e.getLabel(locals)).join(", "),
-                  onSelected: (context) => openAppLayout(context),
+                  onSelected: openAppLayout,
                 ),
                 SettingsTile(
                   title: locals.customizeMusicLayout,
@@ -195,7 +206,7 @@ class TVSettingsScreen extends StatelessWidget {
                 SettingsTile(
                   title: locals.country,
                   description: state.country.name,
-                  onSelected: (context) => openSelectCountry(context),
+                  onSelected: openSelectCountry,
                 ),
                 SettingsTile(
                   title: locals.appLanguage,
@@ -235,26 +246,18 @@ class TVSettingsScreen extends StatelessWidget {
                   onSelected: (context) =>
                       showCommunityFilterSettings(context, tv: true),
                 ),
-                SettingsTile(
-                  title: locals.hideWatchedSubscriptions,
-                  description: locals.hideWatchedSubscriptionsDescription,
-                  onSelected: (context) => cubit.setHideWatchedSubscriptions(
-                      !state.hideWatchedSubscriptions),
-                  trailing: Switch(
-                      onChanged: (value) {},
-                      value: state.hideWatchedSubscriptions),
+                _switchSetting(
+                  locals.hideWatchedSubscriptions,
+                  locals.hideWatchedSubscriptionsDescription,
+                  state.hideWatchedSubscriptions,
+                  cubit.setHideWatchedSubscriptions,
                 ),
-                SettingsTile(
+                _switchSetting(
+                  locals.showSubscriptionGroups,
+                  locals.showSubscriptionGroupsDescription,
+                  state.showSubscriptionGroups,
+                  cubit.setShowSubscriptionGroups,
                   key: const ValueKey('show-subscription-groups'),
-                  title: locals.showSubscriptionGroups,
-                  description: locals.showSubscriptionGroupsDescription,
-                  onSelected: (_) => cubit
-                      .setShowSubscriptionGroups(!state.showSubscriptionGroups),
-                  trailing: ExcludeFocus(
-                    child: Switch(
-                        onChanged: cubit.setShowSubscriptionGroups,
-                        value: state.showSubscriptionGroups),
-                  ),
                 ),
                 SettingsTitle(title: locals.servers),
                 SettingsTile(
@@ -262,6 +265,11 @@ class TVSettingsScreen extends StatelessWidget {
                   description: locals.profileLibraryHelp,
                   leading: const Icon(Icons.account_circle_outlined),
                   onSelected: showProfilePicker,
+                ),
+                SettingsTile(
+                  leading: const Icon(Icons.sync),
+                  title: locals.playbackSyncTitle,
+                  onSelected: openPlaybackSyncSettings,
                 ),
                 BlocBuilder<AppCubit, AppState>(
                     buildWhen: (previous, current) =>
@@ -285,66 +293,59 @@ class TVSettingsScreen extends StatelessWidget {
                           builder: (_) => const NetworkProxySettingsScreen())),
                 ),
                 SettingsTitle(title: locals.videoPlayer),
-                SettingsTile(
-                  title: locals.useDash,
-                  description: locals.useDashDescription,
-                  onSelected: (context) => cubit.toggleDash(!state.useDash),
-                  trailing: Switch(onChanged: (value) {}, value: state.useDash),
+                _switchSetting(
+                  locals.useDash,
+                  locals.useDashDescription,
+                  state.useDash,
+                  cubit.toggleDash,
                 ),
                 AdjustmentSettingTile(
                   title: locals.skipStep,
-                  value: state.skipStep.floor(),
+                  value: state.skipStep,
                   description: locals.skipStepDescription,
-                  possibleValues: skipSteps,
-                  onNewValue: cubit.setSkipStep,
+                  onAdjust: cubit.changeSkipStep,
                 ),
-                SettingsTile(
-                  title: locals.exponentialSkip,
-                  description: locals.exponentialSkipDescription,
-                  onSelected: (context) =>
-                      cubit.setSkipExponentially(!state.skipExponentially),
-                  trailing: Switch(
-                      onChanged: (value) {}, value: state.skipExponentially),
+                _switchSetting(
+                  locals.exponentialSkip,
+                  locals.exponentialSkipDescription,
+                  state.skipExponentially,
+                  cubit.setSkipExponentially,
                 ),
                 AdjustmentSettingTile(
                   title: locals.subtitleFontSize,
                   value: state.subtitleSize.floor(),
-                  step: 1,
                   description: locals.subtitleFontSizeDescription,
-                  onNewValue: cubit.setSubtitleSize,
+                  onAdjust: cubit.changeSubtitleSize,
                 ),
-                SettingsTile(
-                  title: locals.subtitlesBackground,
-                  description: locals.subtitlesBackgroundDescription,
-                  onSelected: (context) =>
-                      cubit.setSubtitlesBackground(!state.subtitlesBackground),
-                  trailing: Switch(
-                      onChanged: (value) {}, value: state.subtitlesBackground),
+                _switchSetting(
+                  locals.subtitlesBackground,
+                  locals.subtitlesBackgroundDescription,
+                  state.subtitlesBackground,
+                  cubit.setSubtitlesBackground,
                 ),
-                SettingsTile(
-                  title: locals.rememberSubtitleLanguage,
-                  description: locals.rememberSubtitleLanguageDescription,
-                  onSelected: (context) =>
-                      cubit.toggleRememberSubtitles(!state.rememberSubtitles),
-                  trailing: Switch(
-                      onChanged: (value) {}, value: state.rememberSubtitles),
+                _switchSetting(
+                  locals.rememberSubtitleLanguage,
+                  locals.rememberSubtitleLanguageDescription,
+                  state.rememberSubtitles,
+                  cubit.toggleRememberSubtitles,
                 ),
-                SettingsTile(
-                  title: locals.rememberPlaybackSpeedAndPitch,
-                  description: locals.rememberPlaybackSpeedAndPitchDescription,
-                  onSelected: (context) => cubit.toggleRememberPlaybackSpeed(
-                      !state.rememberPlayBackSpeed),
-                  trailing: Switch(
-                      onChanged: (value) {},
-                      value: state.rememberPlayBackSpeed),
+                _switchSetting(
+                  locals.rememberPlaybackSpeedAndPitch,
+                  locals.rememberPlaybackSpeedAndPitchDescription,
+                  state.rememberPlayBackSpeed,
+                  cubit.toggleRememberPlaybackSpeed,
                 ),
-                SettingsTile(
-                  title: locals.autoplayQueue,
-                  description: locals.autoplayQueueDescription,
-                  onSelected: (context) =>
-                      cubit.setAutoplayQueue(!state.autoplayQueue),
-                  trailing:
-                      Switch(onChanged: (value) {}, value: state.autoplayQueue),
+                _switchSetting(
+                  locals.autoplayVideoOnLoad,
+                  locals.autoplayVideoOnLoadDescription,
+                  state.autoplayVideoOnLoad,
+                  cubit.toggleAutoplayOnLoad,
+                ),
+                _switchSetting(
+                  locals.autoplayQueue,
+                  locals.autoplayQueueDescription,
+                  state.autoplayQueue,
+                  cubit.setAutoplayQueue,
                 ),
                 SettingsTile(
                   key: const ValueKey('video-sponsorblock-settings'),
@@ -352,13 +353,11 @@ class TVSettingsScreen extends StatelessWidget {
                   description: locals.sponsorBlockSharedCategories,
                   onSelected: openSponsorBlockSettings,
                 ),
-                SettingsTile(
-                  title: locals.rememberVideoQuality,
-                  description: locals.rememberVideoQualityDescription,
-                  onSelected: (context) => cubit
-                      .setRememberVideoQuality(!state.rememberVideoQuality),
-                  trailing: Switch(
-                      onChanged: (value) {}, value: state.rememberVideoQuality),
+                _switchSetting(
+                  locals.rememberVideoQuality,
+                  locals.rememberVideoQualityDescription,
+                  state.rememberVideoQuality,
+                  cubit.setRememberVideoQuality,
                 ),
                 SettingsTile(
                   title: locals.downloadFolder,
@@ -382,22 +381,19 @@ class TVSettingsScreen extends StatelessWidget {
                 SettingsTile(
                   title: locals.themeBrightness,
                   description: cubit.getThemeLabel(locals, state.themeMode),
-                  onSelected: (context) => selectTheme(context),
+                  onSelected: selectTheme,
                 ),
-                SettingsTile(
-                  title: locals.blackBackground,
-                  description: locals.blackBackgroundDescription,
-                  onSelected: (context) =>
-                      cubit.toggleBlackBackground(!state.blackBackground),
-                  trailing: Switch(
-                      onChanged: (value) {}, value: state.blackBackground),
+                _switchSetting(
+                  locals.blackBackground,
+                  locals.blackBackgroundDescription,
+                  state.blackBackground,
+                  cubit.toggleBlackBackground,
                 ),
-                SettingsTile(
-                  title: locals.forceTvUi,
-                  description: locals.forceTvUiExplanation,
-                  onSelected: (context) => cubit.setForceTvUi(!state.forceTvUi),
-                  trailing:
-                      Switch(onChanged: (value) {}, value: state.forceTvUi),
+                _switchSetting(
+                  locals.forceTvUi,
+                  locals.forceTvUiExplanation,
+                  state.forceTvUi,
+                  cubit.setForceTvUi,
                 ),
                 if (DesktopWindow.supported)
                   SettingsTile(
@@ -466,6 +462,28 @@ class TVSettingsScreen extends StatelessWidget {
   }
 }
 
+Widget _switchSetting(
+    String title, String description, bool value, ValueChanged<bool>? onChanged,
+    {Key? key}) {
+  void toggle() => onChanged?.call(!value);
+  return MergeSemantics(
+    child: GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onChanged == null ? null : toggle,
+      child: SettingsTile(
+        key: key,
+        title: title,
+        description: description,
+        enabled: onChanged != null,
+        onSelected: (_) => toggle(),
+        trailing: ExcludeFocus(
+          child: Switch(value: value, onChanged: onChanged),
+        ),
+      ),
+    ),
+  );
+}
+
 class SettingsTitle extends StatelessWidget {
   final String title;
 
@@ -490,50 +508,27 @@ class SettingsTitle extends StatelessWidget {
 class AdjustmentSettingTile extends StatelessWidget {
   final String title;
   final int value;
-  final int? step;
-  final List<int>? possibleValues;
   final String? description;
-  final Function(int) onNewValue;
+  final void Function({required bool increase}) onAdjust;
 
-  const AdjustmentSettingTile(
-      {super.key,
-      required this.onNewValue,
-      required this.title,
-      this.description,
-      required this.value,
-      this.possibleValues,
-      this.step})
-      : assert(step == null || possibleValues == null,
-            'Can\' have both step and possible values');
+  const AdjustmentSettingTile({
+    super.key,
+    required this.onAdjust,
+    required this.title,
+    this.description,
+    required this.value,
+  });
 
-  onKeyEvent(FocusNode node, KeyEvent event, BuildContext ctx) {
-    if (event is KeyUpEvent) {
-      log.fine('onTvSelect, ${event.logicalKey}, $event');
-      if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-        if (step != null) {
-          onNewValue(value - step!);
-        } else if (possibleValues != null) {
-          int index = possibleValues!.indexOf(value);
-          if (index > 0) {
-            onNewValue(possibleValues![index - 1]);
-          }
-        }
-        return KeyEventResult.handled;
-      }
-      if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
-        if (step != null) {
-          onNewValue(value + step!);
-        } else if (possibleValues != null) {
-          int index = possibleValues!.indexOf(value);
-          if (index < possibleValues!.length - 1) {
-            onNewValue(possibleValues![index + 1]);
-          }
-        }
-        return KeyEventResult.handled;
-      }
+  KeyEventResult onKeyEvent(FocusNode node, KeyEvent event, BuildContext ctx) {
+    final key = event.logicalKey;
+    if (key != LogicalKeyboardKey.arrowLeft &&
+        key != LogicalKeyboardKey.arrowRight) {
+      return KeyEventResult.ignored;
     }
-
-    return KeyEventResult.ignored;
+    if (event is KeyUpEvent) {
+      onAdjust(increase: key == LogicalKeyboardKey.arrowRight);
+    }
+    return KeyEventResult.handled;
   }
 
   @override
@@ -547,22 +542,13 @@ class AdjustmentSettingTile extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           const Padding(
-            padding: EdgeInsets.only(right: 8.0),
-            child: Padding(
-              padding: EdgeInsets.all(8.0),
-              child: Icon(Icons.chevron_left),
-            ),
+            padding: EdgeInsets.fromLTRB(8, 8, 16, 8),
+            child: Icon(Icons.chevron_left),
           ),
-          Text(
-            value.floor().toString(),
-            style: textTheme.bodyLarge,
-          ),
+          Text(value.toString(), style: textTheme.bodyLarge),
           const Padding(
-            padding: EdgeInsets.only(left: 8.0),
-            child: Padding(
-              padding: EdgeInsets.all(8.0),
-              child: Icon(Icons.chevron_right),
-            ),
+            padding: EdgeInsets.fromLTRB(16, 8, 8, 8),
+            child: Icon(Icons.chevron_right),
           ),
         ],
       ),

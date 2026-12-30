@@ -152,16 +152,14 @@ class DeArrow {
     }
   }
 
-  static Future<List<Video>> processVideos(
-    List<Video>? videos, {
-    IDbClient? owner,
-    Duration? timeout,
-  }) async {
+  static Future<List<Video>> processVideos(List<Video>? videos,
+      {IDbClient? owner, Duration? timeout, bool Function()? isCurrent}) async {
     final database = db;
     final library = owner ?? database.forProfile(database.profileId);
     final profile = library.profileId;
     final api = service;
     bool current() =>
+        isCurrent?.call() != false &&
         identical(db, database) &&
         database.profileId == profile &&
         identical(service, api) &&
@@ -235,6 +233,7 @@ class DeArrow {
     bool Function() current,
     String? instanceOrigin,
   ) async {
+    if (video.hasRestrictedWatchVisibility) return video;
     final variant = 'js:t$replaceTitles:n$normalizeTitles:f$thumbnailFallback';
     final cache = cachedMetadata(library, video.videoId);
     final cacheMatches = cache?.variant == variant;

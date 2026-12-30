@@ -34,15 +34,28 @@ final class BackendRetryability {
         final boolean backendRetryable;
         final boolean instanceRetryable;
         final boolean instanceRetryDisallowed;
+        final boolean networkTransportFailure;
 
-        Result(boolean backendRetryable, boolean instanceRetryable, boolean instanceRetryDisallowed) {
+        final Integer httpStatus;
+        final Integer refusalStatus;
+
+        Result(boolean backendRetryable, boolean instanceRetryable, boolean instanceRetryDisallowed,
+                boolean networkTransportFailure) {
+            this(backendRetryable, instanceRetryable, instanceRetryDisallowed, networkTransportFailure, null);
+        }
+
+        Result(boolean backendRetryable, boolean instanceRetryable, boolean instanceRetryDisallowed,
+                boolean networkTransportFailure, Integer httpStatus) {
+            this.httpStatus = httpStatus;
+            this.refusalStatus = instanceRetryDisallowed ? httpStatus : null;
             this.backendRetryable = backendRetryable;
             this.instanceRetryable = instanceRetryable;
             this.instanceRetryDisallowed = instanceRetryDisallowed;
+            this.networkTransportFailure = networkTransportFailure;
         }
     }
 
-    private static final Result DISALLOWED = new Result(false, false, true);
+    private static final Result DISALLOWED = new Result(false, false, true, false);
 
     static Result classify(PlaybackException error) {
         boolean source = !(error instanceof ExoPlaybackException)
@@ -53,8 +66,11 @@ final class BackendRetryability {
                 || code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
                 || code == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS);
         boolean networkFailure = code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT;
+        boolean networkTransportFailure = networkFailure
+                || code == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED;
+        boolean invalidMediaRange = false;
         boolean localDownloadUnavailable = false;
-        boolean sawHttpError = false;
+        Integer httpStatus = null;
         boolean backendHttpRetry = true;
         boolean instanceHttpRetry = true;
         boolean invalidContentType = false;
@@ -78,12 +94,13 @@ final class BackendRetryability {
                 HttpDataSource.InvalidResponseCodeException response =
                         (HttpDataSource.InvalidResponseCodeException) cause;
                 int status = response.responseCode;
-                if (status == 401 || status == 403 || status == 407 || status == 451
-                        || NativeHttpRetryPolicy.hasCooldown(status, response.headerFields)
-                        || hasAuthenticationChallenge(response.headerFields)) {
+                if (status == 401 || status == 403 || status == 407 || status == 429 || status == 451) {
+                    return new Result(false, false, true, false, status);
+                }
+                if (NativeHttpRetryPolicy.blocksRecovery(status, response.headerFields)) {
                     return DISALLOWED;
                 }
-                sawHttpError = true;
+                if (httpStatus == null) httpStatus = status;
                 boolean transientHttp = NativeHttpRetryPolicy.allowsTransientResponse(status, response.headerFields);
                 backendHttpRetry &= transientHttp;
                 instanceHttpRetry &= transientHttp || canTryAnotherHttpOrigin(response);
@@ -102,28 +119,24 @@ final class BackendRetryability {
                     || cause instanceof SocketException
                     || cause instanceof UnknownHostException) {
                 networkFailure = true;
+                networkTransportFailure = true;
             }
             if (cause instanceof LocalDownloadUnavailable) localDownloadUnavailable = true;
             if (cause instanceof InvalidMediaRangeResponse) {
+                invalidMediaRange = true;
                 if (!((InvalidMediaRangeResponse) cause).allowsBackendRetry) return DISALLOWED;
                 networkFailure = true;
             }
         }
         boolean backendRetryable = transport && !invalidContentType
-                && (sawHttpError ? backendHttpRetry : networkFailure || localDownloadUnavailable);
+                && (httpStatus != null ? backendHttpRetry : networkFailure || localDownloadUnavailable);
         boolean instanceRetryable = !invalidContentType
-                && (sawHttpError ? transport && instanceHttpRetry
+                && (httpStatus != null ? transport && instanceHttpRetry
                     : (transport && networkFailure) || canTryAnotherRendition(error));
-        return new Result(backendRetryable, instanceRetryable, false);
-    }
-
-    private static boolean hasAuthenticationChallenge(Map<String, List<String>> headers) {
-        for (String key : headers.keySet()) {
-            if ("WWW-Authenticate".equalsIgnoreCase(key) || "Proxy-Authenticate".equalsIgnoreCase(key)) {
-                return true;
-            }
-        }
-        return false;
+        return new Result(backendRetryable, instanceRetryable, false,
+                transport && networkTransportFailure && httpStatus == null
+                && code != PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                && !invalidContentType && !invalidMediaRange && !localDownloadUnavailable, httpStatus);
     }
 
     private static boolean canTryAnotherHttpOrigin(HttpDataSource.InvalidResponseCodeException response) {

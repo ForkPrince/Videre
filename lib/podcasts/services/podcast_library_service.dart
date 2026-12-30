@@ -51,11 +51,37 @@ class PodcastLibraryService {
   String get profileId => _database.profileId;
   Listenable get changes => _changes;
 
-  List<PodcastFeed> get feeds {
-    final stored = _database.getSettings(podcastLibrarySettingName)?.value;
+  List<PodcastFeed> get feeds =>
+      _feedsFor(_database.getSettings(podcastLibrarySettingName)?.value);
+
+  List<PodcastFeed> _feedsFor(String? stored) {
     if (_changes.stored == stored) return _changes.feeds;
     _changes.stored = stored;
     return _changes.feeds = _decode(stored);
+  }
+
+  /// Cold scheduling can run just after the first frame. Validate a large
+  /// snapshot off the UI isolate and share the same decoded feeds with the UI.
+  Future<bool> hasAutomaticRefresh() async {
+    while (true) {
+      final stored = _database.getSettings(podcastLibrarySettingName)?.value;
+      if (_changes.stored == stored ||
+          stored == null ||
+          stored.length < 128 * 1024 ||
+          stored.length > podcastLibraryMaximumBytes) {
+        return _feedsFor(stored).any((feed) => feed.refreshIntervalMinutes > 0);
+      }
+      final decoded = await compute(_decode, stored);
+      // A manual edit or profile deletion may have committed while decoding.
+      if (_database.getSettings(podcastLibrarySettingName)?.value != stored) {
+        continue;
+      }
+      if (_changes.stored != stored) {
+        _changes.stored = stored;
+        _changes.feeds = decoded;
+      }
+      return _changes.feeds.any((feed) => feed.refreshIntervalMinutes > 0);
+    }
   }
 
   Future<void> reload() async {
@@ -168,7 +194,7 @@ class PodcastLibraryService {
       if (items[i].refreshIntervalMinutes == minutes) return false;
       items[i] = items[i].withRefreshSchedule(minutes: minutes);
       return true;
-    });
+    }, scheduleOnly: true);
     if (changed) await reconcileRefreshSchedule();
   }
 
@@ -192,7 +218,7 @@ class PodcastLibraryService {
           failures: current.refreshFailures,
           token: token);
       return current;
-    });
+    }, scheduleOnly: true);
     if (feed == null) return null;
     late PodcastFeed fresh;
     try {
@@ -218,7 +244,7 @@ class PodcastLibraryService {
               retryAfter: minutes == 0
                   ? null
                   : _clock().toUtc().add(Duration(minutes: minutes)));
-        });
+        }, scheduleOnly: true);
       }
       rethrow;
     }
@@ -258,15 +284,16 @@ class PodcastLibraryService {
     }
   }
 
-  Future<T> _write<T>(T Function(List<PodcastFeed>) change) async {
-    final (result, changed) = await _database
-        .updateSettingAtomically<(T, bool)>(podcastLibrarySettingName,
-            (stored) {
+  Future<T> _write<T>(T Function(List<PodcastFeed>) change,
+      {bool scheduleOnly = false}) async {
+    final (result, committed, snapshot) = await _database
+        .updateSettingAtomically<(T, String?, List<PodcastFeed>)>(
+            podcastLibrarySettingName, (stored) {
       final previous =
           _changes.stored == stored ? _changes.feeds : _decode(stored);
       final items = List.of(previous);
       final result = change(items);
-      if (listEquals(items, previous)) return (stored, (result, false));
+      if (listEquals(items, previous)) return (stored, (result, null, items));
       final value = jsonEncode({
         'version': 1,
         'feeds': items.map((feed) => feed.toJson()).toList(),
@@ -276,9 +303,19 @@ class PodcastLibraryService {
         throw StateError(
             'The podcast library is full. Remove a subscription first.');
       }
-      return (value, (result, true));
+      return (value, (result, value, items));
     });
-    if (changed) _changes.changed();
+    if (committed != null) {
+      // Schedule changes keep every previously validated episode. Reuse them
+      // only after commit and only if another writer hasn't superseded it.
+      if (scheduleOnly &&
+          _database.getSettings(podcastLibrarySettingName)?.value ==
+              committed) {
+        _changes.stored = committed;
+        _changes.feeds = List.unmodifiable(snapshot);
+      }
+      _changes.changed();
+    }
     return result;
   }
 }

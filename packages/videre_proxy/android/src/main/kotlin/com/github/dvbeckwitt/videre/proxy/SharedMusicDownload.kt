@@ -3,6 +3,7 @@ package com.github.dvbeckwitt.videre.proxy
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -30,11 +31,11 @@ object SharedMusicDownload {
     private enum class Row { MISSING, MOVED, PENDING, PUBLISHED }
 
     @Suppress("DEPRECATION")
-    private fun row(context: Context, uri: Uri): Row {
+    private fun row(context: Context, uri: Uri, signal: CancellationSignal? = null): Row {
         require(Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isItem(uri.toString()))
         val columns = arrayOf(MediaStore.Audio.Media.OWNER_PACKAGE_NAME,
             MediaStore.Audio.Media.RELATIVE_PATH, MediaStore.Audio.Media.IS_PENDING)
-        val cursor = context.contentResolver.query(MediaStore.setIncludePending(uri), columns, null, null, null)
+        val cursor = context.contentResolver.query(MediaStore.setIncludePending(uri), columns, null, null, null, signal)
             ?: throw IOException()
         return cursor.use {
             if (!it.moveToFirst()) {
@@ -53,16 +54,17 @@ object SharedMusicDownload {
     }
 
     /** Playback and writes may use only owned rows still in Videre's music directory. */
-    fun pending(context: Context, uri: Uri): Boolean? = when (row(context, uri)) {
+    @JvmOverloads
+    fun pending(context: Context, uri: Uri, signal: CancellationSignal? = null): Boolean? = when (row(context, uri, signal)) {
         Row.MISSING -> null
         Row.MOVED -> throw SecurityException()
         Row.PENDING -> true
         Row.PUBLISHED -> false
     }
 
-    fun exportExists(context: Context, uri: Uri): Boolean = when (row(context, uri)) {
+    fun exportExists(context: Context, uri: Uri, provisional: Boolean = false): Boolean = when (row(context, uri)) {
         Row.MISSING, Row.MOVED -> false
-        Row.PENDING -> throw IOException()
+        Row.PENDING -> if (provisional) false else throw IOException()
         Row.PUBLISHED -> true
     }
 
@@ -89,18 +91,17 @@ object SharedMusicDownload {
     }
 
     /** Moving a song releases it from Downloads. Keep the location check atomic with deletion. */
-    fun deleteAtDestination(context: Context, uri: Uri) {
-        when (row(context, uri)) {
-            Row.MISSING, Row.MOVED -> return
-            else -> {
-                val selection = "${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?"
-                if (context.contentResolver.delete(uri, selection, arrayOf(context.packageName, DIRECTORY)) == 1) return
-            }
+    fun deleteAtDestination(context: Context, uri: Uri, pendingOnly: Boolean = false) {
+        fun removable() = when (row(context, uri)) {
+            Row.MISSING, Row.MOVED -> false
+            Row.PENDING -> true
+            Row.PUBLISHED -> !pendingOnly
         }
-        // A file manager can move or delete the row between the metadata query and the delete.
-        when (row(context, uri)) {
-            Row.MISSING, Row.MOVED -> return
-            else -> throw IOException()
-        }
+        if (!removable()) return
+        // Publication may have finished just before the app lost its receipt.
+        val selection = "${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?" +
+            if (pendingOnly) " AND ${MediaStore.MediaColumns.IS_PENDING} = 1" else ""
+        if (context.contentResolver.delete(uri, selection, arrayOf(context.packageName, DIRECTORY)) != 1 &&
+            removable()) throw IOException()
     }
 }

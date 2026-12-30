@@ -8,15 +8,27 @@ import 'package:just_audio_platform_interface/just_audio_platform_interface.dart
 
 class _AudioPlatform extends JustAudioPlatform {
   PlatformException? loadError;
+  PlatformException? initializationError;
   _Player? player;
   int initializations = 0;
+  bool warmMusicDecoders = false;
+  Map<dynamic, dynamic>? musicOptions;
+  final disposed = <String>[];
+  final initializing = Completer<_Player>();
+  Completer<void>? holdInitialization;
   List<AudioEffectMessage> initialEffects = [];
 
   @override
   Future<AudioPlayerPlatform> init(InitRequest request) async {
     initializations++;
+    warmMusicDecoders = request.toMap()['warmMusicDecoders'] == true;
+    musicOptions = request.toMap()['androidMusicPlayerOptions'] as Map?;
     initialEffects = request.androidAudioEffects;
-    return player = _Player(request.id, loadError);
+    if (initializationError case final error?) throw error;
+    final native = player = _Player(request.id, loadError);
+    if (!initializing.isCompleted) initializing.complete(native);
+    await holdInitialization?.future;
+    return native;
   }
 
   @override
@@ -27,6 +39,7 @@ class _AudioPlatform extends JustAudioPlatform {
   @override
   Future<DisposePlayerResponse> disposePlayer(
       DisposePlayerRequest request) async {
+    disposed.add(request.id);
     await player?.events.close();
     return DisposePlayerResponse();
   }
@@ -34,6 +47,11 @@ class _AudioPlatform extends JustAudioPlatform {
 
 class _Player extends AudioPlayerPlatform {
   final PlatformException? loadError;
+  final completion = Completer<PlayResponse>();
+  int plays = 0;
+  int pauses = 0;
+  int? loadRevision;
+  final settings = <Object>[];
   PlatformException? seekError;
   Map<dynamic, dynamic>? loadPayload;
   final events = StreamController<PlaybackEventMessage>.broadcast();
@@ -66,9 +84,22 @@ class _Player extends AudioPlayerPlatform {
   @override
   Future<LoadResponse> load(LoadRequest request) async {
     loadPayload = request.audioSourceMessage.toMap();
+    loadRevision = request.toMap()['videreLoadRevision'] as int?;
     if (loadError != null) throw loadError!;
     events.add(event());
     return LoadResponse(duration: const Duration(seconds: 30));
+  }
+
+  @override
+  Future<PlayResponse> play(PlayRequest request) {
+    plays++;
+    return completion.future;
+  }
+
+  @override
+  Future<PauseResponse> pause(PauseRequest request) async {
+    pauses++;
+    return PauseResponse();
   }
 
   @override
@@ -78,18 +109,43 @@ class _Player extends AudioPlayerPlatform {
   }
 
   @override
-  Future<SetVolumeResponse> setVolume(SetVolumeRequest request) async =>
-      SetVolumeResponse();
+  Future<SetVolumeResponse> setVolume(SetVolumeRequest request) async {
+    settings.add(('volume', request.volume));
+    return SetVolumeResponse();
+  }
+
   @override
-  Future<SetSpeedResponse> setSpeed(SetSpeedRequest request) async =>
-      SetSpeedResponse();
+  Future<SetSpeedResponse> setSpeed(SetSpeedRequest request) async {
+    settings.add(('speed', request.speed));
+    return SetSpeedResponse();
+  }
+
   @override
-  Future<SetLoopModeResponse> setLoopMode(SetLoopModeRequest request) async =>
-      SetLoopModeResponse();
+  Future<SetPitchResponse> setPitch(SetPitchRequest request) async {
+    settings.add(('pitch', request.pitch));
+    return SetPitchResponse();
+  }
+
+  @override
+  Future<SetSkipSilenceResponse> setSkipSilence(
+      SetSkipSilenceRequest request) async {
+    settings.add(('skipSilence', request.enabled));
+    return SetSkipSilenceResponse();
+  }
+
+  @override
+  Future<SetLoopModeResponse> setLoopMode(SetLoopModeRequest request) async {
+    settings.add(('loop', request.loopMode));
+    return SetLoopModeResponse();
+  }
+
   @override
   Future<SetShuffleModeResponse> setShuffleMode(
-          SetShuffleModeRequest request) async =>
-      SetShuffleModeResponse();
+      SetShuffleModeRequest request) async {
+    settings.add(('shuffle', request.shuffleMode));
+    return SetShuffleModeResponse();
+  }
+
   @override
   Future<SetShuffleOrderResponse> setShuffleOrder(
           SetShuffleOrderRequest request) async =>
@@ -122,13 +178,317 @@ void main() {
     debugDefaultTargetPlatformOverride = originalTargetPlatform;
   });
 
+  Future<void> enableAndroidMusicStartup() async {
+    await player.dispose();
+    player = AudioPlayer(
+      androidMusicStartup: true,
+      handleInterruptions: false,
+      androidApplyAudioAttributes: false,
+      handleAudioSessionActivation: false,
+    );
+  }
+
+  test('bundled Music initialization applies settings and a newer volume',
+      () async {
+    await enableAndroidMusicStartup();
+    await player.setVolume(.8);
+    await player.setSpeed(1.25);
+    await player.setPitch(.9);
+    await player.setSkipSilenceEnabled(true);
+    await player.setLoopMode(LoopMode.one);
+    await player.setShuffleModeEnabled(true);
+    final gate = platform.holdInitialization = Completer<void>();
+    final initialization = player.initializeAndroidPlayer();
+    final native = await platform.initializing.future;
+    expect(platform.musicOptions, {
+      'volume': .8,
+      'speed': 1.25,
+      'pitch': .9,
+      'skipSilence': true,
+      'loopMode': LoopMode.one.index,
+      'shuffleModeEnabled': true,
+    });
+    final mute = player.setVolume(0);
+    gate.complete();
+    expect(await initialization, isTrue);
+    await mute;
+    expect(native.settings, everyElement(('volume', 0.0)));
+    expect(native.settings, isNotEmpty);
+    expect(native.plays, 0);
+    expect(native.loadPayload, isNull);
+
+    await player.setUrl('https://instance.example/selected.webm');
+    expect(platform.initializations, 1);
+    expect(platform.player, same(native));
+    expect(native.loadPayload, isNotNull);
+  });
+
+  for (final action in [
+    'refuse',
+    'error',
+    'pause',
+    'reload',
+    'accept',
+    'lateError'
+  ]) {
+    test('guarded Android Music Play honors the native outcome ($action)',
+        () async {
+      await enableAndroidMusicStartup();
+      await player.setUrl('https://instance.example/selected.webm');
+      final native = platform.player!;
+      final channel =
+          MethodChannel('com.ryanheise.just_audio.methods.${native.id}');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final dispatched = Completer<void>();
+      final response = Completer<bool>();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'playReady');
+        expect(call.arguments, {
+          'videreLoadRevision': native.loadRevision,
+          'preferMusicOffload': true,
+        });
+        dispatched.complete();
+        return response.future;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final failures = <Object>[];
+      final start = player.playReady(
+          canPlay: () => true,
+          onError: failures.add,
+          preferAndroidMusicOffload: true);
+      await dispatched.future;
+      expect(player.playing, isFalse);
+      if (action == 'pause') await player.pause();
+      if (action == 'reload') {
+        await player.setUrl('https://instance.example/replacement.webm');
+      }
+      if (action == 'error') {
+        response.completeError(PlatformException(code: '2004'));
+      } else {
+        response.complete(action != 'refuse');
+      }
+      final accepted = action == 'accept' || action == 'lateError';
+      expect(await start, accepted);
+      expect(player.playing, accepted);
+      expect(native.plays, 0);
+      expect(native.pauses, action == 'pause' || action == 'reload' ? 1 : 0);
+      if (action == 'lateError') {
+        final error = player.errorStream.first;
+        native.events
+            .add(native.event(errorCode: 2004, errorMessage: 'Decode failed'));
+        expect(await error, isA<PlayerException>());
+      }
+      if (action == 'error') {
+        expect(failures.single, isA<PlayerException>());
+      } else {
+        expect(failures, isEmpty);
+      }
+    });
+  }
+
   test('existing exception constructor defaults to an unclassified error', () {
     final error = PlayerException(0, 'Source error', 0);
     expect(error.backendRetryable, isFalse);
     expect(error.mediaOriginBlocked, isFalse);
+    expect(error.mediaAccessRefused, isFalse);
     expect(error.uploadUnavailable, isFalse);
     expect(error.renditionUnplayable, isFalse);
     expect(error.hasInstanceCooldown, isFalse);
+  });
+
+  test('preparing an Android player loads no media and reuses the player',
+      () async {
+    expect(await player.initializeAndroidPlayer(), isTrue);
+    expect(platform.warmMusicDecoders, isTrue);
+    final native = platform.player!;
+    expect(native.settings, [('volume', 1.0)]);
+    expect(platform.initializations, 1);
+    expect(native.loadPayload, isNull);
+    expect(player.processingState, ProcessingState.idle);
+    expect(player.playing, isFalse);
+
+    await player.setUrl('https://instance.example/audio.webm');
+    expect(platform.initializations, 1);
+    expect(platform.player, same(native));
+    expect(native.loadPayload, isNotNull);
+  });
+
+  test('empty Android setup applies every non-default playback setting',
+      () async {
+    await player.setVolume(0.7);
+    await player.setSpeed(1.25);
+    await player.setPitch(0.85);
+    await player.setSkipSilenceEnabled(true);
+    await player.setLoopMode(LoopMode.one);
+    await player.setShuffleModeEnabled(true);
+    expect(await player.initializeAndroidPlayer(), isTrue);
+    expect(platform.player!.settings, [
+      ('volume', 0.7),
+      ('speed', 1.25),
+      ('pitch', 0.85),
+      ('skipSilence', true),
+      ('loop', LoopModeMessage.one),
+      ('shuffle', ShuffleModeMessage.all),
+    ]);
+    expect(platform.player!.plays, 0);
+    expect(platform.player!.loadPayload, isNull);
+  });
+
+  test(
+      'ready Play dispatches before completion and forwards late native errors',
+      () async {
+    await player.setUrl('https://instance.example/audio.webm');
+    final native = platform.player!;
+    final failure = Completer<Object>();
+    expect(
+        await player.playReady(canPlay: () => true, onError: failure.complete),
+        isTrue);
+    expect(native.plays, 1);
+    expect(player.playing, isTrue);
+    expect(native.completion.isCompleted, isFalse);
+    native.completion.completeError(PlatformException(code: '2004'));
+    expect(await failure.future, isA<PlayerException>());
+  });
+
+  for (final action in ['pause', 'supersede', 'reload']) {
+    test('ready Play rechecks admission after focus ($action)', () async {
+      await player.setUrl('https://instance.example/audio.webm');
+      final native = platform.player!;
+      var admitted = true;
+      final errors = <Object>[];
+      final request =
+          player.playReady(canPlay: () => admitted, onError: errors.add);
+      if (action == 'pause') await player.pause();
+      if (action == 'supersede') admitted = false;
+      if (action == 'reload') {
+        await player.setUrl('https://instance.example/next.webm');
+      }
+      expect(await request, isFalse);
+      expect(native.plays, 0);
+      expect(player.playing, isFalse);
+      expect(errors, isEmpty);
+    });
+  }
+
+  test('ordinary Android loads do not request Music codec discovery', () async {
+    await player.setUrl('https://instance.example/audio.webm');
+    expect(platform.warmMusicDecoders, isFalse);
+    expect(platform.player!.settings, [
+      ('volume', 1.0),
+      ('speed', 1.0),
+      ('pitch', 1.0),
+      ('skipSilence', false),
+      ('loop', LoopModeMessage.off),
+      ('shuffle', ShuffleModeMessage.none),
+    ]);
+  });
+
+  test('publishes an album playlist edit only after native acceptance',
+      () async {
+    final first = ProgressiveAudioSource(Uri.file('/music/first.flac'));
+    final second = ProgressiveAudioSource(Uri.file('/music/second.flac'));
+    await player.setAudioSource(first);
+    final native = platform.player!;
+    final channel =
+        MethodChannel('com.ryanheise.just_audio.methods.${native.id}');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    late bool applyEdit;
+    final edits = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      edits.add(call);
+      return applyEdit;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    applyEdit = false;
+    expect(await player.appendAndroidLocalSuccessor(second, nativeRevision: 7),
+        isFalse);
+    expect(player.sequence, [first]);
+    applyEdit = true;
+    expect(await player.appendAndroidLocalSuccessor(second, nativeRevision: 7),
+        isTrue);
+    expect(player.sequence, [first, second]);
+    expect(edits.last.method, 'appendLocalSuccessor');
+    expect(edits.last.arguments['nativeRevision'], 7);
+    expect(edits.last.arguments['source']['uri'], second.uri.toString());
+
+    applyEdit = false;
+    expect(
+        await player.trimAndroidLocalSuccessor(second,
+            nativeRevision: 7, removePrevious: false),
+        isFalse);
+    expect(player.sequence, [first, second]);
+    applyEdit = true;
+    expect(
+        await player.trimAndroidLocalSuccessor(second,
+            nativeRevision: 7, removePrevious: true),
+        isTrue);
+    expect(edits.last.method, 'trimLocalSuccessor');
+    expect(edits.last.arguments['index'], 0);
+    expect(player.sequence, [second]);
+    expect(platform.initializations, 1);
+    expect(platform.player, same(native));
+  });
+
+  test('cache-only album preparation loses authority when the source changes',
+      () async {
+    await player.setUrl('file:///music/first.mp3');
+    final native = platform.player!;
+    final channel =
+        MethodChannel('com.ryanheise.just_audio.methods.${native.id}');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final started = Completer<void>();
+    final acknowledge = Completer<bool>();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'prepareCachedAlbumSuccessor');
+      expect(call.arguments['nativeRevision'], 7);
+      started.complete();
+      return acknowledge.future;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final cacheUri = Uri.parse('videre-cache://music/prepared');
+    expect(
+        await player.prepareAndroidCachedAlbumSuccessor(
+            ProgressiveAudioSource(cacheUri),
+            nativeRevision: 7),
+        isFalse);
+    final prepared = player.prepareAndroidCachedAlbumSuccessor(
+        ProgressiveAudioSource(cacheUri, playbackCache: {
+          'cachedMusic': {'rendition': 'prepared'},
+        }),
+        nativeRevision: 7);
+    await started.future;
+    await player.setUrl('file:///music/different.mp3');
+    acknowledge.complete(true);
+    expect(await prepared, isFalse);
+    expect(player.sequence.length, 1);
+  });
+
+  test('disposing before initialization finishes releases the empty player',
+      () async {
+    final gate = platform.holdInitialization = Completer<void>();
+    final warming = player
+        .initializeAndroidPlayer()
+        .onError<PlayerInterruptedException>((_, __) => false);
+    final native = await platform.initializing.future;
+    final disposing = player.dispose();
+    gate.complete();
+    await warming;
+    await disposing;
+    expect(native.loadPayload, isNull);
+    expect(platform.disposed, [native.id]);
+  });
+
+  test('failed Android initialization can still release Dart resources',
+      () async {
+    final failure = PlatformException(code: 'initialization_failure');
+    platform.initializationError = failure;
+    await expectLater(player.initializeAndroidPlayer(), throwsA(same(failure)));
+    await player.dispose();
+    expect(await player.processingStateStream.last, ProcessingState.idle);
   });
 
   test('a failed seek carries the native source error to the waiting caller',
@@ -150,6 +510,7 @@ void main() {
   });
 
   for (final classification in [
+    'mediaAccessRefused',
     'uploadUnavailable',
     'hasInstanceCooldown',
     'renditionUnplayable',
@@ -161,6 +522,9 @@ void main() {
       platform.loadError = PlatformException(
           code: '0', message: 'Source error', details: details);
       final matcher = isA<PlayerException>()
+          .having((e) => e.backendRetryable, 'backendRetryable', isFalse)
+          .having((e) => e.mediaAccessRefused, 'mediaAccessRefused',
+              classification == 'mediaAccessRefused')
           .having((e) => e.uploadUnavailable, 'uploadUnavailable',
               classification == 'uploadUnavailable')
           .having((e) => e.renditionUnplayable, 'renditionUnplayable',
@@ -183,6 +547,8 @@ void main() {
       native.events
           .add(native.event(errorCode: 0, errorMessage: 'Source error'));
       final error = await result;
+      expect(error.backendRetryable, isFalse);
+      expect(error.mediaAccessRefused, classification == 'mediaAccessRefused');
       expect(error.uploadUnavailable, classification == 'uploadUnavailable');
       expect(
           error.renditionUnplayable, classification == 'renditionUnplayable');
@@ -193,9 +559,76 @@ void main() {
       platform.player!.events.add(
           platform.player!.event(errorCode: 0, errorMessage: 'Source error'));
       final unrelated = await next;
+      expect(unrelated.mediaAccessRefused, isFalse);
       expect(unrelated.uploadUnavailable, isFalse);
       expect(unrelated.renditionUnplayable, isFalse);
       expect(unrelated.hasInstanceCooldown, isFalse);
+    });
+  }
+
+  for (final (status, expected) in [
+    (502, 502),
+    (503, 503),
+    (504, 504),
+    (403, null),
+    ('502', null),
+    (null, null)
+  ]) {
+    final label = 'DASH gateway status $status (${status.runtimeType})';
+    final uri = Uri.parse('https://instance.example/media.mpd');
+    final error = PlatformException(
+        code: '0',
+        message: 'Source error',
+        details: {'index': 0, 'manifestHttpStatus': status});
+    test('$label on load', () async {
+      platform.loadError = error;
+      await expectLater(
+          player.setAudioSource(AudioSource.uri(uri)),
+          throwsA(isA<PlayerException>().having(
+              (e) => e.manifestHttpStatus, 'manifest status', expected)));
+    });
+    test('$label follows only its source', () async {
+      await player.setAudioSource(AudioSource.uri(uri));
+      final reported = player.errorStream.first;
+      platform.player!.events.addError(error);
+      platform.player!.events.add(
+          platform.player!.event(errorCode: 0, errorMessage: 'Source error'));
+      expect((await reported).manifestHttpStatus, expected);
+      await player.setAudioSource(AudioSource.uri(uri.resolve('other.mpd')));
+      final unrelated = player.errorStream.first;
+      platform.player!.events.add(
+          platform.player!.event(errorCode: 0, errorMessage: 'Source error'));
+      expect((await unrelated).manifestHttpStatus, isNull);
+    });
+  }
+
+  for (final failure in AndroidMediaFailure.values) {
+    final platformError = PlatformException(
+        code: '0',
+        message: 'Source error',
+        details: {'index': 0, 'androidMediaFailure': failure.name});
+    test('load classifies ${failure.name} and keeps the legacy player code',
+        () async {
+      final source =
+          AudioSource.uri(Uri.parse('https://instance.example/videoplayback'));
+      platform.loadError = platformError;
+      await expectLater(
+          player.setAudioSource(source),
+          throwsA(isA<PlayerException>()
+              .having((error) => error.code, 'legacy code', 0)
+              .having((error) => error.androidMediaFailure, 'media failure',
+                  failure)));
+    });
+    test('runtime reports ${failure.name} for the matched native error',
+        () async {
+      final source =
+          AudioSource.uri(Uri.parse('https://instance.example/videoplayback'));
+      await player.setAudioSource(source);
+      final reported = player.errorStream.first;
+      platform.player!.events.addError(platformError);
+      platform.player!.events.add(
+          platform.player!.event(errorCode: 0, errorMessage: 'Source error'));
+      expect((await reported).androidMediaFailure, failure);
     });
   }
 
@@ -235,6 +668,79 @@ void main() {
     });
   }
 
+  test('extensionless Watch manifests keep the source kind and signed query',
+      () async {
+    const url = 'https://instance.example/manifest?check=%2f%41';
+    const inline = '<MPD type="static"/>';
+    const companions = {
+      'origin': 'https://instance.example',
+      'origins': ['https://media.example'],
+    };
+    final dash = DashAudioSource.network(url,
+        inlineDashManifest: inline,
+        preferredAudioLanguage: 'en',
+        preferredAudioLabel: 'Original',
+        preferredAudioAdaptationSetId: '33',
+        mediaCompanions: companions);
+    await player.setAudioSource(dash);
+    Map<dynamic, dynamic> sentSource() =>
+        (platform.player!.loadPayload!['children'] as List).single as Map;
+    expect(dash.sourceUrl, url);
+    expect(sentSource()['type'], 'dash');
+    expect(sentSource()['uri'], url);
+    expect(sentSource()['inlineDashManifest'], inline);
+    expect(sentSource()['preferredAudioLanguage'], 'en');
+    expect(sentSource()['preferredAudioLabel'], 'Original');
+    expect(sentSource()['preferredAudioAdaptationSetId'], '33');
+    expect(sentSource()['mediaCompanions'], companions);
+
+    final hls = HlsAudioSource.network(url,
+        preferredAudioLanguage: 'es', preferredAudioLabel: 'Spanish');
+    await player.setAudioSource(hls);
+    expect(hls.sourceUrl, url);
+    expect(sentSource()['type'], 'hls');
+    expect(sentSource()['uri'], url);
+    expect(sentSource()['preferredAudioLanguage'], 'es');
+    expect(sentSource()['preferredAudioLabel'], 'Spanish');
+    expect(sentSource().containsKey('preferredAudioAdaptationSetId'), isFalse);
+    expect(sentSource().containsKey('inlineDashManifest'), isFalse);
+    expect(sentSource().containsKey('mediaCompanions'), isFalse);
+  });
+
+  test('native DASH selection is scoped to the active source', () async {
+    expect(await player.getSelectedAudioAdaptationSetId(), isNull);
+    await player.setAudioSource(
+        DashAudioSource.network('https://instance.example/first.mpd'));
+    final channel = MethodChannel(
+        'com.ryanheise.just_audio.methods.${platform.player!.id}');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final pending = Completer<String?>();
+    final called = Completer<void>();
+    var hold = false;
+    String? activeId;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'getSelectedAudioAdaptationSetId');
+      if (hold) {
+        called.complete();
+        return await pending.future;
+      }
+      return activeId;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    expect(await player.getSelectedAudioAdaptationSetId(), isNull);
+    activeId = '33';
+    expect(await player.getSelectedAudioAdaptationSetId(), '33');
+    hold = true;
+    final selected = player.getSelectedAudioAdaptationSetId();
+    await called.future;
+    await player.setAudioSource(
+        DashAudioSource.network('https://instance.example/next.mpd'));
+    pending.complete('33');
+    expect(await selected, isNull);
+  });
+
   test('publisher podcast never inherits the previous media companion policy',
       () async {
     await player.setAudioSource(AudioSource.uri(
@@ -272,7 +778,11 @@ void main() {
       platform.loadError = PlatformException(
         code: '0',
         message: 'Source error',
-        details: {'index': 0, 'backendRetryable': detail},
+        details: {
+          'index': 0,
+          'backendRetryable': detail,
+          'networkTransportFailure': detail
+        },
       );
       await expectLater(
         player.setAudioSource(AudioSource.uri(
@@ -282,7 +792,9 @@ void main() {
             .having((error) => error.code, 'code', 0)
             .having((error) => error.index, 'index', 0)
             .having((error) => error.backendRetryable, 'backendRetryable',
-                detail == true)),
+                detail == true)
+            .having((error) => error.networkTransportFailure,
+                'networkTransportFailure', detail == true)),
       );
     });
   }
@@ -300,10 +812,16 @@ void main() {
     native.events.addError(PlatformException(
       code: '0',
       message: 'Source error',
-      details: {'index': 0, 'backendRetryable': true},
+      details: {
+        'index': 0,
+        'backendRetryable': true,
+        'networkTransportFailure': true
+      },
     ));
     native.events.add(native.event(errorCode: 0, errorMessage: 'Source error'));
-    expect((await retryable).backendRetryable, isTrue);
+    final interrupted = await retryable;
+    expect(interrupted.backendRetryable, isTrue);
+    expect(interrupted.networkTransportFailure, isTrue);
     await Future<void>.delayed(Duration.zero);
     expect(errors, hasLength(1));
 
@@ -314,7 +832,9 @@ void main() {
     final unknown = player.errorStream.first;
     recovered.events
         .add(recovered.event(errorCode: 0, errorMessage: 'Source error'));
-    expect((await unknown).backendRetryable, isFalse);
+    final unrelated = await unknown;
+    expect(unrelated.backendRetryable, isFalse);
+    expect(unrelated.networkTransportFailure, isFalse);
     expect(errors, hasLength(2));
     await subscription.cancel();
   });

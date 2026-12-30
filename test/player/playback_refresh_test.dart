@@ -9,9 +9,12 @@ import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/media_handler.dart';
 import 'package:clipious/music/services/android_music_output.dart';
 import 'package:clipious/network/network_proxy.dart';
+import 'package:clipious/network/connectivity.dart';
+import 'package:clipious/network/playback_network_handoff.dart';
 import 'package:clipious/player/audio_playback_sources.dart';
 import 'package:clipious/player/models/media_command.dart';
 import 'package:clipious/player/models/media_event.dart';
+import 'package:clipious/player/models/music_startup_budget.dart';
 import 'package:clipious/player/models/playback_instance_fallback.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/playlists/models/playlist.dart';
@@ -27,6 +30,8 @@ import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/watch_video_selection.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -45,6 +50,8 @@ class _RecoveryPlayer extends PlayerCubit {
 
   @override
   Future<void> onReady() async {}
+
+  Future<void> start() => super.onReady();
 
   @override
   void mapMediaEventToMediaHandler(MediaEvent event) {}
@@ -165,6 +172,168 @@ void main() {
   Future<Video?> refresh(Video video, {bool Function()? current}) =>
       player.refreshCurrentPlayback(video, isCurrent: current ?? () => true);
 
+  test('Watch refresh installs updated chapters and retains them on omission',
+      () async {
+    respond = (request) async => _response(request, 200, metadata: {
+          'chapters': [
+            {'title': 'Scene', 'startTimeSeconds': 30},
+          ],
+        });
+    final fresh =
+        await api.refreshPlaybackVideo(original, isCurrent: () => true);
+    expect(requests.single.url.queryParameters['fields']!.split(','),
+        contains('chapters'));
+    expect(fresh.chapters.single.title, 'Scene');
+    expect(
+        original.withPlaybackSourceFrom(fresh).chapters.single.title, 'Scene');
+    respond = (request) async => _response(request, 200);
+    final next = await api.refreshPlaybackVideo(fresh, isCurrent: () => true);
+    expect(next.chapters.single.title, 'Scene');
+    expect(
+        next.withPlaybackSourceFrom(original).chapters.single.title, 'Scene');
+    respond = (request) async => _response(request, 200, metadata: {
+          'chapters': [
+            {'title': 'After the credits', 'startTimeSeconds': 121},
+          ],
+        });
+    final unusable =
+        await api.refreshPlaybackVideo(original, isCurrent: () => true);
+    expect(
+        next.withPlaybackSourceFrom(unusable).chapters.single.title, 'Scene');
+    final repaired =
+        await api.refreshPlaybackVideo(next, isCurrent: () => true);
+    expect(repaired.chapters.single.title, 'Scene');
+  });
+
+  NetworkRouteSnapshot networkRoute(int revision, String? route,
+          {bool ready = true}) =>
+      NetworkRouteSnapshot(
+          routeId: route,
+          online: route != null,
+          ready: ready,
+          blocked: false,
+          transports: route == null ? {} : {route},
+          revision: revision);
+
+  for (final transport in ['wifi', 'cellular']) {
+    test(
+        'metadata interrupted by a handoff to $transport refreshes the same route',
+        () async {
+      final previousRoute = transport == 'wifi' ? 'cellular' : 'wifi';
+      final changes =
+          StreamController<NetworkRouteSnapshot>.broadcast(sync: true);
+      final handoff = PlaybackNetworkHandoff(
+          changes: changes.stream,
+          readRoute: () async => networkRoute(1, previousRoute),
+          evidenceWait: const Duration(milliseconds: 15),
+          settleWindow: const Duration(milliseconds: 60),
+          settleDuration: Duration.zero);
+      addTearDown(() async {
+        handoff.dispose();
+        await changes.close();
+      });
+      const occurrence = 'metadata';
+      handoff.begin(occurrence);
+      await Future<void>.delayed(Duration.zero);
+      respond = (request) async {
+        if (requests.length == 1) {
+          changes.add(networkRoute(2, transport));
+          throw const SocketException('connection changed',
+              osError: OSError('connection reset', 54));
+        }
+        return _response(request, 200, metadata: {'title': 'Fresh metadata'});
+      };
+
+      final loaded = await PlaybackNetworkMetadataScope(
+              handoff, occurrence, () => true)
+          .run(() => api.getVideo(_id,
+              loadObserver:
+                  VideoLoadObserver(isCurrent: () => true, onRetry: () {})));
+      expect(loaded.title, 'Fresh metadata');
+      expect(requests, hasLength(2));
+      expect(requests.map((r) => r.url.origin),
+          everyElement('https://instance.example'));
+      expect(requests.map((r) => r.headers['X-Fixture']),
+          everyElement('private-route'));
+    });
+  }
+
+  test(
+      'offline metadata reports phone connectivity without retrying an instance',
+      () async {
+    final changes =
+        StreamController<NetworkRouteSnapshot>.broadcast(sync: true);
+    final handoff = PlaybackNetworkHandoff(
+        changes: changes.stream,
+        readRoute: () async => networkRoute(1, 'wifi'),
+        evidenceWait: const Duration(milliseconds: 15),
+        settleWindow: const Duration(milliseconds: 25),
+        settleDuration: Duration.zero);
+    addTearDown(() async {
+      handoff.dispose();
+      await changes.close();
+    });
+    handoff.begin('offline');
+    await Future<void>.delayed(Duration.zero);
+    respond = (_) async {
+      changes.add(networkRoute(2, null, ready: false));
+      throw const SocketException('connection changed',
+          osError: OSError('connection reset', 54));
+    };
+    await expectLater(
+        PlaybackNetworkMetadataScope(handoff, 'offline', () => true).run(() =>
+            api.getVideo(_id,
+                loadObserver:
+                    VideoLoadObserver(isCurrent: () => true, onRetry: () {}))),
+        throwsA(isA<PlaybackNetworkOffline>()));
+    expect(requests, hasLength(1));
+  });
+
+  test('an explicit rate limit remains an HTTP failure during a route change',
+      () async {
+    final changes =
+        StreamController<NetworkRouteSnapshot>.broadcast(sync: true);
+    final handoff = PlaybackNetworkHandoff(
+        changes: changes.stream,
+        readRoute: () async => networkRoute(1, 'wifi'),
+        settleDuration: Duration.zero);
+    addTearDown(() async {
+      handoff.dispose();
+      await changes.close();
+    });
+    handoff.begin('rate');
+    await Future<void>.delayed(Duration.zero);
+    respond = (request) async {
+      changes.add(networkRoute(2, 'cellular'));
+      return _response(request, 429, headers: {'retry-after': '60'});
+    };
+    await expectLater(
+        PlaybackNetworkMetadataScope(handoff, 'rate', () => true).run(() =>
+            api.getVideo(_id,
+                loadObserver:
+                    VideoLoadObserver(isCurrent: () => true, onRetry: () {}))),
+        throwsA(isA<InvidiousServiceError>()
+            .having((error) => error.statusCode, 'status', 429)));
+    expect(requests, hasLength(1));
+  });
+
+  test(
+      'network handoff metadata refresh keeps current occurrence and ordinary recovery allowance',
+      () async {
+    final route = original.playbackConnection;
+    final loaded = await player.refreshNetworkHandoffPlayback(original,
+        isCurrent: () => true);
+    expect(loaded.playbackConnection, same(route));
+    expect(loaded.queueEntryId, original.queueEntryId);
+    expect(loaded.playbackSourceId, isNot(same(original.playbackSourceId)));
+    expect(player.state.position, const Duration(seconds: 42));
+    expect(player.state.isPlaying, isTrue);
+    expect(requests, hasLength(1));
+    expect(delays, isEmpty);
+    expect(await refresh(loaded), isNotNull);
+    expect(delays, [const Duration(seconds: 1)]);
+  });
+
   for (final mode in [
     'public control',
     'restricted',
@@ -260,6 +429,57 @@ void main() {
     player.setEvent(
         const MediaEvent(state: MediaState.playing, type: MediaEventType.play));
   }
+
+  test('Android only monitors wired routes while autoplay is enabled',
+      () async {
+    const channel = MethodChannel('videre/music_output');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final target = debugDefaultTargetPlatformOverride;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = target);
+
+    Future<void> setAutoplay(bool enabled) async {
+      await settings.setMusicWiredHeadsetAutoplay(enabled);
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    final observer = _RecoveryPlayer(PlayerState.init(null), settings, wait);
+    try {
+      await observer.start();
+      expect(calls, isEmpty);
+      await setAutoplay(true);
+      expect(calls, ['listen']);
+      final bluetooth = androidMusicBluetoothOutputs.listen((_) {});
+      addTearDown(bluetooth.cancel);
+      final song = original.copyWith(
+          musicMetadata: const MusicMetadata(title: 'Song', artist: 'Artist'));
+      observer.seed(player.state
+          .copyWith(videos: [song], currentlyPlaying: song, isAudio: true));
+      observer.handleBecomingNoisy();
+      observer.onWiredHeadsetRemoved();
+      expect(observer.requestedPlaying, isFalse);
+      await setAutoplay(false);
+      expect(calls, ['listen']);
+      await bluetooth.cancel();
+      await Future<void>.delayed(Duration.zero);
+      expect(calls, ['listen', 'cancel']);
+      await setAutoplay(true);
+      expect(calls, ['listen', 'cancel', 'listen']);
+      observer.onWiredHeadsetInserted();
+      expect(observer.requestedPlaying, isFalse,
+          reason: 'Re-enabling autoplay must not revive a previous unplug.');
+    } finally {
+      await observer.close();
+    }
+    expect(calls, ['listen', 'cancel', 'listen', 'cancel']);
+  });
 
   for (final removalFirst in [false, true]) {
     test(
@@ -515,6 +735,17 @@ void main() {
         await api.refreshPlaybackVideo(original, isCurrent: () => true);
     expect(refreshed.canRoutePublicly, isFalse);
     expect(refreshed.isListed, original.isListed);
+  });
+
+  test('a stalled music opening gets only one same-route refresh', () async {
+    final startup = MusicStartupBudget();
+    expect(startup.retryStalledOpening(refresh: true), isTrue);
+    respond = (request) async => _response(request, 503);
+    await expectLater(startup.run(() => refresh(original)),
+        throwsA(isA<InvidiousServiceError>()));
+    expect(requests, hasLength(1));
+    expect(delays, [const Duration(seconds: 1)]);
+    expect(player.state.recoveringPlayback, isFalse);
   });
 
   test('transient metadata consumes the second reservation without inner retry',
@@ -976,12 +1207,15 @@ void main() {
         if (command == 'already paused') await handler.pause();
         lowerVolumeToZero();
         if (command == 'pause again') await handler.pause();
-        if (command == 'stop') await handler.stop();
-
-        final pause = player.state.mediaCommand;
-        expect(pause!.type, MediaCommandType.pause);
+        expect(player.state.mediaCommand!.type, MediaCommandType.pause);
+        if (command == 'stop') {
+          await handler.stop();
+          expect(player.state.hasVideo, isFalse);
+          expect(player.state.mediaCommand, isNull);
+        }
+        final commandBeforeRise = player.state.mediaCommand;
         player.handleMediaVolumeChange(0.5);
-        expect(player.state.mediaCommand, same(pause));
+        expect(player.state.mediaCommand, same(commandBeforeRise));
         expect(player.intendsPlayback, isFalse);
       });
     }

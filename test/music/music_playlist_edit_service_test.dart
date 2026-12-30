@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:clipious/globals.dart';
+import 'package:clipious/music/models/music_artist.dart';
 import 'package:clipious/music/models/music_recording_replacement.dart';
 import 'package:clipious/playlists/models/playlist.dart';
 import 'package:clipious/playlists/models/playlist_reference.dart';
@@ -50,6 +51,82 @@ void main() {
 
   List<String> ids(Playlist playlist) =>
       [for (final video in playlist.videos) video.indexId!];
+
+  test(
+      'Listen updates only the playing occurrence of a repeated ordinary video',
+      () async {
+    final entry = repeated.copyWith(musicMetadata: null);
+    final playlist = initial.copyWith(videoCount: 2, videos: [entry, entry]);
+    await db.saveSetting(
+        SettingsValue(localPlaylistsSetting, jsonEncode([playlist.toJson()])));
+    final original = read();
+    final match =
+        MusicRecordingReplacement(repeated, other.copyWith(isListed: true));
+    expect(
+        await api.replaceLocalMusicRecording(match,
+            database: db,
+            playingPlaylist: reference,
+            playingEntry: original.videos.last,
+            isCurrent: () => true),
+        isTrue);
+    final reopened = read(Service());
+    expect(ids(reopened), ids(original));
+    expect(reopened.videos.first.musicMetadata, isNull);
+    expect(
+        reopened.videos.first.queueEntryId, original.videos.first.queueEntryId);
+    expect(reopened.videos.last.videoId, other.videoId);
+    expect(reopened.videos.last.queueEntryId,
+        playlistSourceEntryId(reopened.videos.last));
+  });
+
+  test('a selected upload leaves conflicting playlist performers untouched',
+      () async {
+    const a = 'UC1111111111111111111111';
+    const b = 'UC2222222222222222222222';
+    Video credited(String id, {bool inferred = false}) => repeated.copyWith(
+          isListed: true,
+          lengthSeconds: 200,
+          musicMetadata: MusicMetadata(
+              title: 'Same song',
+              artist: 'Artist',
+              artistCredits: [
+                MusicArtistCredit(
+                    name: 'Artist', id: id, inferredFromUploader: inferred)
+              ]),
+        );
+    final playing = initial.copyWith(videoCount: 1, videos: [credited(a)]);
+    final secondary = initial.copyWith(playlistId: 'local:secondary', videos: [
+      credited(b),
+      credited(a),
+      credited(b, inferred: true),
+      repeated,
+    ]);
+    await db.saveSetting(SettingsValue(localPlaylistsSetting,
+        jsonEncode([playing.toJson(), secondary.toJson()])));
+    final original = read().videos.single;
+    final upload = original.copyWith(videoId: other.videoId);
+    final match =
+        MusicRecordingReplacement(original, upload, userSelected: true);
+    expect(
+        await api.replaceLocalMusicRecording(match,
+            database: db,
+            playingPlaylist: reference,
+            playingEntry: original,
+            isCurrent: () => true),
+        isTrue);
+
+    final reopened = Service();
+    expect(read(reopened).videos.single.videoId, upload.videoId);
+    final rows = reopened
+        .getLocalPlaylists()
+        .singleWhere((playlist) => playlist.playlistId == secondary.playlistId)
+        .videos;
+    expect(rows.first.musicMetadata!.artistCredits.single.id, b);
+    expect(rows.map((row) => row.videoId),
+        [original.videoId, upload.videoId, upload.videoId, upload.videoId]);
+    expect(rows.first.musicMetadata!.versionOrigin, isNull);
+    expect(rows[1].musicMetadata!.versionOrigin!.manual, isTrue);
+  });
 
   test('durable Music match preserves duplicate slots and locked playlists',
       () async {
@@ -185,6 +262,8 @@ void main() {
     expect(restored.videoCount, original.videoCount);
     expect(ids(restored), order);
     expect(jsonEncode(restored.videos), jsonEncode(original.videos));
+    expect(restored.videos.map((video) => video.queueEntryId),
+        original.videos.map((video) => video.queueEntryId));
     expect(
       await api.undoLocalPlaylistSongRemoval(undo, isCurrent: () => true),
       isFalse,
@@ -321,6 +400,8 @@ void main() {
     final reopened = read(Service());
     expect(ids(reopened), moved);
     expect(reopened.videoCount, original.videoCount);
+    expect(reopened.videos[1].musicMetadata?.versionOrigin?.manual, isTrue);
+    expect(reopened.videos[3].musicMetadata?.versionOrigin, isNull);
     expect(jsonEncode(reopened.videos[0]), jsonEncode(original.videos[0]));
     expect(jsonEncode(reopened.videos[2]), jsonEncode(original.videos[1]));
     expect(jsonEncode(reopened.videos[3]), jsonEncode(original.videos[2]));

@@ -6,7 +6,9 @@ import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/network/content_link.dart';
+import 'package:clipious/recommendations/recommendation_service.dart';
 import 'package:clipious/router.dart';
+import 'package:clipious/search/models/db/search_history_item.dart';
 import 'package:clipious/search/models/search_date.dart';
 import 'package:clipious/search/models/search_duration.dart';
 import 'package:clipious/search/models/search_results.dart';
@@ -22,6 +24,8 @@ import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 
 import '../test_app_cubit.dart';
 import '../test_settings_cubit.dart';
@@ -43,6 +47,7 @@ class _PasteTrackingApp extends TestAppCubit {
 
 class _SuggestionsService extends Service {
   final requests = <({String query, Completer<SearchSuggestion> response})>[];
+  final searches = <(String, SearchType?)>[];
 
   @override
   Future<SearchSuggestion> getSearchSuggestion(String query) {
@@ -59,14 +64,16 @@ class _SuggestionsService extends Service {
 
   @override
   Future<SearchResults> search(String query,
-          {SearchType? type,
-          int? page,
-          SearchSortBy? sortBy,
-          SearchDate date = SearchDate.any,
-          SearchDuration duration = SearchDuration.any,
-          Server? serverOverride,
-          bool enrichResults = true}) async =>
-      SearchResults();
+      {SearchType? type,
+      int? page,
+      SearchSortBy? sortBy,
+      SearchDate date = SearchDate.any,
+      SearchDuration duration = SearchDuration.any,
+      Server? serverOverride,
+      bool enrichResults = true}) async {
+    searches.add((query, type));
+    return SearchResults();
+  }
 }
 
 void main() {
@@ -88,6 +95,7 @@ void main() {
     if (!search.isClosed) await search.close();
     await settings.close();
     await app.close();
+    RecommendationService.forgetProfile(db, db.profileId);
     await db.close();
   });
 
@@ -131,6 +139,42 @@ void main() {
     expect(recentOrMatchingSearches(history, ' HORSE '),
         ['Horse care', 'horses', 'wild horses', 'A horse']);
     expect(recentOrMatchingSearches(history, ' '), history);
+  });
+
+  testWidgets('voice draft corrections stay local until submit, clear or Back',
+      (tester) async {
+    await tester.runAsync(() => search.search('cats'));
+    final field = search.state.queryController;
+    field.text = 'typed';
+    search.fillVoiceDraft('river trail');
+    expect(search.state.showResults, isFalse);
+    field.text = 'river trails';
+    await tester.pump(const Duration(seconds: 1));
+    expect(suggestions.requests, isEmpty);
+    expect(search.state.searchHistory, ['cats']);
+    expect(search.restoreResults(), isTrue);
+    expect(field.text, 'cats');
+    field.text = 'dogs';
+    await tester.pump(const Duration(seconds: 1));
+    expect(suggestions.requests.single.query, 'dogs');
+    search.fillVoiceDraft('new river');
+    suggestions.complete(0);
+    await tester.pump();
+    expect(search.state.suggestions, isEmpty);
+    search.searchCleared();
+    field.text = 'owls';
+    await tester.pump(const Duration(seconds: 1));
+    expect(suggestions.requests.last.query, 'owls');
+    suggestions.complete(1);
+    await tester.pump();
+    search.fillVoiceDraft('morning');
+    await tester.runAsync(() => search.search(field.text));
+    expect(search.submittedQuery, 'morning');
+    field.text = 'evening';
+    await tester.pump(const Duration(seconds: 1));
+    expect(suggestions.requests.last.query, 'evening');
+    suggestions.complete(2);
+    await tester.pump();
   });
 
   testWidgets('moving the caret keeps submitted results visible',
@@ -191,6 +235,86 @@ void main() {
     expect(search.state.showResults, isTrue);
   });
 
+  testWidgets('Distraction Free cancels suggestions before the debounce fires',
+      (tester) async {
+    search.state.queryController.text = 'dogs';
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.runAsync(() => settings.setDistractionFreeMode(true));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(suggestions.requests, isEmpty);
+  });
+
+  testWidgets('a suggestion started before Distraction Free stays retired',
+      (tester) async {
+    search.state.queryController.text = 'dogs';
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(suggestions.requests, hasLength(1));
+    await tester.runAsync(() => settings.setDistractionFreeMode(true));
+    await tester.pump();
+    await tester.runAsync(() => settings.setDistractionFreeMode(false));
+    await tester.pump();
+    suggestions.complete(0);
+    await tester.pump();
+    expect(search.state.suggestions, isEmpty);
+    expect(suggestions.requests, hasLength(1));
+    search.state.queryController.text = 'birds';
+    await tester.pump(const Duration(milliseconds: 500));
+    suggestions.complete(1);
+    await tester.pump();
+    expect(search.state.suggestions, ['birds suggestion']);
+  });
+
+  for (final action in [
+    'current',
+    'clear',
+    'edit',
+    'submit',
+    'close',
+    'Distraction Free'
+  ]) {
+    testWidgets('suggestion retry honors the current draft ($action)',
+        (tester) async {
+      await tester.runAsync(() => db
+          .upsertServer(const Server(url: 'https://inv.example', inUse: true)));
+      final queries = <String>[];
+      final client = MockClient((request) async {
+        final query = request.url.queryParameters['q']!;
+        queries.add(query);
+        if (queries.length == 1) {
+          return http.Response('', 429, headers: {'retry-after': '1'});
+        }
+        return http.Response(
+            '{"query":"$query","suggestions":["$query suggestion"]}', 200);
+      });
+      addTearDown(client.close);
+      service = Service(httpClient: client);
+      search.state.queryController.text = 'dogs';
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(queries, ['dogs']);
+      switch (action) {
+        case 'clear':
+          search.searchCleared();
+        case 'edit':
+          search.state.queryController.text = 'birds';
+        case 'submit':
+          await tester.runAsync(() => search.search('dogs'));
+        case 'close':
+          await search.close();
+        case 'Distraction Free':
+          await tester.runAsync(() => settings.setDistractionFreeMode(true));
+      }
+      await tester.pump(const Duration(seconds: 1));
+      final expected = switch (action) {
+        'current' => 'dogs',
+        'edit' => 'birds',
+        _ => null,
+      };
+      expect(queries, ['dogs', if (expected != null) expected]);
+      expect(search.state.suggestions,
+          [if (expected != null) '$expected suggestion']);
+    });
+  }
+
   testWidgets('closing cancels suggestions that have not started',
       (tester) async {
     search.state.queryController.text = 'dogs';
@@ -233,9 +357,7 @@ void main() {
     expect(suggestions.requests, hasLength(1));
   });
 
-  testWidgets(
-      'choosing a suggestion dismisses the keyboard and clearing refocuses',
-      (tester) async {
+  Future<void> mountSearch(WidgetTester tester) async {
     final router = RootStackRouter.build(routes: [
       AutoRoute(page: SearchRoute.page, path: '/', children: [
         AutoRoute(page: SearchVideoRoute.page),
@@ -253,6 +375,158 @@ void main() {
       ),
     ));
     await tester.pumpAndSettle();
+  }
+
+  testWidgets('phone dispatches a new search before building results once',
+      (tester) async {
+    await tester.runAsync(() async {
+      await settings.setUseSearchHistory(false);
+      await db
+          .upsertServer(const Server(url: 'https://inv.example', inUse: true));
+    });
+    final requests = <(String, String?, String?, String?)>[];
+    final client = MockClient((request) async {
+      final params = request.url.queryParameters;
+      requests
+          .add((request.url.path, params['q'], params['type'], params['page']));
+      return http.Response('[]', 200);
+    });
+    addTearDown(client.close);
+    service = Service(httpClient: client);
+    await mountSearch(tester);
+    await tester.enterText(find.byType(TextField), 'first');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.idle();
+    expect(requests, [(urlSearch, 'first', 'video', '1')],
+        reason: 'The first page should already be loading before a frame.');
+    await tester.pumpAndSettle();
+    expect(requests, hasLength(1));
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Channels'));
+    await tester.pumpAndSettle();
+    requests.clear();
+
+    await tester.enterText(find.byType(TextField), 'second');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.idle();
+    expect(requests, [(urlSearch, 'second', 'channel', '1')]);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'second');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(requests, [(urlSearch, 'second', 'channel', '1')],
+        reason: 'Submitting unchanged criteria retains the mounted list.');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('phone search loads new criteria only on the selected tab',
+      (tester) async {
+    await tester.runAsync(() => settings.setUseSearchHistory(false));
+    await mountSearch(tester);
+    Future<void> submit(String query) async {
+      await tester.enterText(find.byType(TextField), query);
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> select(String label) async {
+      await tester.tap(find.widgetWithText(ChoiceChip, label));
+      await tester.pumpAndSettle();
+    }
+
+    await submit('first');
+    await select('Channels');
+    await select('Playlists');
+    await select('Videos');
+    expect(suggestions.searches, [
+      ('first', SearchType.video),
+      ('first', SearchType.channel),
+      ('first', SearchType.playlist),
+    ]);
+    suggestions.searches.clear();
+    await submit('second');
+    expect(suggestions.searches, [('second', SearchType.video)]);
+    await select('Channels');
+    await select('Videos');
+    await select('Channels');
+    expect(suggestions.searches, [
+      ('second', SearchType.video),
+      ('second', SearchType.channel),
+    ]);
+    suggestions.searches.clear();
+    await submit('third');
+    expect(suggestions.searches, [('third', SearchType.channel)]);
+    await select('Playlists');
+    suggestions.searches.clear();
+    await tester.runAsync(() => settings.selectCountry('Germany'));
+    await tester.pumpAndSettle();
+    expect(suggestions.searches, [('third', SearchType.playlist)]);
+    await select('Videos');
+    suggestions.searches.clear();
+    await tester.tap(find.byType(FilterChip));
+    await tester.pumpAndSettle();
+    expect(suggestions.searches, [('third', SearchType.video)]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('turning on Distraction Free removes visible remote suggestions',
+      (tester) async {
+    await tester.runAsync(
+        () => db.addToSearchHistory(SearchHistoryItem('dogs history', 1)));
+    await mountSearch(tester);
+    await tester.enterText(find.byType(TextField), 'dogs');
+    await tester.pump(const Duration(milliseconds: 500));
+    suggestions.complete(0);
+    await tester.pumpAndSettle();
+    expect(find.text('dogs suggestion'), findsOneWidget);
+    await tester.runAsync(() => settings.setDistractionFreeMode(true));
+    await tester.pumpAndSettle();
+    expect(find.text('dogs suggestion'), findsNothing);
+    expect(find.text('dogs history'), findsOneWidget);
+    expect(find.widgetWithText(TextField, 'dogs'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('phone builds matching history only while editing',
+      (tester) async {
+    const entry = 'dogs history';
+    await tester
+        .runAsync(() => db.addToSearchHistory(SearchHistoryItem(entry, 1)));
+    await mountSearch(tester);
+    await tester.enterText(find.byType(TextField), 'dogs');
+    await tester.pump();
+    expect(find.text(entry), findsOneWidget);
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(find.text(entry, skipOffstage: false), findsNothing);
+    await tester.tap(find.byType(TextField));
+    await tester.pumpAndSettle();
+    expect(find.text(entry), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('phone history follows edits when suggestions are disabled',
+      (tester) async {
+    const entry = 'saved history entry';
+    await tester.runAsync(() async {
+      await db.addToSearchHistory(SearchHistoryItem(entry, 1));
+      await settings.setDistractionFreeMode(true);
+    });
+    await mountSearch(tester);
+    expect(find.text(entry), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'cats');
+    await tester.pumpAndSettle();
+    expect(find.text(entry), findsNothing);
+    await tester.enterText(find.byType(TextField), '');
+    await tester.pumpAndSettle();
+    expect(find.text(entry), findsOneWidget);
+    expect(suggestions.requests, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+      'choosing a suggestion dismisses the keyboard and clearing refocuses',
+      (tester) async {
+    await mountSearch(tester);
     await tester.enterText(find.byType(TextField), 'dogs');
     await tester.pump(const Duration(milliseconds: 500));
     suggestions.complete(0);

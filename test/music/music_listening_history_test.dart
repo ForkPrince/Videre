@@ -5,6 +5,7 @@ import 'package:clipious/playlists/models/playlist_reference.dart';
 import 'package:clipious/utils/backup.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/db/history_video_cache.dart';
+import 'package:clipious/videos/models/db/progress.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -32,6 +33,30 @@ void main() {
     history = MusicListeningHistory.forProfile(database, database.profileId);
   });
 
+  test('listening history tracks elapsed time and edits without position ticks',
+      () async {
+    final snapshots = <List<Duration?>>[];
+    void capture() =>
+        snapshots.add(history.events().map((event) => event.elapsed).toList());
+    history.changes.addListener(capture);
+    addTearDown(() => history.changes.removeListener(capture));
+    const elapsed = Duration(seconds: 7);
+    final play = database.beginMusicListening(_song)!;
+    await play.record(_entry(_song, 1), trackElapsed: true);
+    final membership = playbackHistoryRevision.membershipRevision;
+    playbackHistoryRevision.positionChanged(_song);
+    await play.recordListeningTime(elapsed);
+    playbackHistoryRevision.positionChanged(_other);
+    expect(playbackHistoryRevision.membershipRevision, membership);
+    await history.clear();
+    expect(playbackHistoryRevision.membershipRevision, greaterThan(membership));
+    expect(snapshots, [
+      [Duration.zero],
+      [elapsed],
+      isEmpty,
+    ]);
+  });
+
   test('legacy latest dates coexist with confirmed plays and device identity',
       () async {
     await database.recordPlaybackHistory(_music, _entry(_song, 2));
@@ -51,6 +76,21 @@ void main() {
     expect(history.events().first.source, MusicListeningSource.device);
     expect(database.getPlaybackHistory(_music).single.created.day, 12);
     expect(database.getPlaybackHistory(_video).single.videoId, _other);
+  });
+
+  test('recent catalog listens are bounded and skip legacy and offline entries',
+      () async {
+    await database.recordPlaybackHistory(_music, _entry(_song, 15));
+    await database.beginMusicListening(_song)!.record(_entry(_song, 4));
+    await database.beginMusicListening(_other)!.record(_entry(_other, 9));
+    await database.beginMusicListening(_device)!.record(_entry(_device, 10));
+    await database
+        .beginMusicListening(_song)!
+        .record(_entry(_song, 12, account: 'local'));
+    expect(database.recentCatalogListens(0), isEmpty);
+    expect(database.recentCatalogListens(1).single.trackId, _other);
+    expect(database.recentCatalogListens(8).map((event) => event.playedAt.day),
+        [9, 4]);
   });
 
   test('pause and deletion fence pending writes for the captured profile',

@@ -1,16 +1,23 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import '../podcasts/services/podcast_url.dart';
 import 'gateway_session_bridge.dart';
+import 'http_request_cancellation.dart';
 import 'nerdvpn_access.dart';
 import 'youtube_privacy.dart';
+
+final class NativeConnectionFailure extends http.ClientException {
+  NativeConnectionFailure() : super('Could not connect to the instance.');
+}
 
 /// Bounded JSON/API transport for background engines. Android owns its routing
 /// policy, so a stale worker cannot reset or bypass the foreground proxy.
 class NativeProxyHttpClient extends http.BaseClient {
   static const maxBodyBytes = 4 * 1024 * 1024;
+  static int _lastCancellationId = 0;
   final MethodChannel _channel;
   final bool _publisherFeed;
   bool _closed = false;
@@ -41,6 +48,10 @@ class NativeProxyHttpClient extends http.BaseClient {
   Future<http.StreamedResponse> _send(http.BaseRequest request,
       {bool sameOriginOnly = false}) async {
     final url = request.url;
+    final cancellation = !_publisherFeed && request.method == 'GET'
+        ? HttpRequestCancellation.current
+        : null;
+    cancellation?.throwIfCancelled();
     _checkOpen(url);
     if (_publisherFeed) {
       PodcastUrlPolicy.validate(url);
@@ -66,13 +77,16 @@ class NativeProxyHttpClient extends http.BaseClient {
       builder.add(chunk);
     }
     _checkOpen(url);
+    cancellation?.throwIfCancelled();
+    final id = cancellation == null ? null : ++_lastCancellationId;
 
     Object? value;
+    void Function()? release;
     try {
-      value = _publisherFeed
-          ? await _channel.invokeMethod<Object?>(
+      final pending = _publisherFeed
+          ? _channel.invokeMethod<Object?>(
               'requestPodcastFeed', {'url': url.toString()})
-          : await _channel.invokeMethod<Object?>('request', {
+          : _channel.invokeMethod<Object?>('request', {
               'method': request.method,
               'url': url.toString(),
               'headers': Map<String, String>.from(request.headers),
@@ -80,8 +94,17 @@ class NativeProxyHttpClient extends http.BaseClient {
               'followRedirects': request.followRedirects,
               'maxRedirects': request.maxRedirects,
               'sameOriginOnly': sameOriginOnly,
+              if (id != null) 'cancellationId': id,
             });
+      if (id != null) {
+        release = cancellation!.onCancel(() => unawaited(_cancelRequest(id)));
+      }
+      value = await pending;
     } on PlatformException catch (error) {
+      cancellation?.throwIfCancelled();
+      if (!_publisherFeed && error.code == 'NATIVE_HTTP_CONNECT') {
+        throw NativeConnectionFailure();
+      }
       if (error.code == 'GATEWAY_AUTH_REQUIRED') {
         throw const GatewayAuthenticationRequired();
       }
@@ -96,6 +119,8 @@ class NativeProxyHttpClient extends http.BaseClient {
       throw http.ClientException('Native proxy request failed.', url);
     } on MissingPluginException {
       throw http.ClientException('Native proxy transport is unavailable.', url);
+    } finally {
+      release?.call();
     }
     _checkOpen(url);
 
@@ -128,6 +153,17 @@ class NativeProxyHttpClient extends http.BaseClient {
         request: request,
         headers: headers,
         isRedirect: const [301, 302, 303, 307, 308].contains(status));
+  }
+
+  Future<void> _cancelRequest(int id) async {
+    try {
+      await _channel
+          .invokeMethod<void>('cancelRequest', {'cancellationId': id});
+    } on PlatformException {
+      // The corresponding request may already have finished.
+    } on MissingPluginException {
+      // Older native hosts can still complete the request normally.
+    }
   }
 
   @override

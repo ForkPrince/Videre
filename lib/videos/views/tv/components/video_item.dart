@@ -115,6 +115,13 @@ class _TvVideoItemState extends State<TvVideoItem> {
       ? WatchVideoSelection.fromPublicListing(video)
       : video;
 
+  // The cubit owns the local reveal, but the listing can refresh in place.
+  // Always take the playback source and metadata from the displayed row.
+  Video _displayedVideo(VideoInListState state) =>
+      widget.video.filtered && state.video?.filtered == false
+          ? widget.video.copyWith(filtered: false)
+          : widget.video;
+
   Video? _instanceVideo(BuildContext context, Video video) {
     if (video.filtered || video.filterHide || video.isUpcoming == true) {
       return null;
@@ -163,15 +170,11 @@ class _TvVideoItemState extends State<TvVideoItem> {
       BuildContext context, Video row) {
     final entry = _instanceVideo(context, row);
     if (entry == null) return null;
-    final openedVideo = widget.video;
     final playbackAccount = _playbackAccount(entry);
 
     Video? liveEntry() {
       if (!context.mounted) return null;
-      final current = context.read<VideoInListCubit>().state.video;
-      if (current == null) return null;
-      final displayed =
-          identical(widget.video, openedVideo) ? current : widget.video;
+      final displayed = _displayedVideo(context.read<VideoInListCubit>().state);
       final live = _instanceVideo(context, displayed);
       if (live == null ||
           live.videoId != entry.videoId ||
@@ -246,8 +249,16 @@ class _TvVideoItemState extends State<TvVideoItem> {
         press!.held || event.timeStamp - press.started >= kLongPressTimeout;
     if (held && _canChooseInstance(context, video)) {
       unawaited(_chooseInstance(context, video));
-    } else {
-      _activate(context, video);
+    } else if (video.filtered) {
+      context.read<VideoInListCubit>().showVideoDetails();
+    } else if (widget.onSelect case final onSelect?) {
+      onSelect(context, video);
+    } else if (widget.video.isUpcoming != true) {
+      AutoRouter.of(context).push(TvVideoRoute(
+          videoId: video.videoId,
+          playNow: true,
+          selection: WatchVideoSelection.fromVideo(_watchRecording(video),
+              originatingAccount: context.read<AppCubit?>()?.state.server)));
     }
     return KeyEventResult.handled;
   }
@@ -315,6 +326,7 @@ class _TvVideoItemState extends State<TvVideoItem> {
     }
 
     return BlocProvider(
+      key: ValueKey((video.videoId, video.queueEntryId, video.filtered)),
       create: (context) =>
           VideoInListCubit(VideoInListState(video: video, offlineVideo: null)),
       child: BlocBuilder<VideoInListCubit, VideoInListState>(
@@ -328,13 +340,14 @@ class _TvVideoItemState extends State<TvVideoItem> {
                   widget.onFocusChange?.call(focused);
                 },
                 onKeyEvent: (_, event) =>
-                    _handleKey(context, state.video!, event),
+                    _handleKey(context, _displayedVideo(state), event),
                 autofocus: widget.autoFocus,
                 child: Builder(builder: (ctx) {
                   final FocusNode focusNode = Focus.of(ctx);
                   final bool hasFocus = focusNode.hasFocus;
+                  final displayed = _displayedVideo(state);
                   final canChooseInstance =
-                      _canChooseInstance(context, state.video!);
+                      _canChooseInstance(context, displayed);
                   Widget thumbnail(Widget child) => labeledThumbnail(child,
                       showInstanceHint: hasFocus && canChooseInstance);
                   return GestureDetector(
@@ -343,8 +356,7 @@ class _TvVideoItemState extends State<TvVideoItem> {
                       _activate(context, state.video!);
                     },
                     onLongPress: canChooseInstance
-                        ? () =>
-                            unawaited(_chooseInstance(context, state.video!))
+                        ? () => unawaited(_chooseInstance(context, displayed))
                         : null,
                     child: AnimatedScale(
                       curve: Curves.easeInOutQuad,

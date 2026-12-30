@@ -11,7 +11,9 @@ import 'package:clipious/downloads/views/components/download_app_bar_button.dart
 import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/router.dart';
+import 'package:clipious/settings/models/db/settings.dart';
 import 'package:clipious/settings/states/settings.dart';
+import 'package:clipious/settings/views/components/app_updates.dart';
 import 'package:clipious/settings/views/components/profile_picker.dart';
 import 'package:clipious/utils.dart';
 import 'package:clipious/utils/views/components/app_icon.dart';
@@ -20,6 +22,7 @@ import 'package:logging/logging.dart';
 import '../../../notifications/notifications.dart';
 import '../../../player/views/components/mini_player_aware.dart';
 import '../../models/phone_navigation.dart';
+import '../../../music/views/components/music_home_warm_host.dart';
 import '../../../music/views/screens/music_mode.dart';
 import '../components/active_tab_refresh.dart';
 
@@ -74,6 +77,7 @@ class _MainScreenState extends State<MainContentScreen> {
       case PhoneNavigationItem.queue:
         router.push(const VideoQueueRoute());
       case PhoneNavigationItem.music:
+        MusicHomeWarmHost.prepareForNavigation(context);
         Navigator.of(context).push(MaterialPageRoute<void>(
           builder: (context) => const MusicModeScreen(showSearchShortcut: true),
         ));
@@ -235,38 +239,41 @@ class _MainScreenState extends State<MainContentScreen> {
   void initState() {
     super.initState();
 
-    // Only after at least the action method is set, the notification events are delivered
-    AwesomeNotifications()
-        .setListeners(
-            onActionReceivedMethod:
-                NotificationController.onActionReceivedMethod,
-            onNotificationCreatedMethod:
-                NotificationController.onNotificationCreatedMethod,
-            onNotificationDisplayedMethod:
-                NotificationController.onNotificationDisplayedMethod,
-            onDismissActionReceivedMethod:
-                NotificationController.onDismissActionReceivedMethod)
-        .then(
-      (value) {
-        AwesomeNotifications()
-            .getInitialNotificationAction()
-            .then((initialNotification) {
-          log.fine('Initial notification ${initialNotification?.channelKey}');
+    notificationChannelsReady.addListener(_listenWhenNotificationsReady);
+    _listenWhenNotificationsReady();
+  }
 
-          if (initialNotification != null) {
-            NotificationController.onActionReceivedMethod(initialNotification);
-          }
-        }).catchError((Object error) {
-          log.fine('Notifications unavailable (${error.runtimeType})');
-        });
-      },
-    ).catchError((Object error) {
-      log.fine('Notifications unavailable (${error.runtimeType})');
-    });
+  void _listenWhenNotificationsReady() {
+    if (!notificationChannelsReady.value) return;
+    notificationChannelsReady.removeListener(_listenWhenNotificationsReady);
+    unawaited(_listenForNotificationActions());
+  }
+
+  Future<void> _listenForNotificationActions() async {
+    try {
+      final notifications = AwesomeNotifications();
+      await notifications.setListeners(
+          onActionReceivedMethod: NotificationController.onActionReceivedMethod,
+          onNotificationCreatedMethod:
+              NotificationController.onNotificationCreatedMethod,
+          onNotificationDisplayedMethod:
+              NotificationController.onNotificationDisplayedMethod,
+          onDismissActionReceivedMethod:
+              NotificationController.onDismissActionReceivedMethod);
+      if (!mounted) return;
+      final initial = await notifications.getInitialNotificationAction();
+      if (mounted && initial != null) {
+        await NotificationController.onActionReceivedMethod(initial);
+      }
+    } catch (error) {
+      log.warning(
+          'Could not handle notification actions (${error.runtimeType})');
+    }
   }
 
   @override
   void dispose() {
+    notificationChannelsReady.removeListener(_listenWhenNotificationsReady);
     if (_musicDock case final dock?) {
       WidgetsBinding.instance
           .addPostFrameCallback((_) => dock.setActive(this, false));
@@ -285,7 +292,14 @@ class _MainScreenState extends State<MainContentScreen> {
           previous.profileId != current.profileId ||
           previous.sessionRevision != current.sessionRevision;
     }, builder: (context, appState) {
-      var settings = context.watch<SettingsCubit>().state;
+      context.select((SettingsCubit cubit) => (
+            cubit.state.settings[appLayoutSettingName]?.value,
+            cubit.state.settings[tvAppLayoutSettingName]?.value,
+            cubit.state.settings[phoneNavigationSettingName]?.value,
+            cubit.state.useSearchHistory,
+            cubit.state.refreshOnActiveTabTap,
+          ));
+      final settings = context.read<SettingsCubit>().state;
 
       final deviceType = getDeviceType();
       final phone = deviceType == DeviceType.phone;
@@ -301,34 +315,25 @@ class _MainScreenState extends State<MainContentScreen> {
         _videoStorage = PageStorageBucket();
         _activeTabRefresh = ActiveTabRefreshController();
       }
-      final phoneNavigation = (settings.savedPhoneNavigation ??
-              PhoneNavigation.fromLegacy(
-                  settings.appLayout, appState.firstIndex))
+      late final layout = settings.appLayout;
+      late final phoneNavigation = (settings.savedPhoneNavigation ??
+              PhoneNavigation.fromLegacy(layout, appState.firstIndex))
           .available(searchHistory: settings.useSearchHistory);
-      final configuredPages = settings.appLayout
-          .where((element) =>
-              element.isPermitted(context) && element.route != null)
-          .toList();
       final initialPage = phone
           ? phoneNavigation.startup.source
-          : settings.appLayout.elementAtOrNull(appState.firstIndex);
-      final allowedPages = phone
-          ? phoneNavigation.bottom
-              .where((item) => item.isTab && item.source != null)
-              .map((item) => item.source!)
-              .toList()
-          : configuredPages;
-      final tabletItems = [
-        for (final page in allowedPages) _itemFor(page),
-        if (tablet) PhoneNavigationItem.music,
-      ];
+          : layout.elementAtOrNull(appState.firstIndex);
       final tabItems = phone
           ? phoneNavigation.bottom.where((item) => item.isTab).toList()
-          : allowedPages.map(_itemFor).toList();
+          : [
+              for (final page in layout)
+                if (page.isPermitted(context) && page.route != null)
+                  _itemFor(page)
+            ];
+      late final tabletItems = [...tabItems, PhoneNavigationItem.music];
 
       final hasMusicTab = phone
           ? phoneNavigation.bottom.contains(PhoneNavigationItem.music)
-          : tablet && tabletItems.length > 1;
+          : tablet && tabItems.isNotEmpty;
       if (!hasMusicTab) _musicSelected = false;
       _musicSelected ??=
           phone && phoneNavigation.startup == PhoneNavigationItem.music;
@@ -377,27 +382,31 @@ class _MainScreenState extends State<MainContentScreen> {
           if (index < 0) {
             _openItem(context, item);
           } else if (tabs != null) {
+            if (item == PhoneNavigationItem.music &&
+                index != tabs.activeIndex) {
+              MusicHomeWarmHost.prepareForNavigation(context);
+            }
             selectTab(tabs, index, wasVisible: true);
           }
           return;
         }
         if (item == PhoneNavigationItem.music) {
           if (!musicTabSelected) {
+            MusicHomeWarmHost.prepareForNavigation(context);
             setState(() => _musicSelected = true);
           } else if (settings.refreshOnActiveTabTap) {
             _musicTabRefresh.refreshActiveDestination();
           }
           return;
         }
-        final source = item.source;
-        final index = source == null ? -1 : allowedPages.indexOf(source);
+        final index = tabItems.indexOf(item);
         if (index < 0) {
           _openItem(context, item);
           return;
         }
         if (musicTabSelected) {
           setState(() {
-            _activePage = allowedPages[index];
+            _activePage = item.source;
             _musicSelected = false;
           });
         }
@@ -424,7 +433,7 @@ class _MainScreenState extends State<MainContentScreen> {
                       IconButton(
                         tooltip: locals.settings,
                         onPressed: () => openSettings(context),
-                        icon: const Icon(Icons.settings),
+                        icon: const SettingsUpdateIcon(),
                       ),
                     ],
                   ),
@@ -435,7 +444,7 @@ class _MainScreenState extends State<MainContentScreen> {
                       const Center(child: AppIcon(width: 150, height: 150)),
                       FilledButton.tonalIcon(
                           onPressed: () => openSettings(context),
-                          icon: const Icon(Icons.settings),
+                          icon: const SettingsUpdateIcon(),
                           label: Text(locals.settings))
                     ],
                   ),
@@ -524,7 +533,7 @@ class _MainScreenState extends State<MainContentScreen> {
                                 IconButton(
                                   tooltip: locals.settings,
                                   onPressed: () => openSettings(context),
-                                  icon: const Icon(Icons.settings),
+                                  icon: const SettingsUpdateIcon(),
                                 ),
                               ],
                             ),

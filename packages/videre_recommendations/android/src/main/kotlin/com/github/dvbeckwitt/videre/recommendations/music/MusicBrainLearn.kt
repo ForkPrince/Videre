@@ -48,17 +48,19 @@ internal object MusicBrainLearn {
         val artist = sig.artistKey
         if (artist.isEmpty()) return false
 
-        // Fold an older name-keyed entry into this id-keyed one before learning, so
-        // backfilled "drake" and live "UC…" never accumulate as two artists.
-        reconcileNameKey(brain, sig)
+        // The legacy Flow artist model can reconcile a catalog artist ID with
+        // a name. Videre uploader keys carry a different kind of identity.
+        if (!sig.artistKey.startsWith("uploader:")) reconcileNameKey(brain, sig)
 
         // Novelty must be read BEFORE the milestone loop marks the artist seen.
         val wasNovel = artist !in brain.seenArtists
+        val weight = if (sig.autoplay) MusicBrainParams.AUTOPLAY_LEARNING_WEIGHT else 1.0
 
         for (m in crossed) {
             if (m >= 0.15) brain.seenArtists.add(artist)
             val e = brain.artistAffinity.getOrPut(artist) { MusicAffinity() }
-            e.score = ema(e.score, milestoneWeight(m), MusicBrainParams.ALPHA_LONG)
+            val target = milestoneWeight(m)
+            e.score = ema(e.score, if (sig.autoplay) maxOf(e.score, target) else target, MusicBrainParams.ALPHA_LONG * weight)
             e.lastPlayed = nowMs
             if (sig.artistDisplay.isNotBlank()) e.display = sig.artistDisplay
         }
@@ -78,26 +80,26 @@ internal object MusicBrainLearn {
             }
 
             brain.recentRotation[artist] =
-                ema(brain.recentRotation[artist] ?: 0.0, 1.0, MusicBrainParams.ALPHA_MED)
+                ema(brain.recentRotation[artist] ?: 0.0, 1.0, MusicBrainParams.ALPHA_MED * weight)
 
             brain.seenArtists.add(artist)
             brain.totalPlays += 1
-            updateDiscoveryAppetite(brain, wasNovel)
+            updateDiscoveryAppetite(brain, wasNovel, weight)
 
             sig.genre?.takeIf { it.isNotBlank() }?.let { genre ->
                 brain.genreAffinity[genre] =
-                    ema(brain.genreAffinity[genre] ?: 0.0, 1.0, MusicBrainParams.ALPHA_LONG)
+                    ema(brain.genreAffinity[genre] ?: 0.0, 1.0, MusicBrainParams.ALPHA_LONG * weight)
                 val bucket = brain.timeBuckets.getOrPut(MusicTimeBucket.fromTimestamp(nowMs)) { HashMap() }
-                bucket[genre] = (bucket[genre] ?: 0.0) + 1.0
+                bucket[genre] = (bucket[genre] ?: 0.0) + weight
             }
 
             if (coArtist != null && coArtist != artist) {
                 val key = musicPairKey(artist, coArtist)
-                brain.artistCooc[key] = (brain.artistCooc[key] ?: 0.0) + 1.0
+                brain.artistCooc[key] = (brain.artistCooc[key] ?: 0.0) + weight
             }
 
-            // A real listen forgives a dislike; a block does not forgive.
-            brain.dislikedArtists.remove(artist)
+            // Autoplay can count as a listen without reversing deliberate feedback.
+            if (!sig.autoplay) brain.dislikedArtists.remove(artist)
         }
 
         prune(brain)
@@ -128,10 +130,11 @@ internal object MusicBrainLearn {
     fun updateDiscoveryAppetite(
         brain: MusicBrain,
         wasNovel: Boolean,
+        weight: Double = 1.0,
     ) {
         var appetite = brain.discoveryAppetite
-        appetite += (MusicBrainParams.DISCOVERY_NEUTRAL - appetite) * MusicBrainParams.APPETITE_REGRESS
-        if (wasNovel) appetite += MusicBrainParams.APPETITE_NOVEL_BONUS
+        appetite += (MusicBrainParams.DISCOVERY_NEUTRAL - appetite) * MusicBrainParams.APPETITE_REGRESS * weight
+        if (wasNovel) appetite += MusicBrainParams.APPETITE_NOVEL_BONUS * weight
         brain.discoveryAppetite = appetite.coerceIn(MusicBrainParams.APPETITE_MIN, MusicBrainParams.APPETITE_MAX)
     }
 
@@ -143,7 +146,7 @@ internal object MusicBrainLearn {
     ) {
         if (artistKey.isEmpty()) return
         if (artistKey in brain.blockedArtists) return
-        if (artistKey in brain.dislikedArtists) {
+        if (MusicBrainRanker.isInDislikeCooldown(brain, artistKey, nowMs)) {
             blockArtist(brain, artistKey)
             return
         }
@@ -205,37 +208,12 @@ internal object MusicBrainLearn {
         if (display.isNotBlank()) affinity.display = display
     }
 
-    /**
-     * Every artist the shelves must hide right now: blocked, plus disliked ones
-     * still inside the cooldown. Each artist contributes BOTH key forms — the
-     * brain key and the lowercased display name — because the same artist is
-     * id-keyed on tracks that carry a browseId and name-keyed on tracks that
-     * don't, and feedback must remove them everywhere regardless.
-     */
+    /** Blocked artists and artists still inside their cooldown, by identity. */
     fun hiddenArtistKeys(
         brain: MusicBrain,
         nowMs: Long,
-    ): Set<String> {
-        val keys = HashSet<String>(brain.blockedArtists)
-        brain.dislikedArtists.forEach { (key, ts) ->
-            if (nowMs - ts < MusicBrainParams.DISLIKE_COOLDOWN_MS) keys.add(key)
-        }
-        if (keys.isEmpty()) return emptySet()
-        val expanded = HashSet<String>(keys.size * 2)
-        for (key in keys) {
-            expanded.add(key)
-            val display =
-                brain.artistAffinity[key]?.display?.takeIf { it.isNotBlank() }
-                    ?: brain.trackMeta.values
-                        .firstOrNull { it.artistKey == key }
-                        ?.artist
-            display
-                ?.trim()
-                ?.lowercase()
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { expanded.add(it) }
-        }
-        return expanded
+    ): Set<String> = brain.blockedArtists + brain.dislikedArtists.keys.filter {
+        MusicBrainRanker.isInDislikeCooldown(brain, it, nowMs)
     }
 
     /** Replace the "fans also like" edges for one artist — platform knowledge, newest fetch wins. */
@@ -278,6 +256,8 @@ internal object MusicBrainLearn {
                 artist = display,
                 artistKey = sig.artistKey,
                 thumbnail = sig.thumbnail,
+                uploaderKey = sig.uploaderKey,
+                creditedArtist = sig.creditedArtist,
             )
     }
 

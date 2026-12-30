@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clipious/search/views/components/voice_search_field.dart';
 import 'package:clipious/utils/motion.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
@@ -130,7 +131,8 @@ class _VideoTranscriptSheetState extends State<_VideoTranscriptSheet> {
   static const _center = ValueKey('video-transcript-center');
   static const _files = MethodChannel('videre/files');
 
-  final _cache = <String, VideoTranscript>{};
+  final _cache = <(String, String, String?), VideoTranscript>{};
+  final _pending = <(String, String, String?), Future<VideoTranscript>>{};
   final _lineKeys = <int, GlobalKey>{};
   final _searchController = TextEditingController();
   final _searchFocus = FocusNode();
@@ -145,6 +147,7 @@ class _VideoTranscriptSheetState extends State<_VideoTranscriptSheet> {
   bool _following = true;
   bool _hasPlayback = true;
   VideoTranscript? _transcript;
+  TranscriptLineIndex? _lineIndex;
   bool _canCopyTranscript = false;
   List<int>? _searchResults;
   bool _loading = false;
@@ -175,12 +178,10 @@ class _VideoTranscriptSheetState extends State<_VideoTranscriptSheet> {
     super.dispose();
   }
 
-  String _cacheKey(Caption caption) => caption.url.isNotEmpty
-      ? caption.url
-      : '${caption.languageCode ?? ''}\u0000${caption.label}';
-
   void _showTranscript(VideoTranscript? transcript) {
     _transcript = transcript;
+    _lineIndex =
+        transcript == null ? null : TranscriptLineIndex(transcript.lines);
     _canCopyTranscript =
         transcript?.lines.any((line) => line.text.trim().isNotEmpty) ?? false;
     _searchResults = _findMatches();
@@ -194,22 +195,26 @@ class _VideoTranscriptSheetState extends State<_VideoTranscriptSheet> {
     if (!_isCurrent) return;
     final generation = ++_requestGeneration;
     final caption = _selectedCaption;
-    final cached = _cache[_cacheKey(caption)];
+    final key = (caption.url, caption.label, caption.languageCode);
+    final cached = _cache[key];
     _lineKeys.clear();
     setState(() => _showTranscript(cached));
     if (cached != null) return;
 
     try {
-      final transcript = await service.getTranscript(
+      final transcript = await (_pending[key] ??= service
+          .getTranscript(
         widget.video.videoId,
         caption,
         serverOverride: widget.video.playbackConnection?.server ??
             widget.video.backendPlayback?.server,
-      );
-      if (!mounted || generation != _requestGeneration || !_isCurrent) {
-        return;
-      }
-      _cache[_cacheKey(caption)] = transcript;
+      )
+          .whenComplete(() {
+        _pending.remove(key);
+      }));
+      if (!mounted || !_isCurrent) return;
+      _cache[key] = transcript;
+      if (generation != _requestGeneration) return;
       setState(() => _showTranscript(transcript));
     } catch (_) {
       if (!mounted || generation != _requestGeneration || !_isCurrent) {
@@ -222,25 +227,8 @@ class _VideoTranscriptSheetState extends State<_VideoTranscriptSheet> {
     }
   }
 
-  int? _activeLineAtPosition() {
-    final lines = _transcript?.lines;
-    if (lines == null) return null;
-    final position = widget.player.state.position.inMilliseconds;
-    int? active;
-    var latestStart = 0;
-    for (var index = 0; index < lines.length; index++) {
-      final line = lines[index];
-      // Transcript providers can use placeholder end times. Keep the latest
-      // spoken line highlighted until the next one starts.
-      if (line.type == VideoTranscriptLineType.regular &&
-          line.startMs >= latestStart &&
-          line.startMs <= position) {
-        active = index;
-        latestStart = line.startMs;
-      }
-    }
-    return active;
-  }
+  int? _activeLineAtPosition() =>
+      _lineIndex?.at(widget.player.state.position.inMilliseconds);
 
   void _syncActiveLine() {
     if (!_isCurrent) {
@@ -584,8 +572,9 @@ class _VideoTranscriptSheetState extends State<_VideoTranscriptSheet> {
                   },
           ),
           const SizedBox(height: 12),
-          TextField(
-            key: const ValueKey('video-transcript-search'),
+          VoiceSearchField(
+            scope: (widget.video.videoId, _selectedCaptionIndex),
+            fieldKey: const ValueKey('video-transcript-search'),
             controller: _searchController,
             focusNode: _searchFocus,
             onTap: _pauseFollowing,

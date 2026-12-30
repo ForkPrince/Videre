@@ -4,7 +4,8 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../l10n/generated/app_localizations.dart';
 import '../../../music/models/song_transition.dart';
 import '../../../player/states/player.dart';
-import '../../../utils.dart' show selectKeys;
+import '../../../search/views/components/voice_search_field.dart';
+import '../../../utils.dart' show selectKeyShortcuts;
 import '../../../utils/views/tv/components/tv_overscan.dart';
 import '../../../utils/views/tv/components/tv_text_field.dart';
 import '../../models/general_settings_search_entries.dart';
@@ -12,10 +13,6 @@ import '../../models/music_settings_search_entries.dart';
 import '../../models/settings_search_entry.dart';
 import '../../states/settings.dart';
 import 'music_settings.dart';
-
-final _remoteSelectShortcuts = <ShortcutActivator, Intent>{
-  for (final key in selectKeys) SingleActivator(key): const ActivateIntent(),
-};
 
 void openSettingsSearch(BuildContext context, {required bool television}) {
   Navigator.of(context).push<void>(MaterialPageRoute(
@@ -35,14 +32,6 @@ class SettingsSearchScreen extends StatefulWidget {
 class _SettingsSearchScreenState extends State<SettingsSearchScreen> {
   final _query = TextEditingController();
   final _inputFocus = FocusNode();
-
-  @override
-  void initState() {
-    super.initState();
-    _query.addListener(_refreshResults);
-  }
-
-  void _refreshResults() => setState(() {});
 
   @override
   void dispose() {
@@ -67,30 +56,41 @@ class _SettingsSearchScreenState extends State<SettingsSearchScreen> {
   Widget build(BuildContext context) {
     final locals = AppLocalizations.of(context)!;
     final television = widget.television;
-    final query = _query.text.trim();
     final (showTransitionDuration, showVolumeRise) =
         context.select((SettingsCubit cubit) => (
               cubit.state.songTransitionMode != SongTransitionMode.seamless,
               cubit.state.musicPauseAtZeroVolume,
             ));
-    final results = query.isEmpty
-        ? const <SettingsSearchEntry>[]
-        : searchSettings(query, [
-            ...musicSettingsSearchEntries(
-              locals,
-              television: television,
-              direction: Directionality.of(context),
-              showTransitionDuration: showTransitionDuration,
-              showVolumeRise: showVolumeRise,
-              showReplayGain: context
-                      .read<PlayerCubit?>()
-                      ?.musicSound
-                      .replayGainSupported ??
-                  false,
-              showDownloadFolder: showsMusicDownloadFolder,
-            ),
-            ...generalSettingsSearchEntries(locals, television: television),
-          ]);
+    // Build the localized index on the first query. A change to the settings
+    // or dependencies above creates a new index even while a query is open.
+    final direction = Directionality.of(context);
+    final replayGain = context.select((PlayerCubit? player) =>
+        player?.musicSound.replayGainSupported ?? false);
+    late final entries = [
+      ...musicSettingsSearchEntries(
+        locals,
+        television: television,
+        direction: direction,
+        showTransitionDuration: showTransitionDuration,
+        showVolumeRise: showVolumeRise,
+        showReplayGain: replayGain,
+        showDownloadFolder: showsMusicDownloadFolder,
+      ),
+      ...generalSettingsSearchEntries(locals, television: television),
+    ];
+    return ValueListenableBuilder<TextEditingValue>(
+      valueListenable: _query,
+      builder: (_, value, __) {
+        final query = value.text.trim();
+        return _buildSearch(locals, query,
+            query.isEmpty ? const [] : searchSettings(query, entries));
+      },
+    );
+  }
+
+  Widget _buildSearch(AppLocalizations locals, String query,
+      List<SettingsSearchEntry> results) {
+    final television = widget.television;
     final clear = _query.text.isEmpty
         ? null
         : IconButton(
@@ -113,13 +113,18 @@ class _SettingsSearchScreenState extends State<SettingsSearchScreen> {
                       InputDecoration(label: Text(locals.settingsSearch)),
                 ),
               ),
+              VoiceSearchInput(
+                controller: _query,
+                focusNode: _inputFocus,
+                builder: (_, mic) => mic ?? const SizedBox.shrink(),
+              ),
               if (clear != null) clear,
             ],
           )
         : Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: TextField(
-              key: const ValueKey('settings-search-input'),
+            child: VoiceSearchField(
+              fieldKey: const ValueKey('settings-search-input'),
               autofocus: true,
               focusNode: _inputFocus,
               controller: _query,
@@ -164,8 +169,7 @@ class _SettingsSearchScreenState extends State<SettingsSearchScreen> {
       appBar: AppBar(title: Text(locals.settingsSearch)),
       body: television
           ? TvOverscan(
-              child:
-                  Shortcuts(shortcuts: _remoteSelectShortcuts, child: content))
+              child: Shortcuts(shortcuts: selectKeyShortcuts, child: content))
           : content,
     );
   }
@@ -242,7 +246,7 @@ class _SettingsSearchDestinationState
 
   @override
   Widget build(BuildContext context) => Shortcuts(
-        shortcuts: _remoteSelectShortcuts,
+        shortcuts: selectKeyShortcuts,
         child: widget.entry.destination(context, _target),
       );
 }

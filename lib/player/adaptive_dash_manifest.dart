@@ -18,22 +18,42 @@ const _escape = HtmlEscape(HtmlEscapeMode.element);
       : null;
 }
 
+/// A repeated itag can refer to distinct audio renditions. Each representation
+/// needs its own provider identity, which an ordinary generated MPD lacks.
+bool hasRepeatedAudioItag(Iterable<AdaptiveFormat> formats) {
+  final urls = <String, String>{};
+  for (final format in formats) {
+    if (!format.type.trim().toLowerCase().startsWith('audio/')) continue;
+    final previous = urls[format.itag];
+    if (previous != null && previous != format.url) return true;
+    urls[format.itag] = format.url;
+  }
+  return false;
+}
+
 /// Builds a VOD manifest from the byte ranges of the instance's adaptive tracks.
 /// [resolveMediaUrl] applies the same URL and proxy policy as ordinary playback.
 String? buildAdaptiveDashManifest({
   required Iterable<AdaptiveFormat> formats,
   required Duration duration,
   required String? Function(String) resolveMediaUrl,
+  bool requireConsecutiveRanges = false,
+  bool requireAllVideoFormats = false,
 }) {
-  if (duration <= Duration.zero) return null;
+  if (duration <= Duration.zero || hasRepeatedAudioItag(formats)) return null;
 
   final groups = <(String mime, String codecFamily), List<String>>{};
   final itags = <int>{};
+  var missingVideos = 0;
   for (final format in formats) {
+    if (requireAllVideoFormats &&
+        format.type.trim().toLowerCase().startsWith('video/')) {
+      missingVideos++;
+    }
     final type = _mediaType.firstMatch(format.type.trim());
     final itag = int.tryParse(format.itag);
     final bitrate = int.tryParse(format.bitrate ?? '');
-    final length = int.tryParse(format.clen);
+    final length = int.tryParse(format.clen ?? '');
     final init = _parseRange(format.init);
     final index = _parseRange(format.index);
     if (type == null ||
@@ -48,6 +68,7 @@ String? buildAdaptiveDashManifest({
         index == null ||
         init.start != 0 ||
         init.end >= index.start ||
+        (requireConsecutiveRanges && index.start - init.end != 1) ||
         index.end >= length) {
       continue;
     }
@@ -84,6 +105,7 @@ String? buildAdaptiveDashManifest({
 
     final url = resolveMediaUrl(format.url);
     if (url == null) continue;
+    if (requireAllVideoFormats && mime.startsWith('video/')) missingVideos--;
     itags.add(itag);
     groups.putIfAbsent((mime, family), () => []).add(
         '<Representation id="$itag" bandwidth="$bitrate" codecs="$codec"$dimensions>'
@@ -93,7 +115,9 @@ String? buildAdaptiveDashManifest({
         '</SegmentBase></Representation>');
   }
 
-  if (!groups.keys.any((group) => group.$1.startsWith('video/')) ||
+  // Do not replace a working instance manifest with a partial quality menu.
+  if (missingVideos != 0 ||
+      !groups.keys.any((group) => group.$1.startsWith('video/')) ||
       !groups.keys.any((group) => group.$1.startsWith('audio/'))) {
     return null;
   }

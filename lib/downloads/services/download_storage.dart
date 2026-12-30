@@ -4,8 +4,6 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 import '../../music/models/music_file_audio_format.dart';
 import '../models/downloaded_video.dart';
@@ -133,15 +131,6 @@ class DownloadStorage {
       !file.audioOnly &&
       (file.storageUri == null) == (file.folderUri == null);
 
-  static Future<String> _privateMusicFolder(String profileId) async =>
-      p.joinAll([
-        (await getApplicationDocumentsDirectory()).path,
-        ...privateDownloadFolderSegments(profileId),
-      ]);
-
-  static String _privateMusicUri(String folder, DownloadedVideo file) =>
-      Uri.file(p.join(folder, '${file.videoId}.${file.extension}')).toString();
-
   Future<String?> musicFileProof(DownloadedVideo file,
           {bool verifyCompletion = false}) async =>
       _readyMusicFile(file, file.profileId)
@@ -156,8 +145,6 @@ class DownloadStorage {
       return null;
     }
     final proofs = await _probeFiles(file.profileId, [file],
-        privateUri: (file) async =>
-            Uri.file(await file.effectivePath).toString(),
         expectedSha256: verifyCompletion
             ? file.verifiedEditedSha256 ?? file.playbackProvenance?.sha256
             : null);
@@ -167,19 +154,13 @@ class DownloadStorage {
   /// Checks that completed owned files are still readable and captures an
   /// opaque native descriptor identity without reading their audio bytes.
   Future<List<MusicFileProbe>> probeMusicFiles(
-      String profileId, Iterable<DownloadedVideo> downloads,
-      {bool includeFileDates = false}) {
-    String? privateFolder;
-    return _probeFiles(
-      profileId,
-      downloads.where((file) => _readyMusicFile(file, profileId)),
-      includeFileDates: includeFileDates,
-      privateUri: (file) async {
-        privateFolder ??= await _privateMusicFolder(profileId);
-        return _privateMusicUri(privateFolder!, file);
-      },
-    );
-  }
+          String profileId, Iterable<DownloadedVideo> downloads,
+          {bool includeFileDates = false}) =>
+      _probeFiles(
+        profileId,
+        downloads.where((file) => _readyMusicFile(file, profileId)),
+        includeFileDates: includeFileDates,
+      );
 
   /// Probes completed video files through the same owned storage descriptors.
   Future<List<DownloadedVideo>> probeVideoFiles(
@@ -187,7 +168,6 @@ class DownloadStorage {
     final probes = await _probeFiles(
       profileId,
       downloads.where((file) => isReadyVideoFile(file, profileId)),
-      privateUri: (file) async => Uri.file(await file.effectivePath).toString(),
     );
     return probes.map((probe) => probe.download).toList();
   }
@@ -216,7 +196,7 @@ class DownloadStorage {
 
     try {
       final uri = file.storageUri ??
-          _privateMusicUri(await _privateMusicFolder(profileId), file);
+          await PrivateDownloadPaths(profileId, createFolder: false).uri(file);
       final expectedLength = file.playbackProvenance?.byteLength;
       final available = await _channel.invokeMapMethod<String, Object?>(
         'probeMusicFiles',
@@ -290,10 +270,9 @@ class DownloadStorage {
 
   Future<List<DownloadFileProbe>> _probeFiles(
       String profileId, Iterable<DownloadedVideo> downloads,
-      {required Future<String> Function(DownloadedVideo) privateUri,
-      bool includeFileDates = false,
-      String? expectedSha256}) async {
+      {bool includeFileDates = false, String? expectedSha256}) async {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return [];
+    final paths = PrivateDownloadPaths(profileId, createFolder: false);
     final files = downloads.toList(growable: false);
     final result = <DownloadFileProbe>[];
     for (var start = 0; start < files.length; start += 64) {
@@ -301,7 +280,7 @@ class DownloadStorage {
       for (final file in files.skip(start).take(64)) {
         try {
           if ((file.storageUri == null) != (file.folderUri == null)) continue;
-          final uri = file.storageUri ?? await privateUri(file);
+          final uri = file.storageUri ?? await paths.uri(file);
           batch[file.videoId] = (file: file, uri: uri);
         } on Exception {
           // A missing private destination does not affect other downloads.
@@ -393,7 +372,8 @@ class DownloadStorage {
     }
     try {
       final uri = file.storageUri ??
-          _privateMusicUri(await _privateMusicFolder(file.profileId), file);
+          await PrivateDownloadPaths(file.profileId, createFolder: false)
+              .uri(file);
       if (!isCurrent()) return null;
       return {
         'profileId': file.profileId,
@@ -449,6 +429,14 @@ class DownloadStorage {
     return null;
   }
 
+  /// False means the file is missing or empty. A provider/grant failure throws.
+  Future<bool> isDocumentPlayable(String uri, {String? folderUri}) async {
+    final playable = await _channel.invokeMethod<bool>(
+        'isDocumentPlayable', {'uri': uri, 'folderUri': folderUri});
+    if (playable == null) throw PlatformException(code: 'DOWNLOAD_STORAGE');
+    return playable;
+  }
+
   Future<void> checkFolder(String uri) =>
       _channel.invokeMethod<void>('checkFolder', {'uri': uri});
 
@@ -466,22 +454,31 @@ class DownloadStorage {
     return uri;
   }
 
-  Future<void> writeDocument(String source, String uri, CancelToken token) =>
-      _copy('writeDocument', {'source': source, 'uri': uri}, token);
+  Future<void> writeDocument(String source, String uri, CancelToken token,
+          {bool pendingOnly = false}) =>
+      _transfer<void>(
+          'writeDocument',
+          {
+            'source': source,
+            'uri': uri,
+            if (pendingOnly) 'pendingOnly': true,
+          },
+          token);
 
   Future<void> readDocument(
           String uri, String folder, String destination, CancelToken token) =>
-      _copy('readDocument',
+      _transfer<void>('readDocument',
           {'uri': uri, 'folderUri': folder, 'destination': destination}, token);
 
-  Future<void> _copy(
-      String method, Map<String, String> arguments, CancelToken token) async {
+  Future<T?> _transfer<T>(
+      String method, Map<String, Object> arguments, CancelToken token) async {
     final id = '${++_nextWrite}';
     if (token.isCancelled) throw token.cancelError!;
     var finished = false;
-    final writing =
-        _channel.invokeMethod<void>(method, {...arguments, 'id': id});
-    // Native copying stays off the UI thread and can be stopped by pause/delete.
+    final operation =
+        _channel.invokeMethod<T>(method, {...arguments, 'id': id});
+    // cancelWrite acknowledges the signal. The original operation settles
+    // after native I/O has released its handles.
     token.whenCancel.then((_) async {
       if (finished) return;
       try {
@@ -493,15 +490,20 @@ class DownloadStorage {
       }
     });
     try {
-      await writing;
+      final value = await operation;
       if (token.isCancelled) throw token.cancelError!;
+      return value;
+    } on PlatformException {
+      if (token.isCancelled) throw token.cancelError!;
+      rethrow;
     } finally {
       finished = true;
     }
   }
 
-  Future<void> deleteDocument(String uri) =>
-      _channel.invokeMethod<void>('deleteDocument', {'uri': uri});
+  Future<void> deleteDocument(String uri, {bool pendingOnly = false}) =>
+      _channel.invokeMethod<void>(
+          'deleteDocument', {'uri': uri, if (pendingOnly) 'pendingOnly': true});
 
   /// Metadata only. Zero includes confirmed absence. An inaccessible document
   /// or a provider without a size is unknown.
@@ -511,20 +513,27 @@ class DownloadStorage {
     return size is int && size >= 0 ? size : null;
   }
 
-  /// False only when the exported file is confirmed absent from this destination.
-  Future<bool> exportExists(String uri, String folderUri) async {
-    final exists = await _channel.invokeMethod<bool>(
-        'exportExists', {'uri': uri, 'folderUri': folderUri});
+  /// A provisional MediaStore receipt also returns false for an owned pending row.
+  Future<bool> exportExists(String uri, String folderUri,
+      {bool provisional = false}) async {
+    final exists = await _channel.invokeMethod<bool>('exportExists', {
+      'uri': uri,
+      'folderUri': folderUri,
+      if (provisional) 'provisional': true,
+    });
     if (exists == null) throw PlatformException(code: 'DOWNLOAD_STORAGE');
     return exists;
   }
 
   /// Fingerprints the completed owned document, never a path supplied by media.
   Future<({int byteLength, String sha256})?> inspectDocument(
-      String uri, String folderUri) async {
-    final value = await _channel.invokeMapMethod<String, dynamic>(
-        'inspectDocument', {'uri': uri, 'folderUri': folderUri});
-    if (value == null ||
+      String uri, String folderUri,
+      {CancelToken? cancelToken}) async {
+    final arguments = {'uri': uri, 'folderUri': folderUri};
+    final value = cancelToken == null
+        ? await _channel.invokeMethod<Object?>('inspectDocument', arguments)
+        : await _transfer<Object?>('inspectDocument', arguments, cancelToken);
+    if (value is! Map ||
         value['byteLength'] is! int ||
         value['sha256'] is! String) {
       return null;

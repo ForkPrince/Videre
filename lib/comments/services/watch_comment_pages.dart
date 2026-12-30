@@ -18,6 +18,12 @@ class WatchCommentPages {
 
   final SembastSqfDb _owner;
 
+  bool mayHaveThread(String videoId) =>
+      _owner.watchCommentPagesStore
+          .record('active')
+          .getSync(_owner.db)?['videoId'] ==
+      videoId;
+
   Future<String?> open(
       Server savedAccount, Server requestAccount, String videoId,
       {required bool Function() isCurrent}) async {
@@ -94,12 +100,12 @@ class WatchCommentPages {
       return null;
     }
 
-    final seen = <String?>{};
+    final consumed = <String>{};
     final comments = <Comment>[];
     int? count;
     var found = false;
     var cursor = continuation;
-    while (seen.add(cursor)) {
+    while (true) {
       final row = store.record(_pageKey(sort, cursor)).getSync(_owner.db);
       final encoded = row?['page'];
       if (encoded is! String) break;
@@ -111,8 +117,11 @@ class WatchCommentPages {
         found = true;
         comments.addAll(page.comments);
         count = page.commentCount ?? count;
+        if (cursor != null) consumed.add(cursor);
         cursor = page.continuation;
-        if (cursor == null || seen.contains(cursor)) {
+        if (cursor == null ||
+            cursor.trim().isEmpty ||
+            consumed.contains(cursor)) {
           cursor = null;
           break;
         }
@@ -122,7 +131,10 @@ class WatchCommentPages {
         break;
       }
     }
-    return found ? VideoComments(count, videoId, cursor, comments) : null;
+    return found
+        ? VideoComments(count, videoId, cursor, comments,
+            consumedContinuations: consumed)
+        : null;
   }
 
   Future<void> save(

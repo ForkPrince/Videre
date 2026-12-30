@@ -8,12 +8,11 @@ import 'package:clipious/main.dart' show isTv;
 import 'package:clipious/music/views/screens/music.dart';
 import 'package:clipious/music/views/screens/music_library.dart';
 import 'package:clipious/player/states/player.dart';
-import 'package:clipious/player/views/tv/screens/tv_player_view.dart';
 import 'package:clipious/playlists/models/playlist.dart';
 import 'package:clipious/playlists/models/playlist_reference.dart';
 import 'package:clipious/playlists/views/screens/playlist.dart';
 import 'package:clipious/playlists/views/tv/screens/playlist.dart';
-import 'package:clipious/utils.dart' show selectKeys;
+import 'package:clipious/utils.dart' show selectKeyShortcuts;
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
@@ -121,10 +120,7 @@ class _MusicListeningStatisticsPageState
       body: SafeArea(top: false, child: isTv ? TvOverscan(child: body) : body),
     );
     return Shortcuts(
-      shortcuts: {
-        for (final key in selectKeys)
-          SingleActivator(key): const ActivateIntent(),
-      },
+      shortcuts: selectKeyShortcuts,
       child: page,
     );
   }
@@ -182,22 +178,36 @@ class _MusicListeningStatisticsPageState
             queueTitle: queueTitle);
       case MusicListeningSource.device:
         final library = LocalMusicLibrary.instance;
+        final route = ModalRoute.of(context);
+        final player = context.read<PlayerCubit?>();
+        final app = context.read<AppCubit>();
+        final database = db;
+        bool sameOwner() =>
+            !app.isClosed &&
+            identical(db, database) &&
+            database.profileId == _session.profileId &&
+            _matchesSession(app.state);
         await library.loadForPlayback([event.trackId]);
-        if (!mounted ||
-            !current() ||
-            ModalRoute.of(context)?.isCurrent == false) {
-          return;
-        }
+        if (!current() || !sameOwner()) return;
         final selection = library.selectionId;
         final track = library.visibleTrackById(event.trackId);
         if (track == null || !library.acceptsSessionSelection(selection)) {
           throw StateError('Ranked device recording is unavailable');
         }
-        await MusicScreen.playOnDeviceTracks(
-            context, [OnDeviceMusicEntry.device(track)],
-            queueTitle: queueTitle,
-            isCurrent: () =>
-                current() && library.acceptsSessionSelection(selection));
+        final tracks = [OnDeviceMusicEntry.device(track)];
+        bool available() =>
+            current() &&
+            sameOwner() &&
+            library.acceptsSessionSelection(selection);
+        if (route?.isActive == false) {
+          if (player != null && !player.isClosed && player.ownsAudioDecoder) {
+            await player.playOnDeviceMusic(tracks,
+                queueTitle: queueTitle, isCurrent: available);
+          }
+        } else if (mounted && route?.isCurrent != false) {
+          await MusicScreen.playOnDeviceTracks(context, tracks,
+              queueTitle: queueTitle, isCurrent: available);
+        }
       case MusicListeningSource.download:
         final owner = db.forProfile(_session.profileId);
         final download = event.entry.replayDownload(owner);
@@ -212,14 +222,8 @@ class _MusicListeningStatisticsPageState
                     explicitMusicDownload: musicDownloadFingerprint(download)),
               ],
               queueTitle: queueTitle);
-        } else if (isTv) {
-          await Navigator.of(context).push<void>(MaterialPageRoute(
-              builder: (_) => TvPlayerScreen.download(
-                  download: download, fromMusic: true)));
         } else {
-          await context
-              .read<PlayerCubit>()
-              .playOfflineVideos([download], fromMusic: true);
+          await MusicScreen.playLegacyMusicDownload(context, download);
         }
     }
   }

@@ -1,3 +1,5 @@
+import '../../utils/timeline.dart';
+
 enum VideoTranscriptLineType { heading, regular }
 
 class VideoTranscriptLine {
@@ -12,6 +14,31 @@ class VideoTranscriptLine {
     required this.endMs,
     required this.text,
   });
+}
+
+/// Maps playback time to a row without changing the transcript's display order.
+class TranscriptLineIndex {
+  final List<({int startMs, int row})> _cues;
+
+  TranscriptLineIndex(List<VideoTranscriptLine> lines)
+      : _cues = [
+          for (final (row, line) in lines.indexed)
+            if (line.type == VideoTranscriptLineType.regular &&
+                line.startMs >= 0)
+              (startMs: line.startMs, row: row),
+        ] {
+    _cues.sort((a, b) {
+      final time = a.startMs.compareTo(b.startMs);
+      return time != 0 ? time : a.row.compareTo(b.row);
+    });
+  }
+
+  /// Keep the latest spoken line until the next start, even if its provider
+  /// supplied a placeholder end time. At equal starts the last source row wins.
+  int? at(int positionMs) {
+    final index = activeTimelineIndex(_cues, positionMs, (cue) => cue.startMs);
+    return index < 0 ? null : _cues[index].row;
+  }
 }
 
 class VideoTranscript {

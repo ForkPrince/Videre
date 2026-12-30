@@ -14,6 +14,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.Callback
 import okhttp3.Dns
 import okhttp3.Interceptor
@@ -109,7 +110,7 @@ private class OnionGuardSelector(private val delegate: ProxySelector?) : ProxySe
 
 /** Media3 creates independent calls for manifest children, so their credential
  * origin must be anchored to the original media source rather than each call. */
-private data class SourceHeaderScope(val origin: HttpUrl?, val names: Set<String>)
+internal data class SourceHeaderScope(val origin: HttpUrl?, val names: Set<String>)
 
 internal fun sameOrigin(left: HttpUrl, right: HttpUrl): Boolean =
     left.scheme == right.scheme && left.host == right.host && left.port == right.port
@@ -122,7 +123,8 @@ private class ReadHeaderAttempt(var started: Boolean = false, var responseReceiv
 private class ReadHeaderEofRecovery : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()
-        if (original.method !in setOf("GET", "HEAD") || original.body != null) return chain.proceed(original)
+        if (original.method !in setOf("GET", "HEAD") || original.body != null ||
+            original.tag(MusicOpeningRequest::class.java) != null) return chain.proceed(original)
         val attempt = ReadHeaderAttempt()
         val request = original.newBuilder().tag(ReadHeaderAttempt::class.java, attempt).build()
         return try {
@@ -142,6 +144,7 @@ private class ReadHeaderEofRecovery : Interceptor {
 internal class PolicyCallFactory : Call.Factory {
     private val lock = Any()
     private var client: OkHttpClient? = null
+    private var openingClient: OkHttpClient? = null
     private val calls = mutableSetOf<Call>()
 
     fun configure(policy: ProxyPolicy) {
@@ -156,6 +159,12 @@ internal class PolicyCallFactory : Call.Factory {
             .addInterceptor(ReadHeaderEofRecovery())
             .addInterceptor(NerdVpnRecoveryInterceptor())
             .addInterceptor(NadekoMediaRefusal.interceptor)
+            .addInterceptor(CompanionMusicOpeningRedirect())
+            .addNetworkInterceptor { chain ->
+                val request = chain.request()
+                request.tag(MusicOpeningRequest::class.java)?.beginExchange(request.url)
+                chain.proceed(request)
+            }
             .addNetworkInterceptor(YoutubeRedirectGuard())
             .addNetworkInterceptor(PodcastRedirectGuard())
             .addNetworkInterceptor(SelectedOriginRedirectGuard())
@@ -185,9 +194,15 @@ internal class PolicyCallFactory : Call.Factory {
                 // read, while those handlers may inspect a returned body.
                 attempt?.started = true
                 attempt?.responseReceived = false
-                val response = chain.proceed(chain.request())
+                val request = chain.request()
+                val range = request.tag(MusicOpeningRequest::class.java)?.pausedRange
+                if (range != null && request.headers.values("Range") != listOf("bytes=${range.first}-${range.last}")) {
+                    pausedProxyLog(false, "range", "request_invalid")
+                    throw IOException("Invalid paused media range request.")
+                }
+                val response = chain.proceed(request)
                 attempt?.responseReceived = true
-                response
+                if (range == null) response else validatePausedRangeResponse(response, range, chain.call()::cancel)
             }
         if (policy.enabled) {
             builder.proxySelector(SocksOnlySelector(policy))
@@ -205,12 +220,17 @@ internal class PolicyCallFactory : Call.Factory {
         synchronized(lock) {
             invalidateLocked()
             client = nextClient
+            // A pooled player connection may belong to a prior default route.
+            openingClient = nextClient.newBuilder()
+                .followRedirects(false)
+                .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
         }
     }
 
     fun block() = synchronized(lock) {
         invalidateLocked()
         client = null
+        openingClient = null
     }
 
     private fun invalidateLocked() {
@@ -219,6 +239,7 @@ internal class PolicyCallFactory : Call.Factory {
         calls.toList().forEach(Call::cancel)
         calls.clear()
         client?.connectionPool?.evictAll()
+        openingClient?.connectionPool?.evictAll()
     }
 
     /** Interrupt native media bodies before their cache readers are closed.
@@ -237,7 +258,8 @@ internal class PolicyCallFactory : Call.Factory {
     }
 
     override fun newCall(request: Request): Call = synchronized(lock) {
-        val active = client ?: throw IOException("SOCKS5 transport settings have not been loaded or are invalid.")
+        val selected = if (request.tag(MusicOpeningRequest::class.java) != null) openingClient else client
+        val active = selected ?: throw IOException("SOCKS5 transport settings have not been loaded or are invalid.")
         trackCall(active.newCall(prepareSelectedOriginRequest(prepareGatewayRequest(request))))
     }
 

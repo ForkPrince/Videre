@@ -1,5 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:clipious/videos/models/dearrow.dart';
+import 'package:clipious/videos/views/components/feed_video_branding.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/downloads/states/download_manager.dart';
@@ -16,14 +19,19 @@ import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
+import 'package:clipious/videos/models/db/history_video_cache.dart';
+import 'package:clipious/videos/models/db/progress.dart';
 import 'package:clipious/videos/models/sponsor_segment_types.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/watch_video_selection.dart';
+import 'package:clipious/videos/services/watch_history.dart';
 import 'package:clipious/videos/states/video.dart';
 import 'package:clipious/videos/views/components/compact_video.dart';
 import 'package:clipious/videos/views/components/offline_video_thumbnail.dart';
+import 'package:clipious/videos/views/components/recommended_videos.dart';
 import 'package:clipious/videos/views/components/video_in_list.dart';
 import 'package:clipious/videos/views/components/video_metrics.dart';
+import 'package:clipious/videos/views/components/video_watch_progress.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -45,6 +53,17 @@ class _CardRouter extends AppRouter {
       {OnNavigationFailure? onFailure}) async {
     pushed = route;
     return null;
+  }
+}
+
+class _DelayedBranding extends Service {
+  final requests = <String, Completer<DeArrow?>>{};
+  final calls = <String>[];
+
+  @override
+  Future<DeArrow?> getDeArrow(String videoId) {
+    calls.add(videoId);
+    return (requests[videoId] ??= Completer<DeArrow?>()).future;
   }
 }
 
@@ -140,6 +159,67 @@ void main() {
     publishedText: '2 days ago',
   );
 
+  testWidgets('visible feed cards render before each optional branding result',
+      (tester) async {
+    final original = service;
+    final api = _DelayedBranding();
+    service = api;
+    final controller = VisibilityDetectorController.instance;
+    final previousInterval = controller.updateInterval;
+    controller.updateInterval = Duration.zero;
+    addTearDown(() {
+      controller.updateInterval = previousInterval;
+      service = original;
+    });
+    await tester.runAsync(() => settings.setDearrow(true));
+    Widget card(String id, String author, {bool filtered = false}) =>
+        FeedVideoBranding(
+          video: Video(
+              videoId: id,
+              title: 'Original $id',
+              author: author,
+              isListed: true,
+              filtered: filtered),
+          builder: (item) => Text('${item.title} by ${item.author}'),
+        );
+
+    await show(
+        tester,
+        Column(children: [
+          card('one', 'first'),
+          card('one', 'second'),
+          card('two', 'third'),
+          card('three', 'fourth'),
+          card('four', 'fifth'),
+          card('filtered', 'sixth', filtered: true),
+          Offstage(child: card('offscreen', 'seventh')),
+        ]));
+    expect(find.text('Original one by first'), findsOneWidget);
+    expect(find.text('Original one by second'), findsOneWidget);
+    expect(api.calls.toSet().length, 3);
+    expect(api.calls.length, 3);
+    expect(api.calls, isNot(contains('filtered')));
+    expect(api.calls, isNot(contains('offscreen')));
+    final completed = api.calls.contains('one') ? 'one' : api.calls.first;
+    api.requests[completed]!.complete(DeArrow(titles: [
+      DeArrowTitle(
+          title: 'Improved $completed',
+          original: false,
+          votes: 2,
+          locked: false)
+    ], thumbnails: []));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Improved $completed by '),
+        findsNWidgets(completed == 'one' ? 2 : 1));
+    expect(api.calls.toSet(), {'one', 'two', 'three', 'four'});
+    for (final request
+        in api.requests.values.where((value) => !value.isCompleted)) {
+      request.complete(null);
+    }
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('offline thumbnail keeps one lookup across equivalent rebuilds',
       (tester) async {
     const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
@@ -193,6 +273,135 @@ void main() {
     });
   }
 
+  testWidgets('portrait Watch verifies visible related rows before DeArrow',
+      (tester) async {
+    const origin = Server(url: 'https://watch.example');
+    const selected = Server(url: 'https://current.example');
+    const target = 'related0001';
+    const restricted = 'related0002';
+    const unlisted = 'related0003';
+    final controller = VisibilityDetectorController.instance;
+    final interval = controller.updateInterval;
+    controller.updateInterval = Duration.zero;
+    addTearDown(() => controller.updateInterval = interval);
+    final visibility = Completer<bool>();
+    final probes = <http.Request>[];
+    final branding = <String?>[];
+    useHttp(MockClient((request) async {
+      final id = request.url.pathSegments.last;
+      if (request.url.host == 'sponsor.ajay.app') {
+        branding.add(request.url.queryParameters['videoID']);
+        return http.Response(
+            '{"titles":[{"title":"Community title"}],"thumbnails":[]}', 200);
+      }
+      if (id == 'watchitem01') {
+        return http.Response(
+            jsonEncode({
+              'videoId': id,
+              'isListed': true,
+              'recommendedVideos': [
+                {'videoId': target, 'title': 'Original title'},
+                {'videoId': restricted, 'title': 'Unknown visibility'},
+                {'videoId': unlisted, 'title': 'Unlisted', 'isListed': false},
+              ],
+            }),
+            200);
+      }
+      probes.add(request);
+      return http.Response(
+          jsonEncode({
+            'videoId': id,
+            'isListed': id == target && await visibility.future,
+          }),
+          200,
+          request: request);
+    }));
+    final watch = (await tester.runAsync(() async {
+      await db.upsertServer(origin);
+      await db.useServer(origin);
+      final result = await service.getVideo('watchitem01');
+      await db.upsertServer(selected);
+      await db.useServer(selected);
+      return result;
+    }))!;
+    final item = watch.recommendedVideos.first;
+    expect(item.watchSource?.resolve(db)?.accountId, origin.accountId);
+    final related =
+        RecommendedVideos(video: watch, watchStyle: true, activeWatch: true);
+    await show(tester, related, width: 390);
+    expect(find.text('Original title'), findsOneWidget);
+    expect(probes, isEmpty);
+    await tester.runAsync(() => settings.setDearrow(true));
+    await tester.pumpAndSettle();
+    expect(probes.map((r) => r.url.pathSegments.last),
+        unorderedEquals([target, restricted]));
+    for (final request in probes) {
+      expect(request.url.origin, origin.url);
+      expect(request.url.queryParameters['fields'],
+          'videoId,isListed,title,paid,premium');
+      expect(request.followRedirects, isFalse);
+    }
+    expect(branding, isEmpty);
+    visibility.complete(true);
+    await tester.pumpAndSettle();
+    expect(branding, [target]);
+    final replacement = find.text('Community title');
+    expect(replacement, findsOneWidget);
+    final card = tester.widget<CompactVideo>(
+        find.ancestor(of: replacement, matching: find.byType(CompactVideo)));
+    expect(card.video?.watchSource, item.watchSource);
+    expect(card.video?.canRoutePublicly, isFalse);
+    expect(item.title, 'Original title');
+    expect(find.text('Unknown visibility'), findsOneWidget);
+    expect(find.text('Unlisted'), findsOneWidget);
+    await tester.runAsync(() => settings.setDearrow(false));
+    await tester.pumpAndSettle();
+    expect(find.text('Original title'), findsOneWidget);
+    expect(replacement, findsNothing);
+  });
+
+  testWidgets('a related card must stay visible to send its ID to DeArrow',
+      (tester) async {
+    const origin = Server(url: 'https://watch.example');
+    const id = 'related0001';
+    final row = WatchVideoSelection.bind(
+        const Video(videoId: id, title: 'Original title'), origin);
+    final controller = VisibilityDetectorController.instance;
+    final interval = controller.updateInterval;
+    controller.updateInterval = Duration.zero;
+    addTearDown(() => controller.updateInterval = interval);
+    await tester.runAsync(() async {
+      await db.upsertServer(origin);
+      await settings.setDearrow(true);
+    });
+    final visibility = Completer<void>();
+    final requests = <Uri>[];
+    useHttp(MockClient((request) async {
+      requests.add(request.url);
+      await visibility.future;
+      return http.Response('{"videoId":"$id","isListed":true}', 200,
+          request: request);
+    }));
+    final recommendations = RecommendedVideos(
+        video: Video(videoId: 'watchitem01', recommendedVideos: [row]),
+        watchStyle: true,
+        activeWatch: true);
+    Widget cards({required bool hidden}) => Column(children: [
+          // The same unknown row in another list must remain source-bound.
+          FeedVideoBranding(video: row, builder: (item) => Text(item.title!)),
+          Offstage(offstage: hidden, child: recommendations),
+        ]);
+    await show(tester, cards(hidden: true));
+    expect(requests, isEmpty);
+    await show(tester, cards(hidden: false));
+    expect(requests.single.origin, origin.url);
+    await show(tester, cards(hidden: true));
+    visibility.complete();
+    await tester.pumpAndSettle();
+    expect(requests, hasLength(1));
+    expect(find.text('Original title'), findsOneWidget);
+  });
+
   testWidgets('card overflow is an accessible separate action', (tester) async {
     var opened = 0;
     var menu = 0;
@@ -216,6 +425,153 @@ void main() {
     await tester.longPress(find.text(video.title!));
     expect(menu, 2);
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a refreshed card opens and offers the newly bound recording',
+      (tester) async {
+    final router = _CardRouter();
+    addTearDown(router.dispose);
+    Video? menu;
+    Widget card(Video entry) => StackRouterScope(
+          controller: router,
+          stateHash: 0,
+          child: VideoListItem(
+            key: ValueKey(entry.videoId),
+            video: entry,
+            showVideoModalSheet: (_, current) => menu = current,
+          ),
+        );
+    final bound = WatchVideoSelection.bind(
+        video.copyWith(title: 'Replacement', isListed: false),
+        const Server(url: 'https://protected.example'));
+    await show(tester, card(video.copyWith(isListed: true)));
+    await show(tester, card(bound));
+    await tester.tap(find.text(bound.title!));
+    final selection = (router.pushed as VideoRoute).args!.selection!;
+    expect(selection.publicContent, isFalse);
+    expect(selection.source, bound.watchSource);
+    await tester.tap(find.byType(IconButton));
+    expect(menu, bound);
+    final updated = bound.copyWith(title: 'Updated title');
+    await show(tester, card(updated));
+    await tester.longPress(find.text(updated.title!));
+    expect(menu, updated);
+  });
+
+  testWidgets('a refreshed filter hides the card until a new reveal',
+      (tester) async {
+    Widget card(Video entry) =>
+        VideoListItem(layout: VideoCardLayout.flowRow, video: entry);
+    await show(tester, card(video));
+    final filtered = video.copyWith(filtered: true);
+    await show(tester, card(filtered));
+    expect(find.text(video.title!), findsNothing);
+    await tester.tap(find.text('**********'));
+    await tester.pump();
+    await show(tester, card(filtered.copyWith()));
+    expect(find.text(video.title!), findsOneWidget);
+    await show(tester, card(filtered.copyWith(videoId: 'another')));
+    expect(find.text(video.title!), findsNothing);
+  });
+
+  testWidgets('a reveal survives fresh thumbnails only for the same occurrence',
+      (tester) async {
+    final history =
+        HistoryVideoCache(video.videoId, video.title!, video.author, '');
+    Widget card(String occurrence) => VideoListItem(
+        layout: VideoCardLayout.flowRow,
+        video: history
+            .toVideo()
+            .copyWith(filtered: true, queueEntryId: occurrence));
+    await show(tester, card('first'));
+    await tester.tap(find.text('**********'));
+    await tester.pump();
+    expect(find.text(video.title!), findsOneWidget);
+    await show(tester, card('first'));
+    expect(find.text(video.title!), findsOneWidget);
+    await show(tester, card('second'));
+    expect(find.text(video.title!), findsNothing);
+    await tester.tap(find.text('**********'));
+    await tester.pump();
+    expect(find.text(video.title!), findsOneWidget);
+    history.rememberPlaybackSource(
+        WatchVideoSelection.bind(
+            video, const Server(url: 'https://protected.example')),
+        profileId: db.profileId);
+    await show(tester, card('second'));
+    expect(find.text(video.title!), findsNothing);
+  });
+
+  testWidgets('compact progress only rebuilds when its own status changes',
+      (tester) async {
+    Future<void> save(String id, double progress) async {
+      await tester
+          .runAsync(() async => await db.saveProgress(Progress(progress, id)));
+      await tester.pump();
+    }
+
+    await save(video.videoId, 0.25);
+    await show(tester,
+        const VideoListItem(layout: VideoCardLayout.flowRow, video: video));
+    LinearProgressIndicator bar() => tester
+        .widget(find.byKey(ValueKey('video-watch-progress-${video.videoId}')));
+    final first = bar();
+    expect(first.value, 0.25);
+    await save('unrelated', 0.4);
+    expect(bar(), same(first));
+    await save(video.videoId, 0.5);
+    expect(bar().value, 0.5);
+    await save(video.videoId, 1);
+    expect(
+        find.byKey(ValueKey('video-watched-${video.videoId}')), findsOneWidget);
+  });
+
+  testWidgets('standalone progress follows only the current video',
+      (tester) async {
+    final history = WatchRepository.forDatabase(db)!;
+    final first = video.videoId;
+    const second = 'another';
+    final session = <String, int>{};
+    for (final id in [first, second]) {
+      session[id] = (await tester.runAsync(() => history.beginPlayback(id)))!;
+    }
+    Future<void> save(String id, double fraction) async {
+      expect(
+          await tester.runAsync(
+              () => history.recordPlayback(id, fraction, session[id]!)),
+          isTrue);
+      await tester.pump();
+    }
+
+    Future<void> display(String id) => show(
+        tester, SizedBox(height: 60, child: VideoWatchProgress(videoId: id)));
+    LinearProgressIndicator bar(String id) =>
+        tester.widget(find.byKey(ValueKey('video-watch-progress-$id')));
+
+    await save(first, 0.2);
+    await save(second, 0.3);
+    await display(first);
+    final row = find.byType(VideoWatchProgress);
+    final element = tester.element(row);
+    final initial = bar(first);
+    expect(initial.value, 0.2);
+    await save(second, 0.4);
+    expect(bar(first), same(initial));
+    await save(first, 0.5);
+    expect(bar(first).value, 0.5);
+    await display(second);
+    expect(tester.element(row), same(element));
+    final switched = bar(second);
+    expect(switched.value, 0.4);
+    await save(first, 0.6);
+    expect(bar(second), same(switched));
+    await save(second, 0.7);
+    expect(bar(second).value, 0.7);
+    await save(second, 1);
+    expect(find.byKey(const ValueKey('video-watched-another')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    playbackHistoryRevision.positionChanged(second);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('a public card picks an instance for its own video',
@@ -263,12 +619,13 @@ void main() {
 
   testWidgets('a card tap marks an explicit watch when autoplay is enabled',
       (tester) async {
-    for (final autoplay in [false, true]) {
+    for (final autoplay in [null, false, true]) {
       final router = _CardRouter();
       final cardSettings = TestSettingsCubit(
           SettingsState.init().copyWith(settings: {
-            playerAutoplayOnLoad:
-                SettingsValue(playerAutoplayOnLoad, '$autoplay'),
+            if (autoplay != null)
+              playerAutoplayOnLoad:
+                  SettingsValue(playerAutoplayOnLoad, '$autoplay'),
           }),
           app);
       addTearDown(router.dispose);
@@ -285,7 +642,7 @@ void main() {
       await tester.tap(find.text(video.title!));
       final route = router.pushed as VideoRoute;
       expect(route.args?.videoId, video.videoId);
-      expect(route.args?.playNow, autoplay ? true : null);
+      expect(route.args?.playNow, autoplay != false ? true : null);
       await tester.pumpWidget(const SizedBox.shrink());
     }
   });
@@ -506,6 +863,54 @@ void main() {
     expect(find.text('No transcript text available'), findsOneWidget);
     expect(requests.single.path, '/api/v1/videos/flow-card');
     expect(copied, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a root dialog suppresses a nested transcript copy until retried',
+      (tester) async {
+    await tester.runAsync(
+        () => db.upsertServer(const Server(url: 'https://source.example')));
+    final response = Completer<http.Response>();
+    useHttp(MockClient((request) async {
+      if (request.url.path == '/api/v1/videos/flow-card') {
+        return http.Response(
+            '{"videoId":"flow-card","captions":[{"label":"English","languageCode":"en","url":"/captions/en"}]}',
+            200);
+      }
+      return response.future;
+    }));
+    final copied = recordClipboardWrites();
+    const card =
+        Align(alignment: Alignment.topLeft, child: VideoListItem(video: video));
+    await show(
+        tester,
+        Navigator(
+            onGenerateRoute: (_) =>
+                MaterialPageRoute<void>(builder: (_) => card)));
+    await tester.longPress(find.text(video.title!));
+    await tester.pumpAndSettle();
+    final copy = find.text('Copy transcript');
+    await tester.ensureVisible(copy);
+    await tester.tap(copy);
+    await tester.pump();
+    expect(find.text('Loading transcript…'), findsOneWidget);
+    unawaited(showDialog<void>(
+        context: tester.element(copy),
+        builder: (_) => const AlertDialog(title: Text('Root dialog'))));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    response.complete(http.Response(
+        '{"transcript":{"body":[{"startMs":1000,"endMs":2000,"line":"Example."}]}}',
+        200));
+    await tester.pumpAndSettle();
+    expect(copied, isEmpty);
+    Navigator.pop(tester.element(find.text('Root dialog')));
+    await tester.pumpAndSettle();
+    expect(find.text('Transcript copied'), findsNothing);
+    await tester.tap(copy);
+    await tester.pumpAndSettle();
+    expect(copied, ['Example.']);
+    expect(find.text('Transcript copied'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

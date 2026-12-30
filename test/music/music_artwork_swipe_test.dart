@@ -11,6 +11,7 @@ import 'package:clipious/music/views/components/music_track_swipe.dart';
 import 'package:clipious/player/states/player.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
+import 'package:clipious/videos/models/ided_video.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:flutter/gestures.dart'
@@ -28,6 +29,25 @@ class _Player extends TestPlayerCubit {
 
   int skips = 0;
   int toggles = 0;
+  int neighborLookups = 0;
+  int replacements = 0;
+  @override
+  int get playlistGeneration => super.playlistGeneration + replacements;
+
+  @override
+  bool playlistComplete = true;
+
+  @override
+  IdedVideo? adjacentMusicEntry(
+      {required bool previous,
+      bool applyPreviousPolicy = false,
+      bool automatic = false}) {
+    neighborLookups++;
+    return super.adjacentMusicEntry(
+        previous: previous,
+        applyPreviousPolicy: applyPreviousPolicy,
+        automatic: automatic);
+  }
 
   Future<void> seed(PlayerState value) async {
     await TestWidgetsFlutterBinding.instance.runAsync(() async => emit(value));
@@ -186,6 +206,65 @@ void main() {
     expect(steps, isEmpty);
   });
 
+  testWidgets('reuse the adjacent artwork during drag and snap-back',
+      (tester) async {
+    await pump(tester);
+    final cover = find.byType(MusicTrackSwipe);
+    final preview = find.byWidgetPredicate(
+        (widget) => widget is MusicPlaybackArtwork && widget.video == next);
+    final previews = Set<MusicPlaybackArtwork>.identity();
+    final gesture = await tester.startGesture(tester.getCenter(cover));
+    await gesture.moveBy(const Offset(-40, 0));
+    for (var frame = 0; frame < 8; frame++) {
+      await gesture.moveBy(const Offset(-2, 0));
+      await tester.pump(const Duration(milliseconds: 16));
+      previews.add(tester.widget(preview));
+    }
+    await gesture.cancel();
+    await tester.pump();
+    for (var frame = 0; frame < 24 && preview.evaluate().isNotEmpty; frame++) {
+      previews.add(tester.widget(preview));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(preview, findsNothing);
+    expect(previews, hasLength(1));
+    expect(player.skips, 0);
+
+    final again = await tester.startGesture(tester.getCenter(cover));
+    await again.moveBy(const Offset(-40, 0));
+    await tester.pump();
+    expect(tester.widget(preview), isNot(same(previews.single)));
+    await again.cancel();
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('a held preview follows playback updates and RTL drag reversals',
+      (tester) async {
+    final previous = song.copyWith(videoId: 'previous');
+    await player.seed(player.state.copyWith(
+        videos: [previous, song, next], playedVideos: [previous.videoId]));
+    await pump(tester, direction: TextDirection.rtl);
+    final cover = find.byType(MusicTrackSwipe);
+    Finder drawing(Video video) => find.byWidgetPredicate(
+        (widget) => widget is MusicPlaybackArtwork && widget.video == video);
+    final gesture = await tester.startGesture(tester.getCenter(cover));
+    await gesture.moveBy(const Offset(60, 0));
+    await tester.pump();
+    final paused = tester.getRect(drawing(next));
+    await player.seed(player.state.copyWith(isPlaying: true));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(drawing(next)).width, greaterThan(paused.width));
+
+    await gesture.moveBy(const Offset(-120, 0));
+    await tester.pump();
+    expect(drawing(next), findsNothing);
+    expect(drawing(previous), findsOneWidget);
+    await gesture.cancel();
+    await tester.pumpAndSettle();
+    expect(drawing(previous), findsNothing);
+    expect(player.skips, 0);
+  });
+
   for (final compact in [false, true]) {
     testWidgets(
         'cancel an accepted ${compact ? 'compact' : 'cover'} drag past its skip threshold',
@@ -217,6 +296,80 @@ void main() {
       expect(player.skips, 1);
     });
   }
+
+  testWidgets(
+      'mini swipes refresh at the restart threshold and queue edits only',
+      (tester) async {
+    await tester.runAsync(() => settings.setMusicPreviousTrackPolicy(
+        MusicPreviousTrackPolicy.restartCurrentAfterThreshold));
+    await pump(tester, compact: true);
+    final initial = player.neighborLookups;
+    expect(initial, greaterThan(0));
+    Future<void> tick(int second) async {
+      await player.seed(player.state.copyWith(
+          position: Duration(seconds: second),
+          bufferedPosition: Duration(seconds: second + 1)));
+      await tester.pump();
+    }
+
+    await tick(1);
+    await tick(2);
+    expect(player.neighborLookups, initial);
+    await tick(3);
+    final afterThreshold = player.neighborLookups;
+    expect(afterThreshold, greaterThan(initial));
+    for (var second = 4; second <= 10; second++) {
+      await tick(second);
+    }
+    expect(player.neighborLookups, afterThreshold);
+    await tick(0);
+    expect(player.neighborLookups, greaterThan(afterThreshold));
+    final beforeEdit = player.neighborLookups;
+    await player.seed(
+        player.state.copyWith(videos: [song], playQueue: ListQueue<String>()));
+    await tester.pump();
+    expect(player.neighborLookups, greaterThan(beforeEdit));
+    await tester.drag(find.byType(MusicTrackSwipe), const Offset(-120, 0));
+    expect(player.skips, 0);
+  });
+
+  testWidgets('completing a playlist with no new songs enables a wrap swipe',
+      (tester) async {
+    await tester.runAsync(() => settings.setRepeatMode(PlayerRepeat.repeatAll));
+    player.playlistComplete = false;
+    await player.seed(player.state
+        .copyWith(currentlyPlaying: next, playQueue: ListQueue<String>()));
+    await pump(tester);
+    final cover = find.byType(MusicTrackSwipe);
+    await tester.drag(cover, const Offset(-120, 0));
+    await tester.pumpAndSettle();
+    expect(player.skips, 0);
+    player.playlistComplete = true;
+    player.playlistLoadingRevision.value++;
+    await tester.pump();
+    await tester.drag(cover, const Offset(-120, 0));
+    expect(player.skips, 1);
+  });
+
+  testWidgets('disabled cover swipes skip neighbor lookups during playback',
+      (tester) async {
+    await tester.runAsync(() => settings.setMusicArtworkSwipe(false));
+    await pump(tester);
+    for (var second = 1; second <= 10; second++) {
+      await player
+          .seed(player.state.copyWith(position: Duration(seconds: second)));
+      await tester.pump();
+    }
+    expect(player.neighborLookups, 0);
+    final artwork = find.byType(MusicPlaybackArtwork);
+    final current = tester.element(artwork);
+    await tester.runAsync(() => settings.setMusicArtworkSwipe(true));
+    await tester.pump();
+    expect(tester.element(artwork), same(current));
+    expect(player.neighborLookups, greaterThan(0));
+    await tester.drag(find.byType(MusicTrackSwipe), const Offset(-120, 0));
+    expect(player.skips, 1);
+  });
 
   testWidgets(
       'disabling cover swipes preserves the playback tap and Lyrics action',
@@ -263,6 +416,47 @@ void main() {
     await tester.pumpAndSettle();
     expect(player.skips, 1);
     expect(player.toggles, 0);
+  });
+
+  for (final rebuild in [false, true]) {
+    testWidgets(
+        'a new playlist with the same IDs retires a held swipe (rebuild: $rebuild)',
+        (tester) async {
+      await pump(tester, compact: true);
+      final cover = find.byType(MusicTrackSwipe);
+      final held = await tester.startGesture(tester.getCenter(cover));
+      await held.moveBy(const Offset(-120, 0));
+      await tester.pump();
+      player.replacements++;
+      player.playlistLoadingRevision.value++;
+      if (rebuild) await tester.pump();
+      await held.up();
+      await tester.pumpAndSettle();
+      expect(player.skips, 0);
+      await tester.drag(cover, const Offset(-120, 0));
+      expect(player.skips, 1);
+    });
+  }
+
+  testWidgets('replacing just the next occurrence retires a held cover swipe',
+      (tester) async {
+    await pump(tester);
+    final cover = find.byType(MusicTrackSwipe);
+    final held = await tester.startGesture(tester.getCenter(cover));
+    await held.moveBy(const Offset(-120, 0));
+    await tester.pump();
+    expect(find.byType(MusicPlaybackArtwork), findsNWidgets(2));
+    final replacement = next.copyWith(queueEntryId: 'new occurrence');
+    await player.seed(player.state.copyWith(
+        videos: [song, replacement],
+        playQueue: ListQueue.of([replacement.queueEntryId!])));
+    await tester.pump();
+    expect(find.byType(MusicPlaybackArtwork), findsOneWidget);
+    await held.moveBy(const Offset(-90, 0));
+    await held.up();
+    expect(player.skips, 0);
+    await tester.drag(cover, const Offset(-120, 0));
+    expect(player.skips, 1);
   });
 
   testWidgets('mini-player track swipes still work when cover swipes are off',

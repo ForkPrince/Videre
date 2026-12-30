@@ -7,9 +7,38 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/settings/states/video_filter_edit.dart';
 import 'package:clipious/utils.dart';
 import 'package:clipious/utils/views/components/select_list_dialog.dart';
+import 'package:clipious/utils/views/route_visibility.dart';
 
 import '../../../channels/models/channel.dart';
 import '../../models/db/video_filter.dart';
+
+String? filterValueError(VideoFilter? filter, AppLocalizations locals) {
+  if (filter == null ||
+      filter.filterAll ||
+      filter.value?.isNotEmpty != true ||
+      filter.hasValidValue) {
+    return null;
+  }
+  return filter.type == FilterType.length
+      ? locals.videoFilterInvalidLength
+      : locals.videoFilterInvalidPattern;
+}
+
+Future<void> saveVideoFilter(BuildContext context) async {
+  final route = ModalRoute.of(context);
+  try {
+    if (!await context.read<VideoFilterEditCubit>().onSave()) return;
+  } catch (_) {
+    if (context.mounted && (route == null || isRouteVisible(route))) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(AppLocalizations.of(context)!.error)));
+    }
+    return;
+  }
+  if (context.mounted && (route == null || isRouteVisible(route))) {
+    await AutoRouter.of(context).maybePop();
+  }
+}
 
 @RoutePage()
 class VideoFilterSetupScreen extends StatelessWidget {
@@ -69,9 +98,11 @@ class VideoFilterSetupScreen extends StatelessWidget {
                       autocorrect: false,
                       maxLines: 1,
                       keyboardType:
-                          cubit.isNumberValue() ? TextInputType.number : null,
+                          cubit.isNumberValue ? TextInputType.number : null,
                       controller: cubit.valueController,
-                      onChanged: cubit.valueChanged,
+                      decoration: InputDecoration(
+                          errorText: filterValueError(state.filter, locals),
+                          errorMaxLines: 3),
                     ),
                   )
                 ],
@@ -80,7 +111,7 @@ class VideoFilterSetupScreen extends StatelessWidget {
           ];
   }
 
-  searchChannel(BuildContext context) {
+  void searchChannel(BuildContext context) {
     var cubit = context.read<VideoFilterEditCubit>();
     var locals = AppLocalizations.of(context)!;
     SelectList.show<Channel>(context,
@@ -90,7 +121,7 @@ class VideoFilterSetupScreen extends StatelessWidget {
         title: locals.channel);
   }
 
-  selectTime(BuildContext context, String initialTime,
+  Future<void> selectTime(BuildContext context, String initialTime,
       Function(String newTime) onNewTime) async {
     var split = initialTime.split(":");
     if (split.length == 3) {
@@ -116,6 +147,7 @@ class VideoFilterSetupScreen extends StatelessWidget {
       child: BlocBuilder<VideoFilterEditCubit, VideoFilterEditState>(
           builder: (context, state) {
         var cubit = context.read<VideoFilterEditCubit>();
+        final channel = cubit.channelLabel;
         return Scaffold(
           appBar: AppBar(
             title: Text(filter == null
@@ -135,14 +167,15 @@ class VideoFilterSetupScreen extends StatelessWidget {
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          if (state.channel == null)
+                          if (channel == null)
                             FilledButton.tonalIcon(
                                 onPressed: () => searchChannel(context),
                                 icon: const Icon(Icons.personal_video),
                                 label: Text(
                                     '${locals.channel} (${locals.optional})')),
-                          if (state.channel != null)
-                            Padding(
+                          if (channel != null) ...[
+                            Flexible(
+                                child: Padding(
                               padding: const EdgeInsets.all(8.0),
                               child: RichText(
                                   text: TextSpan(children: [
@@ -150,15 +183,15 @@ class VideoFilterSetupScreen extends StatelessWidget {
                                     text: '${locals.channel}: ',
                                     style: textTheme.bodyLarge),
                                 TextSpan(
-                                    text: state.channel?.author ?? '',
+                                    text: channel,
                                     style: textTheme.bodyLarge
                                         ?.copyWith(color: colors.primary))
                               ])),
-                            ),
-                          if (state.channel != null)
+                            )),
                             IconButton(
-                                onPressed: () => cubit.channelClear(),
-                                icon: const Icon(Icons.clear))
+                                onPressed: cubit.channelClear,
+                                icon: const Icon(Icons.clear)),
+                          ]
                         ],
                       ),
                     ),
@@ -319,12 +352,7 @@ class VideoFilterSetupScreen extends StatelessWidget {
                       padding: const EdgeInsets.all(8.0),
                       child: FilledButton(
                           onPressed: cubit.isFilterValid()
-                              ? () async {
-                                  await cubit.onSave();
-                                  if (context.mounted) {
-                                    AutoRouter.of(context).maybePop();
-                                  }
-                                }
+                              ? () => saveVideoFilter(context)
                               : null,
                           child: Text(locals.save)),
                     )

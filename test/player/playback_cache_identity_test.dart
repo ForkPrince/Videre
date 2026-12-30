@@ -1,5 +1,8 @@
 import 'dart:convert';
 
+import 'package:clipious/downloads/models/download_formats.dart';
+import 'package:clipious/downloads/models/download_playback_provenance.dart';
+import 'package:clipious/player/media_source.dart';
 import 'package:clipious/player/models/playback_cache_identity.dart';
 import 'package:clipious/settings/models/backend_selector.dart';
 import 'package:clipious/settings/models/db/server.dart';
@@ -45,6 +48,96 @@ Map<String, Object?> _resource(Map<String, Object?> payload, String url) =>
         .singleWhere((resource) => resource['url'] == url);
 
 void main() {
+  test('one rendition batch preserves isolated admission and selected keys',
+      () {
+    const second = 'https://inv.example/videoplayback?itag=251&sig=b';
+    const extra = 'https://inv.example/videoplayback?itag=999&sig=c';
+    final batch = PlaybackCacheBatch();
+    final audio = _audio();
+    final opus = _audio(url: second, itag: '251', type: 'audio/webm');
+    final video = Video(
+        videoId: 'song',
+        lengthSeconds: 180,
+        musicMetadata: const MusicMetadata(title: 'Song', artist: 'Artist'),
+        // A duplicate URL with different metadata must stay session-scoped.
+        adaptiveFormats: [audio, opus, _audio(clen: '987')]);
+    Map<String, Object?>? identity(String source,
+            {PlaybackCacheBatch? reuse,
+            String session = 'first',
+            Server server = _server,
+            Video? row,
+            bool alternate = false,
+            bool companions = false}) =>
+        playbackCacheIdentity(
+            batch: reuse,
+            video: row ?? video,
+            server: server,
+            sourceUrl: source,
+            sessionId: session,
+            alternateMusicUpload: alternate,
+            mediaCompanions: companions,
+            progressiveMusicAudio: source == second ? opus : audio);
+
+    for (final source in [_url, extra, second, _url]) {
+      final plan = identity(source, reuse: batch)!;
+      expect(plan, identity(source));
+      expect((plan['resources'] as List).first['url'], source);
+      expect(_resource(plan, _url)['persistent'], isFalse);
+    }
+    expect(identity(second, reuse: batch)!['musicSong'], isNotNull);
+    expect(
+        identity(second, reuse: batch, companions: true)!['musicSong'], isNull);
+    expect(identity(second, reuse: batch, alternate: true),
+        identity(second, alternate: true));
+    expect(identity(extra, reuse: batch, alternate: true), isNull);
+    expect(identity(_url, reuse: batch, session: 'next'),
+        identity(_url, session: 'next'));
+    expect(
+        identity(_url,
+            reuse: batch,
+            server: _server.copyWith(url: 'https://different.example')),
+        isNull);
+    final fresh = video.copyWith(adaptiveFormats: [audio]);
+    expect(
+        identity(_url, reuse: batch, row: fresh), identity(_url, row: fresh));
+  });
+
+  test('relative instance media keeps signed query and immutable proof rules',
+      () {
+    const raw = '/videoplayback?itag=140&sig=a%2fb%2Bc&part=1&part=2';
+    const url = 'https://inv.example$raw';
+    final full = _audio(url: raw);
+    final partial = AdaptiveFormat.fromJson(full.toJson()..remove('lmt'));
+    for (final format in [full, partial]) {
+      final video = Video(videoId: 'song', adaptiveFormats: [format]);
+      expect(proxiedPlaybackMediaUrl(raw, _server), url);
+      expect(alternateMusicAudioUrl(raw, _server), url);
+      expect(downloadMediaUrl(raw, _server), url);
+      final identity = _identity(video: video, sourceUrl: url)!;
+      expect(_resource(identity, url)['persistent'], format == full);
+      expect(RenditionIdentity.fromSelection(video, format, _server) != null,
+          format == full);
+    }
+    final subpath = _server.copyWith(url: 'https://inv.example/shared');
+    expect(proxiedPlaybackMediaUrl(raw.substring(1), subpath),
+        'https://inv.example/shared$raw');
+    expect(proxiedPlaybackMediaUrl(raw, subpath), isNull);
+    for (final rejected in [
+      '//other.example/videoplayback',
+      '/api/v1/auth/preferences',
+      '/videoplayback/%2e%2e/preferences',
+      '/videoplayback/%252e%252e/preferences',
+      '/videoplayback/%0d',
+      '/videoplayback/login',
+      r'/videoplayback\other',
+      '/videoplayback#redirect',
+      'https://user@inv.example/videoplayback',
+    ]) {
+      expect(proxiedPlaybackMediaUrl(rejected, _server), isNull);
+      expect(downloadMediaUrl(rejected, _server), isNull);
+    }
+  });
+
   test('only admitted immutable progressive Music audio carries song metadata',
       () {
     final audio = _audio();
@@ -196,6 +289,35 @@ void main() {
           _url);
       expect(changed['key'], isNot(original));
     }
+  });
+
+  test('complete progressive MP3 can earn an exact Music cache rendition', () {
+    final format = _audio(type: 'audio/mpeg; codecs="mp3"');
+    final video = Video(
+        videoId: 'song',
+        lengthSeconds: 180,
+        musicMetadata: const MusicMetadata(title: 'Song', artist: 'Artist'),
+        adaptiveFormats: [format]);
+    final matching = playbackCacheIdentity(
+        video: video,
+        server: _server,
+        sourceUrl: _url,
+        sessionId: 'mp3-test',
+        progressiveMusicAudio: format);
+    expect(matching?['musicSong'], {
+      'title': 'Song',
+      'artist': 'Artist',
+      'lengthSeconds': 180,
+      'byteLength': 12345,
+    });
+    final unproven = _audio(type: 'audio/mpeg; codecs="mp3"', clen: '');
+    final withoutLength = playbackCacheIdentity(
+        video: video.copyWith(adaptiveFormats: [unproven]),
+        server: _server,
+        sourceUrl: _url,
+        sessionId: 'mp3-test',
+        progressiveMusicAudio: unproven);
+    expect(withoutLength?['musicSong'], isNull);
   });
 
   test('path-addressed sections cannot share bytes with a full representation',

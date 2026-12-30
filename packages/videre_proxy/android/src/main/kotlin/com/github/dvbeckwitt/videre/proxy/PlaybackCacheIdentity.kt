@@ -1,9 +1,9 @@
 package com.github.dvbeckwitt.videre.proxy
 
 import java.io.IOException
-import java.security.MessageDigest
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okio.ByteString.Companion.encodeUtf8
 
 internal class PlaybackCacheOwner private constructor(
     val profileId: String,
@@ -16,12 +16,12 @@ internal class PlaybackCacheOwner private constructor(
 
     fun scope(contentId: String) = scopedDigest("1", contentId)
 
-    // Earlier writers could accept a shortened 200 response as the complete recording.
+    // Through r5 an opaque MP4 or WebM response could put earlier audio at a later offset.
     // Keep their keys available only to explicitly selected offline renditions.
     fun offlineKeys(contentId: String, rendition: String): List<String> {
         val prefix = "p:$profileKey:${scope(contentId)}"
-        return listOf(persistentKey(contentId, rendition), "$prefix:r4:$rendition", "$prefix:r3:$rendition",
-            "$prefix:r2:$rendition", "$prefix:$rendition")
+        return listOf(persistentKey(contentId, rendition), "$prefix:r5:$rendition", "$prefix:r4:$rendition",
+            "$prefix:r3:$rendition", "$prefix:r2:$rendition", "$prefix:$rendition")
     }
 
     fun persistentKey(contentId: String, rendition: String) =
@@ -33,7 +33,7 @@ internal class PlaybackCacheOwner private constructor(
     )
 
     companion object {
-        private const val GUARDED_RANGES = "r5"
+        private const val GUARDED_RANGES = "r6"
         fun usesGuardedRanges(key: String) = ":$GUARDED_RANGES:" in key
 
         fun parse(values: Map<*, *>): PlaybackCacheOwner {
@@ -69,6 +69,13 @@ internal class PlaybackCacheIdentity private constructor(
 
     fun knownMediaResource(value: String): Boolean = resources[value]?.manifest == false
 
+    fun companionMusicOpening(uri: String, byteLength: Long): CompanionMusicOpeningIdentity? =
+        resources[uri]?.takeUnless { it.manifest }?.let {
+            CompanionMusicOpeningIdentity(profileKey, uri,
+                PlaybackCacheIdentity.digest(listOf(scope, session, it.key)
+                    .joinToString("") { value -> "${value.length}:$value" }), byteLength)
+        }
+
     fun persistentRepresentation(value: String): String? = resources[value]
         ?.takeIf { it.persistent && !it.manifest && key(value)?.startsWith("p:") == true }?.key
 
@@ -98,8 +105,7 @@ internal class PlaybackCacheIdentity private constructor(
     }
 
     companion object {
-        internal fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
-            .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        internal fun digest(value: String): String = value.encodeUtf8().sha256().hex()
 
         fun parse(values: Map<*, *>, sourceUri: String?, companions: MediaCompanions? = null): PlaybackCacheIdentity {
             require((values["version"] as? Number)?.toDouble() == 1.0) { "Unsupported playback cache identity." }

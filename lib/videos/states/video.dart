@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
@@ -20,7 +21,7 @@ import '../../settings/models/db/server.dart';
 import '../../settings/models/errors/invidious_service_error.dart';
 import '../../settings/models/instance_activity_preferences.dart';
 import '../../settings/states/settings.dart';
-import '../models/community_video_filter.dart';
+import '../../player/states/video_player.dart' show WatchPreparedSelection;
 import '../models/video.dart';
 import '../models/watch_video_selection.dart';
 
@@ -28,6 +29,95 @@ part 'video.freezed.dart';
 
 const String coulnotLoadVideos = 'cannot-load-videos';
 final log = Logger('Video');
+
+/// A confirmed public Watch tap can start the route's own metadata load before
+/// navigation builds the page. The exact selection object owns one handoff.
+/// Scrolling, focus, and cancelled pointer gestures never start a request.
+class WatchCardPreparation {
+  static final _pending = Expando<WatchCardPreparation>();
+
+  final VideoCubit _cubit;
+  final _database = db;
+  final _profile = db.profileId;
+  final _api = service;
+  final _session = service.sessionRevision;
+  final _proxy = NetworkProxy.instance.revision;
+  late final Timer _expiry;
+
+  WatchCardPreparation._(this._cubit) {
+    _expiry =
+        Timer(const Duration(seconds: 4), () => cancel(_cubit.selection!));
+  }
+
+  static void start(
+      WatchVideoSelection selection,
+      String videoId,
+      DownloadManagerCubit downloads,
+      PlayerCubit player,
+      SettingsCubit settings) {
+    if (!selection.publicContent ||
+        !settings.state.autoplayVideoOnLoad ||
+        NetworkProxy.instance.isChanging ||
+        _pending[selection] != null) {
+      return;
+    }
+    try {
+      if (db.getDownloadByVideoId(videoId)?.playbackProvenance != null) return;
+    } catch (_) {
+      // Let the ordinary route handle a missing or unavailable download store.
+      return;
+    }
+    try {
+      _pending[selection] = WatchCardPreparation._(VideoCubit(
+          VideoState.init(videoId: videoId), downloads, player, settings,
+          selection: selection, prepareAutoplay: true));
+    } catch (error) {
+      log.fine('Could not prepare Watch selection (${error.runtimeType})');
+    }
+  }
+
+  static WatchCardPreparation? _remove(WatchVideoSelection selection) {
+    final pending = _pending[selection];
+    _pending[selection] = null;
+    pending?._expiry.cancel();
+    return pending;
+  }
+
+  static void cancel(WatchVideoSelection selection) {
+    final pending = _remove(selection);
+    if (pending != null) unawaited(pending._cubit.close());
+  }
+
+  static VideoCubit? take(
+      WatchVideoSelection selection,
+      String videoId,
+      DownloadManagerCubit downloads,
+      PlayerCubit player,
+      SettingsCubit settings) {
+    final pending = _remove(selection);
+    if (pending == null) return null;
+    final cubit = pending._cubit;
+    final route = cubit.state.video?.playbackConnection ??
+        cubit.state.video?.backendPlayback ??
+        cubit.state.requestedBackend;
+    if (cubit.state.videoId == videoId &&
+        identical(cubit.downloadManager, downloads) &&
+        identical(cubit.player, player) &&
+        identical(cubit.settings, settings) &&
+        identical(pending._database, db) &&
+        pending._profile == db.profileId &&
+        identical(pending._api, service) &&
+        pending._session == service.sessionRevision &&
+        pending._proxy == NetworkProxy.instance.revision &&
+        !NetworkProxy.instance.isChanging &&
+        route?.activityRoute?.hasCurrentPreference != false &&
+        route?.isAdmitted(db) != false) {
+      return cubit;
+    }
+    unawaited(cubit.close());
+    return null;
+  }
+}
 
 class WatchRecordingFailure {
   final Object cause;
@@ -47,6 +137,9 @@ class VideoCubit extends Cubit<VideoState> {
   final SettingsCubit settings;
   final Duration? startAt;
   final WatchVideoSelection? selection;
+  final bool prepareAutoplay;
+  WatchDetailsLoader? _watchDetails;
+  bool Function()? _startupConnectionIsCurrent;
   StreamSubscription<DownloadManagerState>? _downloadSubscription;
   StreamSubscription<(bool, String)>? _dislikeSettingsSubscription;
   int _loadGeneration = 0;
@@ -56,11 +149,13 @@ class VideoCubit extends Cubit<VideoState> {
   BackendPlayback? _origin;
   WatchVideoAccount? _restrictedSource;
   Timer? _retryTimer;
+  Timer? _retryNotice;
+  final _loadChanges = ValueNotifier(0);
   final _backupRetryAfter = <(String, String, String), DateTime>{};
 
   VideoCubit(
       super.initialState, this.downloadManager, this.player, this.settings,
-      {this.startAt, this.selection}) {
+      {this.startAt, this.selection, this.prepareAutoplay = false}) {
     var dislikeSettings = (
       settings.state.useReturnYoutubeDislike,
       settings.state.returnYoutubeDislikeUrl,
@@ -191,7 +286,12 @@ class VideoCubit extends Cubit<VideoState> {
       }
     }
     _retryTimer?.cancel();
+    _retryNotice?.cancel();
     final generation = ++_loadGeneration;
+    _loadChanges.value++;
+    _watchDetails = null;
+    _startupConnectionIsCurrent = null;
+    final previousVideo = state.video;
     final database = db;
     final profileId = database.profileId;
     final api = service;
@@ -206,10 +306,12 @@ class VideoCubit extends Cubit<VideoState> {
             (activityPreference.backups.isNotEmpty &&
                 InstanceActivityPreferences.isConfigured(
                     database, InstanceActivity.video)));
-    final serviceRevision =
-        publicContent || useUnboundActivityRoute || source != null
-            ? api.sessionRevision
-            : null;
+    final serviceRevision = prepareAutoplay ||
+            publicContent ||
+            useUnboundActivityRoute ||
+            source != null
+        ? api.sessionRevision
+        : null;
     final proxy = NetworkProxy.instance.config;
     final videoId = state.videoId;
     // A failed unbound Watch page follows the new first choice after an
@@ -269,8 +371,25 @@ class VideoCubit extends Cubit<VideoState> {
         error: '',
         recordingFailure: null,
         requestedBackend: null));
+    // Silent automatic recovery should not flash a retry message for an
+    // otherwise quick Watch open. Explicit user choices are visible now.
+    var retryRequested = false;
+    var retryDelayElapsed = false;
+    void announceRetry() {
+      if (!connectionCurrent() || !state.loadingVideo) return;
+      retryRequested = true;
+      if (retryDelayElapsed) emit(state.copyWith(retryingVideo: true));
+    }
+
+    final retryNotice =
+        _retryNotice = Timer(const Duration(milliseconds: 2500), () {
+      retryDelayElapsed = true;
+      if (retryRequested) announceRetry();
+    });
     Video? local;
     BackendPlayback? primary;
+    WatchDetailsLoader? deferredDetails;
+    void rememberDetails(WatchDetailsLoader load) => deferredDetails = load;
     bool primaryCurrent() =>
         connectionCurrent() &&
         (pinnedOrigin == null && primary == null || originSelected());
@@ -317,6 +436,13 @@ class VideoCubit extends Cubit<VideoState> {
         throw StateError('The playback connection changed.');
       }
       Video bindSelection(Video candidate) {
+        if (!candidate.isShort &&
+            candidate.videoId == videoId &&
+            (selection?.isShort == true ||
+                (previousVideo?.videoId == videoId && previousVideo!.isShort) ||
+                (local?.videoId == videoId && local!.isShort))) {
+          candidate = candidate.copyWith(isShort: true);
+        }
         if (_restrictedSource != null) {
           return candidate.copyWith(watchSource: _restrictedSource);
         }
@@ -375,6 +501,7 @@ class VideoCubit extends Cubit<VideoState> {
             connection.allowInitialPlaybackHandoff();
             local =
                 bindSelection(saved.copyWith(playbackConnection: connection));
+            _startupConnectionIsCurrent = connectionCurrent;
             emit(state.copyWith(
                 loadingVideo: false, retryingVideo: false, video: local));
             getDownloadStatus();
@@ -385,14 +512,26 @@ class VideoCubit extends Cubit<VideoState> {
       // request must neither delay playback nor replace it with a load error.
       Object? primaryFailure;
       Video video;
+      final initialAutoplay = prepareAutoplay &&
+          source == null &&
+          local == null &&
+          previousVideo == null &&
+          explicitChoice == null &&
+          explicitBackup == null;
+      final onWatchDetails = initialAutoplay && publicContent && startAt == null
+          ? rememberDetails
+          : null;
       try {
         void requested(BackendPlayback request) {
           if (!isCurrent()) return;
           pinOrigin(request);
           if (local == null) {
+            final previous = primary;
             primary = request;
-            emit(state.copyWith(
-                requestedBackend: request, retryingVideo: false));
+            emit(state.copyWith(requestedBackend: request));
+            if (previous != null && !identical(previous, request)) {
+              announceRetry();
+            }
           }
         }
 
@@ -416,18 +555,28 @@ class VideoCubit extends Cubit<VideoState> {
           }
           video = result;
         } else {
-          final observer = VideoLoadObserver(isCurrent: () {
-            if (!primaryCurrent()) return false;
-            final route = local?.playbackConnection;
-            return route == null ||
-                (route.activityRoute != null
-                    ? route.isAdmitted(database)
-                    : route.matches(route.preferredServer));
-          }, onRetry: () {
-            if (primaryCurrent() && state.loadingVideo) {
-              emit(state.copyWith(retryingVideo: true));
-            }
-          });
+          final observer = VideoLoadObserver(
+              restrictedWatch: source != null,
+              directWatch: source == null && !publicContent,
+              onWatchDetails: onWatchDetails,
+              onDirectWatchBranding:
+                  initialAutoplay && !publicContent ? rememberDetails : null,
+              preparedWatch: onWatchDetails == null
+                  ? null
+                  : (request) => WatchPreparedSelection.metadataFor(
+                      selection, videoId, request),
+              isCurrent: () {
+                if (!primaryCurrent()) return false;
+                final route = local?.playbackConnection;
+                return route == null ||
+                    (route.activityRoute != null
+                        ? route.isAdmitted(database)
+                        : route.matches(route.preferredServer));
+              },
+              admissionChanges: _loadChanges,
+              onRetry: () {
+                if (primaryCurrent()) announceRetry();
+              });
           video = scoped != null
               ? await api.getActivityVideo(videoId, scoped,
                   onBackendRequest: requested, loadObserver: observer)
@@ -446,15 +595,17 @@ class VideoCubit extends Cubit<VideoState> {
             !isPlaybackMetadataRetryable(error)) {
           rethrow;
         }
-        emit(state.copyWith(retryingVideo: true));
+        announceRetry();
+        deferredDetails = null;
         final Video? backup;
         try {
-          backup = await api.fetchPlaybackInstanceFallback(
-              Video(
-                  videoId: videoId,
-                  isListed: true,
-                  playbackConnection: request),
-              isCurrent: primaryCurrent);
+          final original = Video(
+              videoId: videoId, isListed: true, playbackConnection: request);
+          backup = onWatchDetails == null
+              ? await api.fetchPlaybackInstanceFallback(original,
+                  isCurrent: primaryCurrent)
+              : await api.fetchWatchPlaybackInstanceFallback(original,
+                  isCurrent: primaryCurrent, onWatchDetails: onWatchDetails);
         } catch (_) {
           Error.throwWithStackTrace(error, stack);
         }
@@ -469,7 +620,10 @@ class VideoCubit extends Cubit<VideoState> {
       if (!primaryCurrent()) {
         throw StateError('The original account is no longer selected.');
       }
-      final isLoggedIn = await api.isLoggedIn();
+      final login =
+          Future<bool>.sync(api.isLoggedIn).catchError((Object _) => false);
+      final isLoggedIn =
+          deferredDetails == null ? await login : state.isLoggedIn;
       if (!isCurrent()) return;
       final connection = video.playbackConnection;
       if (!primaryCurrent() ||
@@ -496,6 +650,7 @@ class VideoCubit extends Cubit<VideoState> {
         if (!await savedConnectionCurrent(saved)) return;
       }
       video = bindSelection(video);
+      WatchPreparedSelection.bindSelection(selection, video);
       if (useUnboundActivityRoute &&
           !publicContent &&
           isKnownPublicRecording(video)) {
@@ -504,14 +659,61 @@ class VideoCubit extends Cubit<VideoState> {
       if (publicContent || useUnboundActivityRoute) {
         _restrictedSource = video.watchSource;
       }
-      if (primaryFailure != null || explicitBackup != null || scoped != null) {
-        video.playbackConnection?.allowInitialPlaybackHandoff();
+      final listedLink = initialAutoplay &&
+          !publicContent &&
+          scoped == null &&
+          video.videoId == videoId &&
+          !video.hasIncompletePlaybackMetadata;
+      final prepared = (deferredDetails != null || listedLink) &&
+          isKnownPublicRecording(video) &&
+          video.playbackSourceId != null;
+      if (primaryFailure != null ||
+          explicitBackup != null ||
+          (prepared ? hasWatchStreams(video, audio: false) : scoped != null)) {
+        video.playbackConnection
+            ?.allowInitialPlaybackHandoff(preparedPublicWatch: prepared);
+      }
+      _startupConnectionIsCurrent = () =>
+          primaryCurrent() &&
+          video.playbackConnection?.activityRoute?.hasCurrentPreference !=
+              false;
+      if (deferredDetails case final load?) {
+        final initialVideo = video;
+        _watchDetails = ({required isCurrent}) async {
+          bool current() =>
+              isCurrent() &&
+              identical(db, database) &&
+              database.profileId == profileId &&
+              identical(service, api) &&
+              api.sessionRevision == serviceRevision &&
+              identical(NetworkProxy.instance.config, proxy) &&
+              !NetworkProxy.instance.isChanging &&
+              initialVideo.playbackConnection?.activityRoute
+                      ?.hasCurrentPreference !=
+                  false;
+          final details = await load(isCurrent: current);
+          if (details == null || details.videoId != videoId || !current()) {
+            return null;
+          }
+          if (!isClosed &&
+              generation == _loadGeneration &&
+              identical(state.video, initialVideo)) {
+            emit(state.copyWith(
+                video: initialVideo.withDeferredWatchDetails(details)));
+          }
+          return details;
+        };
       }
       emit(state.copyWith(
           loadingVideo: false,
           retryingVideo: false,
           video: video,
           isLoggedIn: isLoggedIn));
+      if (deferredDetails != null) {
+        unawaited(login.then((loggedIn) {
+          if (connectionCurrent()) emit(state.copyWith(isLoggedIn: loggedIn));
+        }));
+      }
       final saved = admittedMusicDownload(local);
       if (saved != null && saved.canBackfillChapters) {
         unawaited(player.rememberWatchDownloadChapters(video, saved));
@@ -608,6 +810,9 @@ class VideoCubit extends Cubit<VideoState> {
           }
         });
       }
+    } finally {
+      retryNotice.cancel();
+      if (identical(_retryNotice, retryNotice)) _retryNotice = null;
     }
   }
 
@@ -665,8 +870,12 @@ class VideoCubit extends Cubit<VideoState> {
 
   @override
   close() async {
+    WatchPreparedSelection.finishSelection(selection, committed: false);
     ++_loadGeneration;
+    _loadChanges.value++;
+    _loadChanges.dispose();
     _retryTimer?.cancel();
+    _retryNotice?.cancel();
     await _dislikeSettingsSubscription?.cancel();
     await _downloadSubscription?.cancel();
     return super.close();
@@ -701,18 +910,38 @@ class VideoCubit extends Cubit<VideoState> {
         requested;
   }
 
-  Future<void> playOrRestartVideo(bool? audio) async {
-    if (canRestartVideo(player.state.currentlyPlaying)) {
-      restartVideo(audio);
+  Future<void> playOrRestartVideo(bool? audio, {Duration? startAt}) async {
+    if (isClosed) return;
+    final lengthSeconds = state.video?.lengthSeconds ?? 0;
+    if (startAt != null &&
+        (startAt.isNegative ||
+            lengthSeconds > 0 && startAt.inSeconds >= lengthSeconds)) {
       return;
     }
-    await playVideo(audio);
+    final current = player.state.currentlyPlaying;
+    if (current != null && canRestartVideo(current)) {
+      if (startAt != null &&
+          audio == false &&
+          !player.state.isAudio &&
+          !player.canSeekCurrentMedia) {
+        player.showBigPlayer();
+        await player.switchToVideo(current, startAt: startAt);
+        return;
+      }
+      restartVideo(audio, startAt: startAt);
+      return;
+    }
+    await playVideo(audio, startAt: startAt);
   }
 
-  void restartVideo(bool? audio) {
+  void restartVideo(bool? audio, {Duration? startAt}) {
     if (state.video != null) {
       player.showBigPlayer();
-      player.seek(startAt ?? Duration.zero);
+      // The replacement decoder starts at the requested seek position.
+      player.seek(startAt ?? this.startAt ?? Duration.zero);
+      if (audio != null && player.state.isAudio != audio) {
+        player.switchAudio(audio);
+      }
     }
   }
 
@@ -725,13 +954,54 @@ class VideoCubit extends Cubit<VideoState> {
         audio: audio, startAt: startAt ?? this.startAt);
   }
 
-  List<Video> playbackQueue(Video video) => [
-        video,
-        if (!settings.state.distractionFreeMode &&
-            settings.state.playRecommendedNext)
-          ...video.recommendedVideos
-              .where((item) => !item.filterHide && !hideCommunityVideo(item)),
-      ];
+  Future<bool> startWatchAutoplay(
+      {required bool Function() isCurrent,
+      required bool selectedByUser}) async {
+    final video = state.video;
+    if (isClosed || video == null || state.loadingVideo || !isCurrent()) {
+      return false;
+    }
+    final generation = _loadGeneration;
+    final connectionCurrent = _startupConnectionIsCurrent;
+    final committed = await player.playWatchFromDetails(playbackQueue(video),
+        startAt: startAt,
+        selectedByUser: selectedByUser,
+        isCurrent: () =>
+            !isClosed &&
+            generation == _loadGeneration &&
+            isCurrent() &&
+            connectionCurrent?.call() != false,
+        loadDetails: _watchDetails);
+    WatchPreparedSelection.finishSelection(selection, committed: committed);
+    return committed;
+  }
+
+  Future<void> showDeferredDetails() async {
+    final load = _watchDetails;
+    final video = state.video;
+    if (load == null || video == null || isClosed) return;
+    _watchDetails = null;
+    final generation = _loadGeneration;
+    bool current() =>
+        !isClosed && generation == _loadGeneration && state.video == video;
+    try {
+      await load(isCurrent: current);
+    } catch (error) {
+      log.fine('Could not load Watch details (${error.runtimeType})');
+    }
+  }
+
+  void reportAutoplayFailure() {
+    if (isClosed) return;
+    final error = StateError('The Watch player did not accept the selection.');
+    final instance = state.video?.playbackConnection?.server;
+    emit(state.copyWith(
+        error: coulnotLoadVideos,
+        recordingFailure: WatchRecordingFailure(error, instance)));
+  }
+
+  List<Video> playbackQueue(Video video) =>
+      [video, ...watchQueueSuggestions(video, settings.state)];
 }
 
 @freezed

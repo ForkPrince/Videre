@@ -4,12 +4,21 @@ import '../../globals.dart';
 import '../../l10n/generated/app_localizations.dart';
 import '../../utils/motion.dart';
 import '../recommendation_service.dart';
+import 'ignored_music_songs.dart';
+import 'recommendation_interests_editor.dart';
 
 String _blockedCreatorsTitle(
         AppLocalizations locals, RecommendationDomain domain) =>
     domain == RecommendationDomain.video
         ? locals.recommendationBlockedCreators
         : locals.recommendationBlockedArtists;
+
+String _varietyLabel(AppLocalizations locals, MusicDiscoveryVariety value) =>
+    switch (value) {
+      MusicDiscoveryVariety.familiar => locals.musicDiscoveryVarietyFamiliar,
+      MusicDiscoveryVariety.balanced => locals.musicDiscoveryVarietyBalanced,
+      MusicDiscoveryVariety.newArtists => locals.musicDiscoveryVarietyNew,
+    };
 
 Future<void> showRecommendationSettings(BuildContext context) =>
     showDialog<void>(
@@ -83,6 +92,57 @@ class _RecommendationSettingsState extends State<_RecommendationSettings> {
     );
   }
 
+  Future<void> _chooseVariety() async {
+    final service = widget.service;
+    if (_busy || !service.isCurrent) return;
+    final token = service.generation(RecommendationDomain.music);
+    final current = service.musicDiscoveryVariety;
+    final locals = AppLocalizations.of(context)!;
+    final selected = await showDialog<MusicDiscoveryVariety>(
+      context: context,
+      useRootNavigator: false,
+      animationStyle: AppMotion.dialogStyle(context),
+      builder: (context) => AlertDialog(
+        title: Text(locals.musicDiscoveryVariety),
+        scrollable: true,
+        content: SizedBox(
+          width: 360,
+          child: RadioGroup<MusicDiscoveryVariety>(
+            groupValue: current,
+            onChanged: (value) => Navigator.pop(context, value),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(locals.musicDiscoveryVarietyHint),
+                for (final option in MusicDiscoveryVariety.values)
+                  RadioListTile<MusicDiscoveryVariety>(
+                    key: ValueKey('music-variety-${option.name}'),
+                    contentPadding: EdgeInsets.zero,
+                    autofocus: option == current,
+                    title: Text(_varietyLabel(locals, option)),
+                    value: option,
+                  ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(locals.cancel)),
+        ],
+      ),
+    );
+    if (!mounted ||
+        selected == null ||
+        current == selected ||
+        !service.isCurrent ||
+        token != service.generation(RecommendationDomain.music)) {
+      return;
+    }
+    await _run(() => service.setMusicDiscoveryVariety(selected));
+  }
+
   Widget? _blockedCreatorsEntry(
       AppLocalizations locals, RecommendationDomain domain) {
     final blocked = widget.service.blockedCreators(domain);
@@ -125,15 +185,41 @@ class _RecommendationSettingsState extends State<_RecommendationSettings> {
                     key: ValueKey('recommendation-learning-${domain.name}'),
                     contentPadding: EdgeInsets.zero,
                     title: Text(locals.recommendationLearning),
-                    subtitle: widget.service.learningEnabled(domain)
-                        ? null
-                        : Text(locals.recommendationLearningPaused),
+                    subtitle: !widget.service.learningEnabled(domain)
+                        ? Text(locals.recommendationLearningPaused)
+                        : domain == RecommendationDomain.music
+                            ? Text(
+                                locals.musicHistoryRecommendationLearningHelp)
+                            : null,
                     value: widget.service.learningEnabled(domain),
                     onChanged: _busy || !widget.service.isCurrent
                         ? null
                         : (value) => _run(() =>
                             widget.service.setLearningEnabled(domain, value)),
                   ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.tune),
+                    key: ValueKey('recommendation-interests-${domain.name}'),
+                    title: Text(locals.recommendationInterests),
+                    subtitle: Text(domain == RecommendationDomain.music
+                        ? locals.musicInterestsHint
+                        : locals.videoInterestsHint),
+                    enabled: !_busy && widget.service.isCurrent,
+                    onTap: () => showRecommendationInterestsEditor(context,
+                        service: widget.service, domain: domain),
+                  ),
+                  if (domain == RecommendationDomain.music)
+                    ListTile(
+                      key: const ValueKey('recommendation-music-variety'),
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.explore_outlined),
+                      title: Text(locals.musicDiscoveryVariety),
+                      subtitle: Text(_varietyLabel(
+                          locals, widget.service.musicDiscoveryVariety)),
+                      enabled: !_busy && widget.service.isCurrent,
+                      onTap: _chooseVariety,
+                    ),
                   ListTile(
                     key: ValueKey('recommendation-reset-${domain.name}'),
                     contentPadding: EdgeInsets.zero,
@@ -146,6 +232,19 @@ class _RecommendationSettingsState extends State<_RecommendationSettings> {
                   if (_blockedCreatorsEntry(locals, domain)
                       case final Widget row)
                     row,
+                  if (domain == RecommendationDomain.music)
+                    ListTile(
+                      key: const ValueKey('recommendation-ignored-music'),
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.hearing_disabled),
+                      title: Text(locals.musicIgnoredSongs),
+                      trailing: Text(MaterialLocalizations.of(context)
+                          .formatDecimal(
+                              widget.service.ignoredMusicSongs.length)),
+                      enabled: !_busy && widget.service.isCurrent,
+                      onTap: () =>
+                          showIgnoredMusicSongs(context, widget.service),
+                    ),
                   const SizedBox(height: 12),
                 ],
                 if (_busy) const LinearProgressIndicator(),

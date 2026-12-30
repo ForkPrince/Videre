@@ -8,6 +8,7 @@ import 'package:clipious/player/states/player.dart';
 import 'package:clipious/player/views/tv/screens/tv_player_view.dart';
 import 'package:clipious/router.dart';
 import 'package:clipious/utils/motion.dart';
+import 'package:clipious/utils/views/route_visibility.dart';
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/watch_video_selection.dart';
@@ -20,6 +21,7 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import '../../../models/playlist.dart';
 import '../../../states/playlist.dart';
 import '../../components/playlist_bookmark_button.dart';
+import '../../components/playlist_entry_branding.dart';
 import '../../components/playlist_playback_actions.dart';
 import '../../screens/playlist.dart';
 
@@ -38,13 +40,19 @@ class TvPlaylistScreen extends PlaylistViewScreen {
       bool acceptMissing = false,
       bool fromBeginning = false,
       bool? audio}) async {
+    final route = ModalRoute.of(context);
     final request = await context.read<PlaylistCubit>().playbackRequest(
         video: video,
         resume: resume,
         acceptMissing: acceptMissing,
         fromBeginning: fromBeginning,
         audio: audio);
-    if (request == null || !context.mounted) return;
+    if (request == null ||
+        !context.mounted ||
+        route == null ||
+        !isRouteVisible(route)) {
+      return;
+    }
     await AutoRouter.of(context).push(TvPlayerRoute(
         videos: request.videos,
         playlistReference: request.reference,
@@ -53,6 +61,20 @@ class TvPlaylistScreen extends PlaylistViewScreen {
         skipUnavailableOnStart: video == null,
         startAt: request.startAt,
         audio: request.audio));
+  }
+
+  Future<void> _openDetails(BuildContext context, Video video) async {
+    final route = ModalRoute.of(context);
+    final entry = await context.read<PlaylistCubit>().prepareWatchEntry(video);
+    if (entry == null ||
+        !context.mounted ||
+        route == null ||
+        !isRouteVisible(route)) {
+      return;
+    }
+    await AutoRouter.of(context).push(TvVideoRoute(
+        videoId: entry.videoId,
+        selection: WatchVideoSelection.fromVideo(entry)));
   }
 
   Future<void> _chooseInstance(BuildContext context, Video video) async {
@@ -91,31 +113,38 @@ class TvPlaylistScreen extends PlaylistViewScreen {
               final videos = state.playlist.videos
                   .where((video) => !video.filterHide)
                   .toList();
+              final artworkVideos =
+                  videos.where((video) => !video.filtered).toList();
               final height = MediaQuery.sizeOf(context).height;
-              final imageHeight =
-                  height < 600 ? 0.0 : (height * .3).clamp(0.0, 240.0);
+              final imageHeight = artworkVideos.isEmpty || height < 600
+                  ? 0.0
+                  : (height * .3).clamp(0.0, 240.0);
               return scopeArtwork(
                   cubit.reference,
                   Stack(children: [
-                    if (videos.isNotEmpty)
+                    if (artworkVideos.isNotEmpty)
                       CarouselSlider.builder(
-                        itemCount: videos.length,
+                        itemCount: artworkVideos.length,
                         itemBuilder: (context, index, _) {
-                          final video = videos[index];
-                          return VideoThumbnailView(
-                              musicThumbnails: video.musicMetadata?.thumbnails,
-                              images: video.videoThumbnails,
-                              deArrowThumbnail: video.deArrowThumbnailUrl,
-                              videoId: video.videoId,
-                              decoration: const BoxDecoration());
+                          final video = artworkVideos[index];
+                          return playlistEntryBranding(
+                              context,
+                              video,
+                              (display) => VideoThumbnailView(
+                                  musicThumbnails:
+                                      display.musicMetadata?.thumbnails,
+                                  images: display.videoThumbnails,
+                                  deArrowThumbnail: display.deArrowThumbnailUrl,
+                                  videoId: display.videoId,
+                                  decoration: const BoxDecoration()));
                         },
                         options: CarouselOptions(
                           autoPlayCurve: Curves.easeInOutQuad,
                           viewportFraction: 1,
-                          enableInfiniteScroll: videos.length > 1,
+                          enableInfiniteScroll: artworkVideos.length > 1,
                           enlargeCenterPage: true,
                           autoPlayInterval: const Duration(seconds: 5),
-                          autoPlay: state.showImage && videos.length > 1,
+                          autoPlay: state.showImage && artworkVideos.length > 1,
                         ),
                       ),
                     AnimatedPositioned(
@@ -189,8 +218,9 @@ class TvPlaylistScreen extends PlaylistViewScreen {
                                                 ]),
                                                 Focus(
                                                   onFocusChange: (focused) {
-                                                    if (focused)
+                                                    if (focused) {
                                                       cubit.setShowImage(true);
+                                                    }
                                                   },
                                                   child:
                                                       PlaylistPlaybackActions(
@@ -234,50 +264,37 @@ class TvPlaylistScreen extends PlaylistViewScreen {
                                                           video.queueEntryId),
                                                       children: [
                                                         Expanded(
-                                                          child: TvVideoItem(
-                                                            video: video,
-                                                            autoFocus: false,
-                                                            onFocusChange:
-                                                                (focused) {
-                                                              if (focused) {
-                                                                cubit
-                                                                    .setShowImage(
-                                                                        false);
-                                                              }
-                                                            },
-                                                            onSelect: (_,
-                                                                    selected) =>
-                                                                _play(context,
-                                                                    video:
-                                                                        selected),
-                                                            onChoosePlaybackInstance:
-                                                                cubit.playbackInstanceEntry(
-                                                                            video) ==
-                                                                        null
-                                                                    ? null
-                                                                    : _chooseInstance,
-                                                          ),
+                                                          child:
+                                                              playlistEntryBranding(
+                                                                  context,
+                                                                  video,
+                                                                  (display) =>
+                                                                      TvVideoItem(
+                                                                        video:
+                                                                            display,
+                                                                        autoFocus:
+                                                                            false,
+                                                                        onFocusChange:
+                                                                            (focused) {
+                                                                          if (focused) {
+                                                                            cubit.setShowImage(false);
+                                                                          }
+                                                                        },
+                                                                        onSelect: (_, selected) => _play(
+                                                                            context,
+                                                                            video:
+                                                                                selected),
+                                                                        onChoosePlaybackInstance: cubit.playbackInstanceEntry(video) ==
+                                                                                null
+                                                                            ? null
+                                                                            : _chooseInstance,
+                                                                      )),
                                                         ),
                                                         TextButton.icon(
-                                                          onPressed: () async {
-                                                            final entry =
-                                                                await cubit
-                                                                    .prepareWatchEntry(
-                                                                        video);
-                                                            if (entry == null ||
-                                                                !context
-                                                                    .mounted) {
-                                                              return;
-                                                            }
-                                                            await AutoRouter.of(
-                                                                    context)
-                                                                .push(TvVideoRoute(
-                                                                    videoId: entry
-                                                                        .videoId,
-                                                                    selection: WatchVideoSelection
-                                                                        .fromVideo(
-                                                                            entry)));
-                                                          },
+                                                          onPressed: () =>
+                                                              _openDetails(
+                                                                  context,
+                                                                  video),
                                                           icon: const Icon(Icons
                                                               .info_outline),
                                                           label: Text(locals

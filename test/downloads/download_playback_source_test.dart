@@ -7,6 +7,7 @@ import 'package:clipious/downloads/models/download_playback_provenance.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/downloads/services/download_playback_source.dart';
 import 'package:clipious/downloads/services/download_storage.dart';
+import 'package:clipious/downloads/services/explicit_music_download.dart';
 import 'package:clipious/home/services/offline_video_downloads.dart';
 import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/settings/models/db/app_logs.dart';
@@ -170,6 +171,30 @@ class _Database extends Fake implements IDbClient {
 }
 
 void main() {
+  test('album admission rejects old, changed, edited, and cross-profile files',
+      () {
+    final file = _saved().copyWith(
+        musicMetadata: const MusicMetadata(
+            title: 'Song', artist: 'Artist', albumPlaylistId: 'OLAK5uy_album'),
+        sponsorSegments: const []);
+    final database = _Database()..download = file;
+    expect(verifiedAlbumDownload(database, file), same(file));
+    for (final changed in [
+      file.copyWith(playbackProvenance: null),
+      file.copyWith(quality: 'new-encode'),
+      file.copyWith(downloadComplete: false),
+      file.copyWith(sponsorEditSignature: 'edit'),
+      file.copyWith(musicMetadata: _saved().musicMetadata),
+      file.copyWith(sponsorSegments: _saved().sponsorSegments),
+    ]) {
+      database.download = changed;
+      expect(verifiedAlbumDownload(database, file), isNull);
+    }
+    database
+      ..download = file
+      ..activeProfile = 'person-b';
+    expect(verifiedAlbumDownload(database, file), isNull);
+  });
   TestWidgetsFlutterBinding.ensureInitialized();
   const pathProvider = MethodChannel('plugins.flutter.io/path_provider');
   const storageChannel = MethodChannel('videre/download_storage');
@@ -794,6 +819,29 @@ void main() {
             document('unowned').copyWith(folderUri: null),
           ]),
           [video, shared]);
+      expect(pathCalls, 1);
+    });
+
+    test('a failed folder lookup can recover within the same shelf', () async {
+      messenger.setMockMethodCallHandler(pathProvider, (_) async {
+        if (++pathCalls == 1) throw PlatformException(code: 'unavailable');
+        return documents.path;
+      });
+      final later = video.copyWith(videoId: 'later');
+      messenger.setMockMethodCallHandler(storageChannel, (call) async {
+        final files = (call.arguments['files'] as List).cast<Map>();
+        expect(files.map((file) => file['key']), ['later', 'legacy']);
+        return {
+          for (final file in files)
+            file['key']: {'identity': 'a' * 64, 'byteLength': 3}
+        };
+      });
+
+      expect(
+          await storage.probeVideoFiles(video.profileId,
+              [video.copyWith(videoId: 'unavailable'), later, video]),
+          [later, video]);
+      expect(pathCalls, 2);
     });
 
     test('fills the bounded shelf past missing and filtered rows', () async {
@@ -819,6 +867,41 @@ void main() {
 
       expect(shelf.map((row) => row.videoId), ['b', 'd']);
       expect(probes, ['a', 'b', 'd']);
+    });
+
+    test(
+        'opens a legacy card with chapters added before or during the file check',
+        () async {
+      final saved = document('saved');
+      final updated = saved.copyWith(chapters: const [
+        VideoChapter(title: 'Opening', start: Duration.zero),
+      ]);
+      for (final initial in [updated, saved]) {
+        database.reads = 0;
+        database.downloads = [initial];
+        messenger.setMockMethodCallHandler(storageChannel, (_) async {
+          database.downloads = [updated];
+          return {
+            'saved': {'identity': 'a' * 64, 'byteLength': 3}
+          };
+        });
+        final ready = await readableHomeDownloads(
+            owner: database,
+            storage: storage,
+            isCurrent: () => current,
+            selection: saved);
+        expect(ready, [updated]);
+        expect(database.reads, 2);
+      }
+
+      database.downloads = [updated.copyWith(chapters: const [])];
+      expect(
+          await readableHomeDownloads(
+              owner: database,
+              storage: storage,
+              isCurrent: () => current,
+              selection: updated),
+          isEmpty);
     });
 
     test('rejects taps when the file, session or owning row changes', () async {

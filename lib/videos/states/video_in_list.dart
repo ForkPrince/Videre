@@ -4,43 +4,57 @@ import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
 
 import '../../globals.dart';
-import '../../utils/interfaces/db.dart';
 import '../models/db/progress.dart';
 import '../services/watch_history.dart';
 
 part 'video_in_list.freezed.dart';
 
-class VideoInListCubit extends Cubit<VideoInListState> {
-  late final IDbClient _database;
-  VideoInListCubit(super.initialState) {
-    _database = db.forProfile(db.profileId);
-    playbackHistoryRevision.addListener(updateProgress);
-    onReady();
+class VideoProgressReader {
+  VideoProgressReader(this._onChange) {
+    playbackHistoryRevision.addListener(_historyChanged);
   }
 
-  void onReady() {
+  final void Function() _onChange;
+  String? _videoId;
+  final _database = db.forProfile(db.profileId);
+  late final _watch = WatchRepository.forDatabase(_database);
+
+  void _historyChanged() {
+    final changed = playbackHistoryRevision.positionVideoId;
+    if (changed == null || changed == _videoId) _onChange();
+  }
+
+  void dispose() => playbackHistoryRevision.removeListener(_historyChanged);
+
+  ({double progress, bool watched}) watch(String id) {
+    _videoId = id;
+    final value = _database.getVideoProgress(id);
+    final progress = value.isFinite ? value.clamp(0.0, 1.0).toDouble() : 0.0;
+    final watched = _watch?.isWatched(id, progress: progress) ??
+        progress >= watchedProgressThreshold;
+    return (progress: progress, watched: watched);
+  }
+}
+
+class VideoInListCubit extends Cubit<VideoInListState> {
+  VideoProgressReader? _history;
+
+  VideoInListCubit(super.initialState) {
     updateProgress();
   }
 
   void updateProgress() {
-    if (state.video != null) {
-      setProgress(_database.getVideoProgress(state.video!.videoId));
-    }
-  }
-
-  void setProgress(double progress) {
-    if (state.video != null) {
-      emit(state.copyWith(
-          progress: progress,
-          watched: WatchRepository.forDatabase(_database)
-                  ?.isWatched(state.video!.videoId) ??
-              progress >= watchedProgressThreshold));
+    final id = state.video?.videoId;
+    if (id == null) return;
+    final status = (_history ??= VideoProgressReader(updateProgress)).watch(id);
+    if (status.progress != state.progress || status.watched != state.watched) {
+      emit(state.copyWith(progress: status.progress, watched: status.watched));
     }
   }
 
   @override
   Future<void> close() {
-    playbackHistoryRevision.removeListener(updateProgress);
+    _history?.dispose();
     return super.close();
   }
 

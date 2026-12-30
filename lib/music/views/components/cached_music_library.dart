@@ -43,7 +43,10 @@ class CachedMusicLibrary extends StatefulWidget {
 class _CachedMusicLibraryState extends State<CachedMusicLibrary>
     with WidgetsBindingObserver {
   final _selection = MusicSongSelection<(String, String)>();
-  List<CachedMusicSong>? _songs;
+  ({
+    List<CachedMusicSong> songs,
+    Map<(String, String), int> positions
+  })? _listing;
   int _request = 0;
   bool _checking = false;
   bool _keeping = false;
@@ -90,7 +93,7 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
     _visible = visible;
     final request = ++_request;
     _selection.clear();
-    _songs = null;
+    _listing = null;
     _checking = false;
     _failed = false;
     _songEvicted = false;
@@ -103,12 +106,15 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  bool Function() _captureCurrentView(Server server) {
+  bool Function() _captureCurrentView(Server server,
+      {bool Function()? allowHidden}) {
     final app = context.read<AppCubit>();
     final session = app.state;
     final database = db;
     return () {
-      if (!mounted || !_visible || app.isClosed || !identical(db, database)) {
+      if (app.isClosed ||
+          !identical(db, database) ||
+          (allowHidden?.call() != true && (!mounted || !_visible))) {
         return false;
       }
       final state = app.state;
@@ -162,24 +168,49 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
   (String, String) _songId(CachedMusicSong song) =>
       (song.videoId, song.rendition);
 
+  Future<void> _selectSong(CachedMusicSong song, Server server,
+      MusicSelectionOccurrence occurrence) {
+    var presenting = false;
+    final route = ModalRoute.of(context);
+    final current = _captureCurrentView(server,
+        allowHidden: () => presenting && mounted && route?.isCurrent == false);
+    return selectMusicRow(
+        context,
+        occurrence,
+        (ownsRequest) => _refresh(
+            selected: song,
+            selectionCurrent: ownsRequest,
+            onPresent: () => presenting = true),
+        isCurrent: current);
+  }
+
   Future<void> _refresh({
     CachedMusicSong? selected,
     List<CachedMusicSong>? playInOrder,
     List<CachedMusicSong> remove = const [],
     bool Function()? selectionCurrent,
+    VoidCallback? onPresent,
   }) async {
     final server = widget.server;
     if (!_visible || server == null) return;
     final onPlay = widget.onPlay;
-    final player = remove.isNotEmpty || (selected != null && onPlay == null)
+    final player = remove.isNotEmpty || selected != null
         ? context.read<PlayerCubit?>()
         : null;
+    final route = ModalRoute.of(context);
+    bool submittedAfterPop() =>
+        selectionCurrent != null &&
+        route?.isActive == false &&
+        player != null &&
+        !player.isClosed &&
+        player.ownsAudioDecoder;
     final messenger = ScaffoldMessenger.maybeOf(context);
     final locals = AppLocalizations.of(context)!;
-    final viewIsCurrent = _captureCurrentView(server);
+    final viewIsCurrent =
+        _captureCurrentView(server, allowHidden: submittedAfterPop);
     final request = ++_request;
     bool current() =>
-        request == _request &&
+        (request == _request || submittedAfterPop()) &&
         viewIsCurrent() &&
         (selectionCurrent?.call() ?? true);
 
@@ -226,7 +257,7 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
       if (selectionCurrent != null) rethrow;
       if (current()) {
         setState(() {
-          _songs = null;
+          _listing = null;
           _selection.clear();
           _checking = false;
           _failed = true;
@@ -235,33 +266,39 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
       return;
     }
     if (!current()) return;
-    final byId = {for (final song in songs) _songId(song): song};
+    final positions = {
+      for (final (index, song) in songs.indexed) _songId(song): index,
+    };
     final queue = playInOrder == null
         ? songs
         : [
             for (final song in playInOrder)
-              if (byId[_songId(song)] case final current?) current,
+              if (positions[_songId(song)] case final index?) songs[index],
           ];
     final index = selected == null ||
             (playInOrder != null && queue.length != playInOrder.length)
         ? -1
         : queue.indexWhere((song) => _songId(song) == _songId(selected));
-    setState(() {
-      _songs = songs;
-      _selection.retain(byId.keys);
-      if (remove.isNotEmpty && !byId.keys.any(_selection.contains)) {
-        _selection.clear();
-      }
-      _checking = index >= 0 && selectionCurrent == null;
-      _songEvicted = selected != null && index < 0;
-    });
+    if (!submittedAfterPop()) {
+      setState(() {
+        _listing = (songs: songs, positions: positions);
+        _selection.retain(positions.keys);
+        if (remove.isNotEmpty && !positions.keys.any(_selection.contains)) {
+          _selection.clear();
+        }
+        _checking = index >= 0 && selectionCurrent == null;
+        _songEvicted = selected != null && index < 0;
+      });
+    }
     if (index < 0) {
-      if (selectionCurrent != null)
+      if (selectionCurrent != null) {
         throw StateError('Selected cache entry is unavailable');
+      }
       return;
     }
     try {
-      if (onPlay != null) {
+      if (onPlay != null && !submittedAfterPop()) {
+        onPresent?.call();
         await onPlay(
           queue,
           startIndex: index,
@@ -285,7 +322,7 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
         );
       }
     }
-    if (current()) await _refresh();
+    if (current() && !submittedAfterPop()) await _refresh();
   }
 
   Widget _songActions(
@@ -400,7 +437,7 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
     }
     final manager = context.read<DownloadManagerCubit?>();
     final viewIsCurrent = _captureCurrentView(server);
-    final songs = _songs;
+    final listing = _listing;
     final selecting = _selection.active;
     return PopScope(
       canPop: !selecting,
@@ -410,7 +447,8 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
       child: Column(
         children: [
           if (selecting)
-            _selectionBar(songs ?? const [], server, locals, viewIsCurrent)
+            _selectionBar(
+                listing?.songs ?? const [], server, locals, viewIsCurrent)
           else
             Padding(
               padding: const EdgeInsetsDirectional.only(start: 16, end: 6),
@@ -432,19 +470,18 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
               child: Text(locals.musicCachedSongEvicted),
             ),
           Expanded(
-            child: switch (songs) {
+            child: switch (listing) {
               null when _failed =>
                 Center(child: Text(locals.musicCachedSongsError)),
               null => const Center(child: CircularProgressIndicator()),
-              [] => Center(child: Text(locals.musicCachedSongsEmpty)),
-              _ => ListView.builder(
+              (songs: [], positions: _) =>
+                Center(child: Text(locals.musicCachedSongsEmpty)),
+              (:final songs, :final positions) => ListView.builder(
                   itemCount: songs.length,
-                  findChildIndexCallback: (key) {
-                    final index = songs.indexWhere(
-                      (song) => ValueKey((song.videoId, song.rendition)) == key,
-                    );
-                    return index < 0 ? null : index;
-                  },
+                  findChildIndexCallback: (key) =>
+                      key is ValueKey<(String, String)>
+                          ? positions[key.value]
+                          : null,
                   itemBuilder: (context, index) {
                     final song = songs[index];
                     final id = _songId(song);
@@ -485,13 +522,7 @@ class _CachedMusicLibraryState extends State<CachedMusicLibrary>
                           ? null
                           : selecting
                               ? toggle
-                              : () => selectMusicRow(
-                                  this.context,
-                                  occurrence,
-                                  (current) => _refresh(
-                                      selected: song,
-                                      selectionCurrent: current),
-                                  isCurrent: viewIsCurrent),
+                              : () => _selectSong(song, server, occurrence),
                       onLongPress: hold,
                     );
                     return MusicSongHold(

@@ -8,14 +8,86 @@ import 'package:clipious/router.dart';
 
 import '../../../settings/states/settings.dart';
 import '../../../home/views/components/flow_video_home.dart';
+import '../../../utils/models/paginated_list.dart';
 import '../../models/search_date.dart';
+import '../../models/search_results.dart';
+import '../../models/search_type.dart';
 import '../components/search_filters.dart';
 import '../components/pasted_link_dialog.dart';
 import '../components/search_suggestions_panel.dart';
+import '../components/voice_search_field.dart';
 import '../../states/search.dart';
 
 //Do not change, invidious doesn't allow any specific value, it's to make the paginated lists work as expected
 const searchPageSize = 20;
+
+Widget buildSearchTab<T>(
+    BuildContext context,
+    SearchType type,
+    List<T> Function(SearchResults) rows,
+    Widget Function(PageBasedPaginatedList<T>) buildList) {
+  final (query, filters, scope) = context.select((SearchCubit search) =>
+      (search.submittedQuery, search.state.filters, search.submittedScope));
+  if (query.isEmpty) return const SizedBox.shrink();
+  final search = context.read<SearchCubit>();
+  final country = context.select((SettingsCubit s) => s.state.country.code);
+  final tabs = TabsRouterScope.of(context)?.controller;
+  final tab = tabs == null ? null : context.routeData.name;
+  final route = ModalRoute.of(context);
+  final visible = TickerMode.getNotifier(context);
+  bool canAutoPage() =>
+      context.mounted &&
+      visible.value &&
+      route?.isCurrent != false &&
+      (tabs == null || tabs.current.name == tab) &&
+      !search.isClosed &&
+      search.state.showResults &&
+      search.submittedScope == scope &&
+      search.state.filters == filters &&
+      search.settings.state.country.code == country;
+
+  return _SearchTabResults(
+    key: ValueKey((scope, filters, country)),
+    child: buildList(PageBasedPaginatedList<T>.onDemand(
+      maxResults: searchPageSize,
+      endPaging: type == SearchType.video
+          ? (
+              canLoad: canAutoPage,
+              visibility: Listenable.merge([visible, tabs])
+            )
+          : null,
+      getPage: (page) async {
+        final result =
+            await search.loadPage(query, type, filters, page, scope: scope);
+        return result.pageOf(rows(result));
+      },
+    )),
+  );
+}
+
+// The router keeps previously visited tabs mounted. For each new search,
+// defer their lists until selected, then keep the results and scroll position.
+class _SearchTabResults extends StatefulWidget {
+  const _SearchTabResults({required super.key, required this.child});
+  final Widget child;
+
+  @override
+  State<_SearchTabResults> createState() => _SearchTabResultsState();
+}
+
+class _SearchTabResultsState extends State<_SearchTabResults> {
+  bool _visited = false;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_visited) {
+      final tabs = TabsRouterScope.of(context, watch: true)?.controller;
+      _visited = TickerMode.of(context) &&
+          (tabs == null || tabs.current.name == context.routeData.name);
+    }
+    return _visited ? widget.child : const SizedBox.shrink();
+  }
+}
 
 @RoutePage()
 class SearchScreen extends StatefulWidget {
@@ -49,12 +121,6 @@ class _SearchScreenState extends State<SearchScreen> {
       child: BlocBuilder<SearchCubit, SearchState>(builder: (context, state) {
         final locals = AppLocalizations.of(context)!;
         final search = context.read<SearchCubit>();
-        void submit(String query) {
-          if (query.trim().isEmpty) return;
-          _queryFocus.unfocus();
-          search.setSearchQuery(query);
-        }
-
         bool restore() {
           if (!search.restoreResults()) return false;
           _queryFocus.unfocus();
@@ -72,6 +138,18 @@ class _SearchScreenState extends State<SearchScreen> {
           builder: (context, child, controller) {
             final tabs = AutoTabsRouter.of(context);
             final hasQuery = search.submittedQuery.isNotEmpty;
+            void submit(String query) {
+              if (query.trim().isEmpty) return;
+              _queryFocus.unfocus();
+              final type = switch (tabs.current.name) {
+                SearchVideoRoute.name => SearchType.video,
+                SearchChannelRoute.name => SearchType.channel,
+                SearchPlaylistRoute.name => SearchType.playlist,
+                _ => null,
+              };
+              search.setSearchQuery(query, selectedTab: type);
+            }
+
             return PopScope(
               canPop: !search.canRestoreResults,
               onPopInvokedWithResult: (didPop, _) {
@@ -83,7 +161,12 @@ class _SearchScreenState extends State<SearchScreen> {
                     if (!restore()) context.router.maybePop();
                   }),
                   titleSpacing: 0,
-                  title: TextField(
+                  title: VoiceSearchField(
+                    mode: VoiceSearchMode.online,
+                    onVoiceInput: (query) {
+                      search.fillVoiceDraft(query);
+                      _queryFocus.requestFocus();
+                    },
                     decoration: InputDecoration(
                       hintText: locals.search,
                       filled: true,
@@ -175,21 +258,26 @@ class _SearchScreenState extends State<SearchScreen> {
                       ),
                       ExcludeFocus(
                         excluding: state.showResults,
-                        child: SearchSuggestionsPanel(
-                          query: state.queryController.text,
-                          history: state.searchHistory,
-                          suggestions: state.suggestions,
-                          onSubmit: submit,
-                          onFill: (value) {
-                            state.queryController.value = TextEditingValue(
-                                text: value,
-                                selection: TextSelection.collapsed(
-                                    offset: value.length));
-                            _queryFocus.requestFocus();
-                          },
-                          onDelete: search.removeFromHistory,
-                          onClearHistory: search.clearHistory,
-                        ),
+                        child: ValueListenableBuilder<TextEditingValue>(
+                            valueListenable: state.queryController,
+                            builder: (context, value, _) =>
+                                SearchSuggestionsPanel(
+                                  visible: !state.showResults,
+                                  query: value.text,
+                                  history: state.searchHistory,
+                                  suggestions: state.suggestions,
+                                  onSubmit: submit,
+                                  onFill: (value) {
+                                    state.queryController.value =
+                                        TextEditingValue(
+                                            text: value,
+                                            selection: TextSelection.collapsed(
+                                                offset: value.length));
+                                    _queryFocus.requestFocus();
+                                  },
+                                  onDelete: search.removeFromHistory,
+                                  onClearHistory: search.clearHistory,
+                                )),
                       ),
                     ],
                   ),

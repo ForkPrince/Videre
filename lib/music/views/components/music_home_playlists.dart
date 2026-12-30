@@ -147,6 +147,7 @@ class MusicHomePlaylistMenu extends StatelessWidget {
     final added = layout.homeSections.contains(section);
     final locals = AppLocalizations.of(context)!;
     return PopupMenuButton<bool>(
+      useRootNavigator: true,
       key: ValueKey(('music-home-playlist-menu', reference.key)),
       tooltip: locals.musicHomeEdit,
       icon: const Icon(Icons.add_to_home_screen),
@@ -206,13 +207,24 @@ typedef _HomePlaylist = ({
   String title
 });
 
-_HomePlaylist? _lookup(PlaylistReference reference) {
+Playlist? _findLocalPlaylist(String id) => service
+    .getLocalPlaylists(database: db)
+    .where((playlist) => playlist.playlistId == id)
+    .firstOrNull;
+
+Map<String, Playlist> _indexLocalPlaylists() {
+  final byId = <String, Playlist>{};
+  for (final playlist in service.getLocalPlaylists(database: db)) {
+    byId.putIfAbsent(playlist.playlistId, () => playlist);
+  }
+  return byId;
+}
+
+_HomePlaylist? _lookup(PlaylistReference reference,
+    {Playlist? Function(String) findLocal = _findLocalPlaylist}) {
   if (!_hasOwner(reference, db)) return null;
   if (reference.kind == PlaylistSourceKind.local) {
-    final local = service
-        .getLocalPlaylists(database: db)
-        .where((p) => p.playlistId == reference.playlistId)
-        .firstOrNull;
+    final local = findLocal(reference.playlistId);
     return local == null
         ? null
         : (local: local, music: null, ref: reference, title: local.title);
@@ -285,19 +297,23 @@ class MusicHomePinnedPlaylists extends StatelessWidget {
     }
     return ListenableBuilder(
         listenable: _libraryChanges(app.profileId),
-        builder: (_, __) => Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              children: [
-                for (final ref in refs)
-                  if (_lookup(ref) case final info?)
-                    ActionChip(
-                        key: ValueKey(('music-home-pin', ref.key)),
-                        avatar: const Icon(Icons.queue_music),
-                        label: Text(info.title),
-                        onPressed: () => _open(context, info)),
-              ],
-            ));
+        builder: (_, __) {
+          late final localById = _indexLocalPlaylists();
+          return Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              for (final ref in refs)
+                if (_lookup(ref, findLocal: (id) => localById[id])
+                    case final info?)
+                  ActionChip(
+                      key: ValueKey(('music-home-pin', ref.key)),
+                      avatar: const Icon(Icons.queue_music),
+                      label: Text(info.title),
+                      onPressed: () => _open(context, info)),
+            ],
+          );
+        });
   }
 }
 
@@ -353,6 +369,7 @@ class _HomePlaylistContentsState extends State<_HomePlaylistContents> {
   late final MusicLibrarySession _session;
   List<Video> _remote = const [];
   String? _remoteTitle;
+  MusicMixContinuation? _continueMix;
   bool _loadedPreview = false;
 
   bool get _current =>
@@ -405,6 +422,7 @@ class _HomePlaylistContentsState extends State<_HomePlaylistContents> {
             _loadedPreview = page.loadingComplete || page.tracks.length >= 6;
             _remoteTitle = page.title;
             _remote = page.tracks.map((t) => t.toVideo()).toList();
+            _continueMix = info.music != null ? page.continueMix : null;
           });
         }
 
@@ -473,7 +491,11 @@ class _HomePlaylistContentsState extends State<_HomePlaylistContents> {
                     onTap: () {
                       if (_current) {
                         MusicScreen.playTracks(context, songs,
-                            reference: info.local != null ? info.ref : null,
+                            reference:
+                                info.local != null || _continueMix != null
+                                    ? info.ref
+                                    : null,
+                            continueMix: _continueMix,
                             recommendationSource: info.ref,
                             queueTitle: title,
                             startIndex: index,

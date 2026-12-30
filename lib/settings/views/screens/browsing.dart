@@ -9,6 +9,11 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 
 import 'package:clipious/globals.dart';
 import 'package:clipious/router.dart';
+import 'package:clipious/settings/models/db/settings.dart'
+    show
+        hideSuggestedVideosSettingName,
+        refreshOnActiveTabTapSettingName,
+        showSubscriptionGroupsSettingName;
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/settings/views/screens/settings.dart';
 import '../components/app_language_picker.dart';
@@ -39,7 +44,7 @@ class BrowsingSettingsScreen extends StatelessWidget {
       : _refreshOnActiveTabTapFocus = null,
         _subscriptionGroupsFocus = focusNode;
 
-  customizeApp(BuildContext context) {
+  void customizeApp(BuildContext context) {
     if (getDeviceType() == DeviceType.phone) {
       showDialog(
           animationStyle: AppMotion.dialogStyle(context),
@@ -62,25 +67,14 @@ class BrowsingSettingsScreen extends StatelessWidget {
             content: SizedBox(width: 300, child: AppCustomizer())));
   }
 
-  List<String> getCategories(BuildContext context) {
-    var locals = AppLocalizations.of(context)!;
-    return [
-      locals.popular,
-      locals.trending,
-      locals.subscriptions,
-      locals.playlists,
-      locals.history
-    ];
-  }
-
-  searchCountry(BuildContext context, SettingsState controller) {
+  void searchCountry(BuildContext context) {
     var locals = AppLocalizations.of(context)!;
     var cubit = context.read<SettingsCubit>();
     var colors = Theme.of(context).colorScheme;
 
     SelectList.show(context,
         values: countryCodes.map((e) => e.name).toList(),
-        value: controller.country.name,
+        value: cubit.state.country.name,
         searchFilter: (filter, value) =>
             value.toLowerCase().contains(filter.toLowerCase()),
         itemBuilder: (value, selected) => Text(
@@ -91,15 +85,15 @@ class BrowsingSettingsScreen extends StatelessWidget {
         title: locals.selectBrowsingCountry);
   }
 
-  openVideoFilterSettings(BuildContext context) {
+  void openVideoFilterSettings(BuildContext context) {
     AutoRouter.of(context).push(const VideoFilterSettingsRoute());
   }
 
-  openSearchHistorySettings(BuildContext context) {
+  void openSearchHistorySettings(BuildContext context) {
     AutoRouter.of(context).push(const SearchHistorySettingsRoute());
   }
 
-  openDearrowSettings(BuildContext context) {
+  void openDearrowSettings(BuildContext context) {
     AutoRouter.of(context).push(const DeArrowSettingsRoute());
   }
 
@@ -135,24 +129,20 @@ class BrowsingSettingsScreen extends StatelessWidget {
                     description: Text(locals.recommendationLearningHint),
                     onPressed: showRecommendationSettings,
                   ),
-                  CustomSettingsTile(
-                    child: SwitchListTile.adaptive(
-                      key: const ValueKey('refresh-on-active-tab-tap'),
-                      focusNode: _refreshOnActiveTabTapFocus,
-                      contentPadding:
-                          const EdgeInsetsDirectional.only(start: 24, end: 8),
-                      secondary: const Icon(Icons.refresh),
-                      title: Text(locals.refreshOnActiveTabTap),
-                      subtitle: Text(locals.refreshOnActiveTabTapDescription),
-                      value: state.refreshOnActiveTabTap,
-                      onChanged: cubit.setRefreshOnActiveTabTap,
-                    ),
+                  _browsingSwitch(
+                    key: const ValueKey(refreshOnActiveTabTapSettingName),
+                    focusNode: _refreshOnActiveTabTapFocus,
+                    icon: Icons.refresh,
+                    title: locals.refreshOnActiveTabTap,
+                    description: locals.refreshOnActiveTabTapDescription,
+                    value: state.refreshOnActiveTabTap,
+                    onChanged: cubit.setRefreshOnActiveTabTap,
                   ),
                   SettingsTile(
                     leading: const Icon(Icons.public),
                     title: Text(locals.country),
                     value: Text(state.country.name),
-                    onPressed: (ctx) => searchCountry(ctx, state),
+                    onPressed: searchCountry,
                   ),
                   SettingsTile(
                     leading: const Icon(Icons.app_settings_alt),
@@ -164,7 +154,7 @@ class BrowsingSettingsScreen extends StatelessWidget {
                                 .where((e) => e.route != null)
                                 .map((e) => e.getLabel(locals)))
                         .join(', ')),
-                    onPressed: (ctx) => customizeApp(ctx),
+                    onPressed: customizeApp,
                   ),
                   SettingsTile.navigation(
                     leading: const Icon(Icons.library_music_outlined),
@@ -188,6 +178,7 @@ class BrowsingSettingsScreen extends StatelessWidget {
                     initialValue: state.distractionFreeMode,
                     onToggle: cubit.setDistractionFreeMode,
                   ),
+                  const WatchSuggestionsSetting(),
                   SettingsTile.switchTile(
                     leading: const Icon(Icons.chat_bubble_outline),
                     title: Text(locals.hideCommentsByDefault),
@@ -208,7 +199,7 @@ class BrowsingSettingsScreen extends StatelessWidget {
                     description: Text(state.useSearchHistory
                         ? locals.enabled
                         : locals.searchHistoryDescription),
-                    onPressed: (context) => openSearchHistorySettings(context),
+                    onPressed: openSearchHistorySettings,
                   ),
                   const CustomSettingsTile(child: _MusicOnlineRecentsTile()),
                   SettingsTile.navigation(
@@ -232,18 +223,14 @@ class BrowsingSettingsScreen extends StatelessWidget {
                     initialValue: state.hideWatchedSubscriptions,
                     onToggle: cubit.setHideWatchedSubscriptions,
                   ),
-                  CustomSettingsTile(
-                    child: SwitchListTile.adaptive(
-                      key: const ValueKey('show-subscription-groups'),
-                      focusNode: _subscriptionGroupsFocus,
-                      contentPadding:
-                          const EdgeInsetsDirectional.only(start: 24, end: 8),
-                      secondary: const Icon(Icons.folder_outlined),
-                      title: Text(locals.showSubscriptionGroups),
-                      subtitle: Text(locals.showSubscriptionGroupsDescription),
-                      value: state.showSubscriptionGroups,
-                      onChanged: cubit.setShowSubscriptionGroups,
-                    ),
+                  _browsingSwitch(
+                    key: const ValueKey(showSubscriptionGroupsSettingName),
+                    focusNode: _subscriptionGroupsFocus,
+                    icon: Icons.folder_outlined,
+                    title: locals.showSubscriptionGroups,
+                    description: locals.showSubscriptionGroupsDescription,
+                    value: state.showSubscriptionGroups,
+                    onChanged: cubit.setShowSubscriptionGroups,
                   ),
                   SettingsTile.navigation(
                     leading: const Icon(Icons.adjust),
@@ -267,6 +254,104 @@ class BrowsingSettingsScreen extends StatelessWidget {
           ),
         );
       })),
+    );
+  }
+}
+
+CustomSettingsTile _browsingSwitch({
+  required Key key,
+  required FocusNode? focusNode,
+  required IconData icon,
+  required String title,
+  required String description,
+  required bool value,
+  required ValueChanged<bool> onChanged,
+}) {
+  final label = Text(title);
+  return CustomSettingsTile(
+    child: MergeSemantics(
+      child: SettingsTile.switchTile(
+        key: key,
+        leading: Icon(icon),
+        title: focusNode == null
+            ? label
+            : Focus(focusNode: focusNode, skipTraversal: true, child: label),
+        description: Text(description),
+        initialValue: value,
+        onToggle: onChanged,
+      ),
+    ),
+  );
+}
+
+class WatchSuggestionsSetting extends AbstractSettingsTile {
+  const WatchSuggestionsSetting(
+      {super.key, this.focusNode, this.television = false});
+
+  final FocusNode? focusNode;
+  final bool television;
+
+  @override
+  Widget build(BuildContext context) {
+    final locals = AppLocalizations.of(context)!;
+    final settings = context.watch<SettingsCubit>();
+    final locked = settings.state.distractionFreeMode;
+    final hidden = !settings.state.showSuggestedVideos;
+    const key = ValueKey(hideSuggestedVideosSettingName);
+    const icon = Icon(Icons.playlist_remove);
+    final title = Text(locals.hideSuggestedVideos);
+    final help = Text(locked
+        ? locals.hideSuggestedVideosOverride
+        : television
+            ? locals.hideSuggestedVideosTvDescription
+            : locals.hideSuggestedVideosDescription);
+    Future<void> save(bool value) async {
+      try {
+        await settings.setHideSuggestedVideos(value);
+      } catch (_) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text(locals.error)));
+        }
+      }
+    }
+
+    if (focusNode == null) {
+      return MergeSemantics(
+        child: SettingsTile.switchTile(
+          key: key,
+          leading: icon,
+          title: title,
+          description: help,
+          enabled: !locked,
+          initialValue: hidden,
+          onToggle: locked ? null : save,
+        ),
+      );
+    }
+    return Scaffold(
+      appBar: AppBar(title: Text(locals.browsing)),
+      body: SafeArea(
+        child: ListView(children: [
+          SwitchListTile(
+            autofocus: locked,
+            secondary: const Icon(Icons.self_improvement_outlined),
+            title: Text(locals.distractionFreeMode),
+            subtitle: Text(locals.distractionFreeModeDescription),
+            value: locked,
+            onChanged: settings.setDistractionFreeMode,
+          ),
+          SwitchListTile(
+            key: key,
+            focusNode: focusNode,
+            secondary: icon,
+            title: title,
+            subtitle: help,
+            value: hidden,
+            onChanged: locked ? null : save,
+          ),
+        ]),
+      ),
     );
   }
 }

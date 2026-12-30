@@ -19,6 +19,8 @@ class _PausedController extends ValueNotifier<VideoPlayerValue>
   @override
   Future<void> dispose() async => super.dispose();
 
+  bool get observed => hasListeners;
+
   void release() => super.dispose();
 
   @override
@@ -26,6 +28,218 @@ class _PausedController extends ValueNotifier<VideoPlayerValue>
 }
 
 void main() {
+  testWidgets('caption ticks reuse a cue and preserve overlapping track order',
+      (tester) async {
+    final controller =
+        BetterPlayerController(const BetterPlayerConfiguration());
+    final native = _PausedController();
+    controller.videoPlayerController = native;
+    Future<void> track(String data) =>
+        controller.setupSubtitleSource(BetterPlayerSubtitlesSource(
+          type: BetterPlayerSubtitlesSourceType.memory,
+          content: 'WEBVTT\n\n$data\n\n',
+        ));
+    Future<void> seek(int ms, String? expected) async {
+      native.value =
+          native.value.copyWith(position: Duration(milliseconds: ms));
+      await tester.pump();
+      expect(controller.renderedSubtitle?.texts?.single, expected);
+    }
+
+    try {
+      await track('00:00:00.000 --> 00:00:00.400\nEarly\n\n'
+          '00:00:02.000 --> 00:00:03.000\nShort\n\n'
+          '00:00:00.800 --> 00:00:04.000\nLong');
+      await tester.pumpWidget(MaterialApp(
+        home: BetterPlayerSubtitlesDrawer(
+          subtitles: controller.subtitlesLines,
+          betterPlayerController: controller,
+          playerVisibilityStream: const Stream.empty(),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final caption = find.byType(HtmlWidget).last;
+      final initial = tester.widget(caption);
+      await seek(1500, 'Long');
+      expect(tester.widget(caption), same(initial));
+      await seek(2000, 'Short');
+      await seek(3000, 'Long');
+      await seek(4000, null);
+      await seek(500, null);
+      await seek(300, 'Early');
+      await seek(3500, 'Long');
+      await track('00:00:03.000 --> 00:00:04.000\nReplacement');
+      await tester.pumpAndSettle();
+      expect(controller.renderedSubtitle?.texts, ['Replacement']);
+    } finally {
+      await tester.pumpWidget(const SizedBox());
+      controller.videoPlayerController = null;
+      controller.dispose();
+      native.release();
+    }
+  });
+
+  testWidgets('caption drawer follows its replacement visibility stream',
+      (tester) async {
+    final controller =
+        BetterPlayerController(const BetterPlayerConfiguration());
+    final native = _PausedController();
+    controller.videoPlayerController = native;
+    final first = StreamController<bool>.broadcast(sync: true);
+    final second = StreamController<bool>.broadcast(sync: true);
+    Future<void> draw(Stream<bool> stream) => tester.pumpWidget(MaterialApp(
+          home: BetterPlayerSubtitlesDrawer(
+            subtitles: controller.subtitlesLines,
+            betterPlayerController: controller,
+            playerVisibilityStream: stream,
+          ),
+        ));
+    try {
+      await controller.setupSubtitleSource(BetterPlayerSubtitlesSource(
+        type: BetterPlayerSubtitlesSourceType.memory,
+        content: 'WEBVTT\n\n00:00:00.000 --> 00:00:05.000\nVisible cue\n\n',
+      ));
+      await draw(first.stream);
+      final cue = find.byType(HtmlWidget).last;
+      final resting = tester.getRect(cue);
+      first.add(true);
+      await tester.pump();
+      expect(tester.getRect(cue).bottom, closeTo(resting.bottom - 30, 0.01));
+      await draw(second.stream);
+      expect(first.hasListener, isFalse);
+      expect(second.hasListener, isTrue);
+      expect(tester.getRect(cue), resting);
+      second.add(true);
+      await tester.pump();
+      expect(tester.getRect(cue).bottom, closeTo(resting.bottom - 30, 0.01));
+      await tester.pumpWidget(const SizedBox());
+      expect(second.hasListener, isFalse);
+    } finally {
+      await tester.pumpWidget(const SizedBox());
+      controller.videoPlayerController = null;
+      controller.dispose();
+      unawaited(first.close());
+      unawaited(second.close());
+      native.release();
+    }
+  });
+
+  testWidgets('caption drawer releases the native player it subscribed to',
+      (tester) async {
+    final controller =
+        BetterPlayerController(const BetterPlayerConfiguration());
+    final first = _PausedController();
+    final second = _PausedController();
+    final visible = StreamController<bool>();
+    Future<void> draw() => tester.pumpWidget(MaterialApp(
+          home: BetterPlayerSubtitlesDrawer(
+            subtitles: controller.subtitlesLines,
+            betterPlayerController: controller,
+            playerVisibilityStream: visible.stream,
+          ),
+        ));
+    try {
+      controller.videoPlayerController = first;
+      await draw();
+      expect(first.observed, isTrue);
+      controller.videoPlayerController = second;
+      await draw();
+      expect(first.observed, isFalse);
+      expect(second.observed, isTrue);
+      controller.videoPlayerController = null;
+      await tester.pumpWidget(const SizedBox());
+      expect(second.observed, isFalse);
+      expect(tester.takeException(), isNull);
+    } finally {
+      controller.videoPlayerController = second;
+      await tester.pumpWidget(const SizedBox());
+      controller.videoPlayerController = null;
+      controller.dispose();
+      unawaited(visible.close());
+      first.release();
+      second.release();
+    }
+  });
+
+  testWidgets('a visible caption lets a touch reach the control behind it',
+      (tester) async {
+    final controller =
+        BetterPlayerController(const BetterPlayerConfiguration());
+    final native = _PausedController();
+    controller.videoPlayerController = native;
+    final visible = StreamController<bool>();
+    var taps = 0;
+    await controller.setupSubtitleSource(BetterPlayerSubtitlesSource(
+      type: BetterPlayerSubtitlesSourceType.memory,
+      content: 'WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n'
+          'A visible caption overlaps the button\n\n',
+    ));
+    try {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 390,
+              height: 220,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: IconButton(
+                        onPressed: () => taps++,
+                        icon: const Icon(Icons.fullscreen),
+                      ),
+                    ),
+                  ),
+                  BetterPlayerSubtitlesDrawer(
+                    subtitles: controller.subtitlesLines,
+                    betterPlayerController: controller,
+                    playerVisibilityStream: visible.stream,
+                    betterPlayerSubtitlesConfiguration:
+                        const BetterPlayerSubtitlesConfiguration(
+                            backgroundColor: Colors.black54),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ));
+      final caption = tester.getRect(find.byType(HtmlWidget).last);
+      final control = tester.getRect(find.byType(IconButton));
+      final overlap = caption.intersect(control);
+      expect(overlap.isEmpty, isFalse);
+      await tester.tapAt(overlap.center);
+      expect(taps, 1);
+
+      controller
+          .setSubtitleControlInsets(const EdgeInsets.fromLTRB(24, 0, 32, 100));
+      await tester.pump();
+      final raised = tester.getRect(find.byType(HtmlWidget).last);
+      expect(raised.bottom, closeTo(caption.bottom - 80, 0.01));
+      expect(raised.bottom, lessThan(control.top));
+
+      controller.setSubtitleControlInsets(EdgeInsets.zero);
+      await tester.pump();
+      expect(tester.getRect(find.byType(HtmlWidget).last), caption);
+
+      controller.setSubtitleFontSize(32);
+      controller.setSubtitleControlInsets(const EdgeInsets.only(bottom: 220));
+      await tester.pump();
+      expect(controller.renderedSubtitle, isNotNull);
+      expect(tester.takeException(), isNull);
+    } finally {
+      await tester.pumpWidget(const SizedBox());
+      controller.videoPlayerController = null;
+      controller.dispose();
+      unawaited(visible.close());
+      native.release();
+    }
+  });
+
   testWidgets('adjacent captions change at their shared boundary',
       (tester) async {
     final controller =

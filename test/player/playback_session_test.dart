@@ -4,7 +4,12 @@ import 'dart:io';
 
 import 'package:audio_session/audio_session.dart';
 import 'package:audio_service/audio_service.dart'
-    show AudioProcessingState, MediaControl, MediaItem, PlaybackState;
+    show
+        AudioProcessingState,
+        MediaAction,
+        MediaControl,
+        MediaItem,
+        PlaybackState;
 import 'package:back_button_interceptor/back_button_interceptor.dart'
     show RouteInfo;
 import 'package:clipious/app/states/app.dart';
@@ -28,12 +33,15 @@ import 'package:clipious/music/services/music_catalog_service.dart';
 import 'package:clipious/music/services/music_library_service.dart';
 import 'package:clipious/music/services/music_listening_history.dart';
 import 'package:clipious/music/services/cached_music.dart';
+import 'package:clipious/network/activity_instance_route.dart';
 import 'package:clipious/player/audio_playback_sources.dart';
 import 'package:clipious/player/models/playback_session.dart';
 import 'package:clipious/player/models/named_music_queue.dart';
 import 'package:clipious/player/models/playback_queue.dart';
 import 'package:clipious/player/models/media_command.dart';
 import 'package:clipious/player/models/media_event.dart';
+import 'package:clipious/player/models/playback_recovery.dart';
+import 'package:clipious/player/models/recording_playback_failure.dart';
 import 'package:clipious/player/states/audio_player.dart';
 import 'package:clipious/player/states/interfaces/media_player.dart';
 import 'package:clipious/player/states/player.dart';
@@ -64,12 +72,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:just_audio/just_audio.dart'
-    show ClippingAudioSource, UriAudioSource;
+    show ClippingAudioSource, DashAudioSource, UriAudioSource;
 import 'package:sembast/sembast.dart';
 
 import '../test_app_cubit.dart';
 import '../test_player_cubit.dart';
 import '../test_settings_cubit.dart';
+import '../music/music_recommendation_playability_fixture.dart';
 import 'held_music_preparer.dart';
 
 class _GuestService extends Service {
@@ -130,14 +139,26 @@ class _MediaRadioCatalog extends MusicCatalogService {
         title: 'Third related song',
         artists: ['Artist']),
   ];
+  static final continuation = List.generate(
+      6,
+      (index) => MusicTrack(
+          videoId: 'radio-tail$index',
+          title: 'More related song $index',
+          artists: const ['Artist']));
+  static const last = MusicTrack(
+      videoId: 'radio-final', title: 'Tenth related song', artists: ['Artist']);
 
   @override
   Future<List<MusicTrack>> getRelatedSongs(Iterable<String> seedIds,
       {bool Function()? isCurrent}) async {
-    requests.add(seedIds.single);
+    final seed = seedIds.single;
+    requests.add(seed);
     if (!called.isCompleted) called.complete();
     final pending = held;
-    return pending == null ? related : await pending;
+    if (pending != null) return await pending;
+    if (seed == related.last.videoId) return continuation;
+    if (seed == continuation.last.videoId) return const [last];
+    return related;
   }
 }
 
@@ -184,6 +205,12 @@ class _SessionPlayer extends TestPlayerCubit {
 
   final Future<void>? startupGate;
 
+  _SwitchAudioDecoder? switchDecoder;
+
+  @override
+  AudioPlayerCubit? get runtimeAudioDecoder =>
+      switchDecoder ?? super.runtimeAudioDecoder;
+
   @override
   Future<void> onReady() => startupGate ?? super.onReady();
 
@@ -201,6 +228,12 @@ class _SessionPlayer extends TestPlayerCubit {
 
   void reportDecoderPlay() => setEvent(
       const MediaEvent(state: MediaState.playing, type: MediaEventType.play));
+}
+
+class _SwitchAudioDecoder extends Fake implements AudioPlayerCubit {
+  @override
+  Future<Duration?> sampleMusicVideoPosition() async =>
+      const Duration(milliseconds: 24750);
 }
 
 class _AudioStartRecorder extends AudioPlayerCubit {
@@ -327,6 +360,7 @@ Future<void> flushPlaybackWrites() =>
 
 Future<List<LocalMusicTrack>> openDeviceFolder(
     {bool legacy = false,
+    bool provider = false,
     bool withExclusionFolder = false,
     bool withCueTracks = false,
     Map<String, Map<String, Object>>? catalog,
@@ -342,9 +376,10 @@ Future<List<LocalMusicTrack>> openDeviceFolder(
   String playbackId(String filename) =>
       LocalMusicTrack(uri: uri(filename), title: filename).playbackId;
   var selection = 0;
-  Map<String, String> folder() => {
+  Map<String, Object> folder() => {
         'uri': tree,
         'name': 'Music',
+        if (provider) 'isDocumentProvider': true,
         if (!legacy || selection > 1) 'selectionId': 'approval-$selection'
       };
   final messenger =
@@ -355,6 +390,7 @@ Future<List<LocalMusicTrack>> openDeviceFolder(
       case 'getFolder':
         return granted ? folder() : null;
       case 'pickFolder':
+      case 'pickProviderFolder':
         if (!granted) selection++;
         granted = true;
         return folder();
@@ -447,7 +483,7 @@ Future<List<LocalMusicTrack>> openDeviceFolder(
     messenger.setMockMethodCallHandler(channel, null);
   });
   await library.initialize();
-  await library.chooseFolder();
+  await (provider ? library.chooseProviderFolder() : library.chooseFolder());
   if (!library.loaded) await library.refresh();
   expect(library.tracks.map((track) => track.title),
       catalog?.keys ?? ['First', 'Second']);
@@ -719,6 +755,7 @@ void main() {
 
     setUp(() async {
       db = await SembastSqfDb.createInMemory();
+      usePlayableMusicFixtures(db);
       service = _GuestService();
       app = TestAppCubit(AppState(0, null, HomeLayout()));
       settings = TestSettingsCubit(SettingsState.init(), app);
@@ -897,6 +934,29 @@ void main() {
       player.setEvent(const MediaEvent(state: MediaState.ready));
       expect(player.playbackStatus, MediaState.ready);
       expect(player.playbackFailureReason, isNull);
+    });
+
+    test('fullscreen changes preserve the failed recording until retry', () {
+      const failure = RecordingPlaybackFailure(
+          error: PlaybackFailureReason.separateMediaHost,
+          instance: Server(url: 'https://watch.example'),
+          stage: RecordingFailureStage.video,
+          reason: PlaybackFailureReason.separateMediaHost,
+          webPlayerVideoId: 'emptyclip01');
+      player.seedVideo(const Video(videoId: 'emptyclip01'));
+      player
+          .setEvent(const MediaEvent(state: MediaState.error, value: failure));
+      for (final mode in [
+        FullScreenState.fullScreen,
+        FullScreenState.notFullScreen,
+      ]) {
+        player.setFullScreen(mode);
+        expect(player.state.fullScreenState, mode);
+        expect(player.recordingPlaybackFailure, same(failure));
+        expect(player.playbackFailureReason, failure.reason);
+      }
+      player.setEvent(const MediaEvent(state: MediaState.loading));
+      expect(player.recordingPlaybackFailure, isNull);
     });
 
     test('playback status cannot leak to replacement queue or profile',
@@ -1732,6 +1792,42 @@ void main() {
           isNot(contains(file.videoId)));
     });
 
+    test('device songs refresh session metadata only when it changes',
+        () async {
+      final tags = <String, Object>{'artist': 'Artist', 'album': 'Album'};
+      final songs = await openDeviceFolder(catalog: {'First': tags});
+      player.audioSession = await AudioSession.instance;
+      final handler = app_main.mediaHandler = MediaHandler(player);
+      await player.playLocalMusic(songs);
+      await handler.mediaItem
+          .firstWhere((item) => item?.id == songs.single.playbackId);
+      final generation = player.backendPlaybackGeneration;
+      var updates = 0;
+      final subscription = handler.mediaItem.skip(1).listen((_) => updates++);
+      addTearDown(subscription.cancel);
+
+      for (final edit in <String, Object>{
+        'title': 'New title',
+        'artist': 'New artist',
+        'album': 'New album',
+        'durationMs': 91000,
+      }.entries) {
+        tags[edit.key] = edit.value;
+        await LocalMusicLibrary.instance.refresh();
+        final item = handler.mediaItem.value!;
+        expect(item.id, songs.single.playbackId);
+        expect(item.title, tags['title']);
+        expect(item.artist, tags['artist']);
+        expect(item.album, tags['album']);
+        expect(item.duration?.inMilliseconds, tags['durationMs'] ?? 60000);
+        expect(item.artUri, isNull);
+      }
+      await LocalMusicLibrary.instance.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(updates, 4);
+      expect(player.backendPlaybackGeneration, generation);
+    });
+
     test('device songs use the scanned source, local queue and media metadata',
         () async {
       final songs = await openDeviceFolder();
@@ -2027,6 +2123,57 @@ void main() {
       ]);
     });
 
+    for (final startWithQueue in [false, true]) {
+      test(
+          'paused unseekable track refreshes controls on queue '
+          '${startWithQueue ? "removal" : "addition"}', () async {
+        final songs = await openDeviceFolder(provider: true);
+        player.audioSession = await AudioSession.instance;
+        final handler = app_main.mediaHandler = MediaHandler(player);
+        await player.playLocalMusic(startWithQueue ? songs : [songs.first]);
+        await handler.mediaItem
+            .firstWhere((item) => item?.id == songs.first.playbackId);
+        expect(player.canSeekCurrentMedia, isFalse);
+
+        const position = Duration(seconds: 9);
+        handler.playbackState.add(PlaybackState(
+          controls: [
+            if (startWithQueue) MediaControl.skipToPrevious,
+            MediaControl.play,
+            MediaControl.stop,
+            if (startWithQueue) MediaControl.skipToNext,
+          ],
+          processingState: AudioProcessingState.ready,
+          systemActions: const {MediaAction.setSpeed},
+          updatePosition: position,
+          speed: 1.25,
+        ));
+        if (startWithQueue) {
+          player
+              .removeInactiveQueueOccurrences({player.state.playQueue.single});
+        } else {
+          await player.enqueueLocalMusic(songs.last, playNext: true);
+        }
+
+        final playback = handler.playbackState.value;
+        expect(playback.controls, [
+          if (!startWithQueue) MediaControl.skipToPrevious,
+          MediaControl.play,
+          MediaControl.stop,
+          if (!startWithQueue) MediaControl.skipToNext,
+        ]);
+        expect(playback.androidCompactActionIndices,
+            startWithQueue ? [0] : [0, 1, 3]);
+        expect(playback.systemActions, contains(MediaAction.setSpeed));
+        expect(playback.systemActions, isNot(contains(MediaAction.seek)));
+        expect(playback.position, position);
+        expect(playback.speed, 1.25);
+        expect(playback.playing, isFalse);
+        expect(playback.processingState, AudioProcessingState.ready);
+        expect(handler.mediaItem.value?.id, songs.first.playbackId);
+      });
+    }
+
     test('media playlist Save binds the tapped song and profile', () async {
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
@@ -2120,7 +2267,9 @@ void main() {
         processingState: AudioProcessingState.ready,
       ));
       await player.playOfflineVideos([first, other, first], fromMusic: true);
-      expect(_mediaActionLabels(handler), ['Like song', 'Save to playlist']);
+      expect(_mediaActionLabels(handler), ['Save to playlist', 'Like song']);
+      expect(handler.playbackState.value.controls.take(5).map((c) => c.label),
+          ['Previous', 'Play', 'Stop', 'Next', 'Save to playlist']);
       expect(
           handler.playbackState.value.androidCompactActionIndices, [0, 1, 3]);
       final like = _mediaAction(handler, 'Like song');
@@ -2196,10 +2345,14 @@ void main() {
           .playVideo([first, second], fromMusic: true, audio: true);
       radioPlayer.reportDecoderPlay();
       expect(_mediaActionLabels(handler), ['Like song', 'Start related radio']);
+      expect(handler.playbackState.value.controls.take(5).map((c) => c.label),
+          ['Previous', 'Pause', 'Stop', 'Next', 'Like song']);
       final firstRadio = _mediaAction(handler, 'Start related radio');
       radioPlayer.pause();
       radioPlayer.reportDecoderPause();
-      expect(_mediaActionLabels(handler), ['Like song', 'Save to playlist']);
+      expect(_mediaActionLabels(handler), ['Save to playlist', 'Like song']);
+      expect(handler.playbackState.value.controls.take(5).map((c) => c.label),
+          ['Previous', 'Play', 'Stop', 'Next', 'Save to playlist']);
       await handler.customAction(firstRadio);
       expect(catalog.requests, isEmpty);
       radioPlayer.play();
@@ -2218,6 +2371,8 @@ void main() {
 
       await radioPlayer.playVideo([second], fromMusic: true, audio: true);
       radioPlayer.reportDecoderPlay();
+      expect(handler.playbackState.value.controls.take(5),
+          contains(MediaControl.stop));
       final secondRadio = _mediaAction(handler, 'Start related radio');
       expect(secondRadio, isNot(firstRadio));
       await handler.customAction(firstRadio);
@@ -2228,14 +2383,23 @@ void main() {
           [second.videoId]);
 
       catalog.held = null;
-      final relatedIds =
-          _MediaRadioCatalog.related.map((track) => track.videoId);
+      final relatedIds = [
+        ..._MediaRadioCatalog.related,
+        ..._MediaRadioCatalog.continuation,
+        _MediaRadioCatalog.last,
+      ].map((track) => track.videoId);
       final received = radioPlayer.stream
           .firstWhere((state) => state.playQueue.contains(relatedIds.last));
       await handler.customAction(secondRadio);
       await received.timeout(const Duration(seconds: 2));
-      expect(catalog.requests, [first.videoId, second.videoId]);
+      expect(catalog.requests, [
+        first.videoId,
+        second.videoId,
+        _MediaRadioCatalog.related.last.videoId,
+        _MediaRadioCatalog.continuation.last.videoId,
+      ]);
       expect(radioPlayer.state.currentlyPlaying?.videoId, second.videoId);
+      expect(radioPlayer.state.playQueue, relatedIds);
       expect(radioPlayer.state.videos.map((entry) => entry.videoId),
           [second.videoId, ...relatedIds]);
       expect(radioPlayer.musicQueueTitle, 'Radio · Second song');
@@ -2434,6 +2598,74 @@ void main() {
       expect(next.playQueue, [originalSecond]);
       expect((service as _GuestService).requestedVideoIds, isEmpty);
     });
+
+    for (final change in ['none', 'hidden', 'new grant', 'download', 'stale']) {
+      test('mixed queue rechecks every original row before commit ($change)',
+          () async {
+        final songs = await openDeviceFolder();
+        const file = DownloadedVideo(
+          videoId: 'recording',
+          title: 'Recording',
+          audioOnly: true,
+          downloadComplete: true,
+          lengthSeconds: 120,
+          quality: 'audio',
+          storageUri: 'content://files/recording',
+          musicMetadata: MusicMetadata(title: 'Recording', artist: 'Band'),
+        );
+        final proof = 'c' * 64;
+        await db.upsertDownload(file);
+        player.audioSession = await AudioSession.instance;
+        app_main.mediaHandler = MediaHandler(player);
+        await player.playVideo([
+          const Video(
+              videoId: 'online',
+              musicMetadata: MusicMetadata(title: 'Online', artist: 'Band')),
+        ], audio: true);
+        player.reportDecoderPlay();
+        final preparer = HeldMusicPreparer();
+        player.manualMusicPreparer = preparer;
+        var current = true;
+        final rows = [
+          OnDeviceMusicEntry.device(songs.first),
+          OnDeviceMusicEntry.download(file, proof),
+          OnDeviceMusicEntry.device(songs.last),
+        ];
+        final selection =
+            player.playOnDeviceMusic(rows, isCurrent: () => current);
+        final selected =
+            await preparer.started.future.timeout(const Duration(seconds: 3));
+        expect(selected.videoId, songs.first.playbackId);
+        rows.clear();
+        final library = LocalMusicLibrary.instance;
+        switch (change) {
+          case 'hidden':
+            expect(await library.hideTrack(songs.last), isNotNull);
+          case 'new grant':
+            await library.disable();
+            await library.chooseFolder();
+            if (!library.loaded) await library.refresh();
+            expect(library.visibleTrackById(songs.last.playbackId), isNotNull);
+          case 'download':
+            await db.upsertDownload(
+                file.copyWith(storageUri: 'content://files/replaced'));
+          case 'stale':
+            current = false;
+        }
+        preparer.requests[selected.videoId]!.complete(true);
+        await selection;
+        if (change == 'none') {
+          expect(player.state.offlineVideos.map(playbackQueueId),
+              [songs.first.playbackId, file.videoId, songs.last.playbackId]);
+          expect(player.state.offlineVideos[1].explicitMusicDownload,
+              musicDownloadFileFingerprint(file, proof));
+        } else {
+          expect(player.state.currentQueueId, 'online');
+          expect(player.state.offlineVideos, isEmpty);
+          expect(player.state.isPlaying, isTrue);
+        }
+      });
+    }
 
     for (final grant in ['unchanged', 'revoked', 'replaced']) {
       test('manual Music selection rechecks the device folder ($grant)',
@@ -4807,6 +5039,54 @@ void main() {
       });
     }
 
+    for (final audio in [true, false]) {
+      test('notification Stop retires ${audio ? 'Music' : 'video'} immediately',
+          () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        await settings.setMusicTaskRemoval(MusicTaskRemoval.keepPlaying);
+        const video = Video(
+          videoId: 'song',
+          lengthSeconds: 100,
+          musicMetadata: MusicMetadata(title: 'Song', artist: 'Artist'),
+        );
+        player.seedState(player.state.copyWith(
+            currentlyPlaying: video,
+            videos: [video],
+            isAudio: audio,
+            isPlaying: true,
+            isHidden: false,
+            position: const Duration(seconds: 25)));
+        final handler = app_main.mediaHandler = MediaHandler(player);
+        const item = MediaItem(id: 'song', title: 'Song');
+        handler.mediaItem.add(item);
+        handler.queue.add([item]);
+        handler.playbackState.add(PlaybackState(
+            playing: true, processingState: AudioProcessingState.ready));
+
+        await handler.stop();
+
+        expect(handler.playbackState.value.processingState,
+            AudioProcessingState.idle);
+        expect(handler.playbackState.value.playing, isFalse);
+        expect(handler.mediaItem.value, isNull);
+        expect(handler.queue.value, isEmpty);
+        expect(player.savedSession?.seconds, 25);
+        expect(player.requestedPlaying, isFalse);
+      });
+    }
+
+    test('a new track published while clearing idle retains its metadata',
+        () async {
+      final handler = app_main.mediaHandler = MediaHandler(player);
+      handler.mediaItem.add(const MediaItem(id: 'old', title: 'Old'));
+      final clearing = handler.clearSession();
+      const fresh = MediaItem(id: 'new', title: 'New');
+      handler.mediaItem.add(fresh);
+      await clearing.timeout(const Duration(seconds: 2));
+      expect(handler.mediaItem.value, same(fresh));
+    });
+
     test('late task cleanup preserves a reopened player and its audio focus',
         () async {
       final focus = _RecordingAudioFocus();
@@ -5245,6 +5525,130 @@ void main() {
       expect(player.state.currentlyPlaying?.videoId, 'a');
     });
 
+    group('audio mode request', () {
+      const published = Duration(seconds: 13);
+      const measured = Duration(milliseconds: 13750);
+
+      setUp(() async {
+        player.audioSession = await AudioSession.instance;
+        app_main.mediaHandler = MediaHandler(player);
+        const video = Video(videoId: 'a', lengthSeconds: 100);
+        await player.playVideo([video]);
+        player.reportVideoDecoderDuration(player.state.currentQueueId!,
+            player.playbackPositionGeneration, const Duration(seconds: 100));
+        player.reportDecoderPlay();
+        await player.onProgress(published);
+      });
+
+      test('samples the active decoder once at the tap, including paused audio',
+          () async {
+        var reads = 0;
+        Future<Duration?> oldReader() async => Duration.zero;
+        player.registerWatchPositionReader(oldReader);
+        player.registerWatchPositionReader(() async {
+          reads++;
+          return measured;
+        });
+        player.unregisterWatchPositionReader(oldReader);
+        await player.requestAudioMode(true);
+        expect(player.state.startAt, measured);
+        player.switchDecoder = _SwitchAudioDecoder();
+        player.pause();
+        await player.onProgress(const Duration(seconds: 24));
+        expect(player.state.currentlyPlaying?.lengthSeconds, isNull);
+        await player.requestAudioMode(false);
+        expect(player.state.startAt, const Duration(milliseconds: 24750));
+        expect(player.requestedPlaying, isFalse);
+        expect(reads, 1);
+        player.switchDecoder = null;
+      });
+
+      test('keeps progress published while the platform is replying', () async {
+        final reply = Completer<Duration?>();
+        player.registerWatchPositionReader(() => reply.future);
+        final request = player.requestAudioMode(true);
+        const newer = Duration(seconds: 14);
+        await player.onProgress(newer);
+        reply.complete(measured);
+        await request;
+        expect(player.state.startAt, newer);
+      });
+
+      test('a newer seek cancels the tap and wins the next switch immediately',
+          () async {
+        final reply = Completer<Duration?>();
+        var reads = 0;
+        player.registerWatchPositionReader(() {
+          reads++;
+          return reply.future;
+        });
+        final request = player.requestAudioMode(true);
+        const target = Duration(seconds: 4);
+        player.seek(target);
+        reply.complete(measured);
+        await request;
+        expect(player.state.isAudio, isFalse);
+        final second = player.requestAudioMode(true);
+        expect(player.state.startAt, target);
+        await second;
+        expect(reads, 1);
+      });
+
+      for (final change in [
+        'pause',
+        'new item',
+        'cancel tap',
+        'complete',
+        'failure',
+        'retry',
+        'replaced decoder',
+      ]) {
+        test('ignores a late reply after $change', () async {
+          final reply = Completer<Duration?>();
+          player.registerWatchPositionReader(() => reply.future);
+          final request = player.requestAudioMode(true);
+          switch (change) {
+            case 'pause':
+              player.pause();
+            case 'new item':
+              await player
+                  .playVideo([const Video(videoId: 'b', lengthSeconds: 100)]);
+            case 'cancel tap':
+              await player.requestAudioMode(false);
+            case 'complete':
+              player.setEvent(const MediaEvent(state: MediaState.completed));
+            case 'failure':
+              player.setEvent(const MediaEvent(state: MediaState.error));
+            case 'retry':
+              player.setEvent(const MediaEvent(
+                  state: MediaState.loading,
+                  type: MediaEventType.backendRetry));
+            case 'replaced decoder':
+              player.registerWatchPositionReader(() async => published);
+          }
+          reply.complete(measured);
+          await request;
+          expect(player.state.isAudio, isFalse);
+          expect(player.state.position, isNot(measured));
+        });
+      }
+
+      for (final failure in ['invalid', 'unavailable', 'timeout']) {
+        test('uses published progress when a reading is $failure', () async {
+          player.registerWatchPositionReader(() async => switch (failure) {
+                'invalid' => const Duration(seconds: 101),
+                'unavailable' => throw PlatformException(code: 'disposed'),
+                _ => await Completer<Duration?>().future,
+              });
+          await player
+              .requestAudioMode(true)
+              .timeout(const Duration(seconds: 2));
+          expect(player.state.isAudio, isTrue);
+          expect(player.state.startAt, published);
+        });
+      }
+    });
+
     test('switching audio uses the fresh native playhead in both directions',
         () async {
       player.audioSession = await AudioSession.instance;
@@ -5347,14 +5751,58 @@ void main() {
       expect(player.state.startAt, const Duration(seconds: 13));
     });
 
-    test('Watch audio choice stays with one occurrence across mode and retry',
+    test(
+        'Watch Listen keeps manifest-only metadata even when it describes music',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      player.audioSession = await AudioSession.instance;
+      app_main.mediaHandler = MediaHandler(player);
+      const account = Server(url: 'https://watch-fixture.example');
+      await db.upsertServer(account);
+      await db.useServer(account);
+      final selected = await db.getCurrentlySelectedServer();
+      final lease = await ActivityInstanceRoute.resolve(
+          db, InstanceActivity.video,
+          publicContent: true);
+      final route = BackendPlayback(selected, activityRoute: lease)
+        ..allowInitialPlaybackHandoff();
+      final entry = Video(
+          videoId: 'manifest001',
+          isListed: true,
+          lengthSeconds: 100,
+          dashUrl: '${selected.url}/api/manifest/dash/id/manifest001',
+          musicMetadata: const MusicMetadata(title: 'Song', artist: 'Artist'),
+          playbackConnection: route,
+          playbackSourceId: Object());
+      player.noteWatchSelection(entry.videoId);
+      await player.playVideo([entry], audio: true);
+      final mounted = player.state.currentlyPlaying!;
+      expect(mounted.playbackConnection, same(route));
+      expect((service as _GuestService).requestedVideoIds, isEmpty);
+      expect(player.watchAudioPreferenceFor(mounted), isNotNull);
+
+      final plan = (await resolveAudioPlaybackSources(
+          video: mounted,
+          offlineVideo: null,
+          sessionId: 'watch-details-manifest',
+          isCurrent: () => true,
+          skipDownload: true,
+          watchAudio: player.watchAudioPreferenceFor(mounted)))!;
+      expect(plan.sources.single, isA<DashAudioSource>());
+      expect(plan.playbackRoute, same(route));
+      expect(plan.menuRoute, isNull);
+    });
+
+    test(
+        'Watch saves an explicit audio choice across videos and player restarts',
         () async {
       player.audioSession = await AudioSession.instance;
       app_main.mediaHandler = MediaHandler(player);
       const first =
           Video(videoId: 'watch', queueEntryId: 'first', lengthSeconds: 100);
       const second =
-          Video(videoId: 'watch', queueEntryId: 'second', lengthSeconds: 100);
+          Video(videoId: 'other', queueEntryId: 'second', lengthSeconds: 100);
       final queue = [first, second];
       await player.playVideo(queue, startAt: const Duration(seconds: 12));
       final mounted = player.state.currentlyPlaying!;
@@ -5365,8 +5813,9 @@ void main() {
       player.switchAudio(true);
       expect(player.watchAudioPreferenceFor(mounted),
           (trackId: null, progressiveUrl: combined));
-      player.rememberWatchAudioTrack(mounted, 'es.1');
-      player.rememberWatchAudioTrack(mounted, 'en.1', explicit: false);
+      expect(player.savedWatchAudioTrackId, isNull);
+      await player.saveWatchAudioChoice(mounted, 'es.1');
+      player.rememberWatchAudioTrack(mounted, 'en.1');
       player.switchAudio(false);
       player.rememberWatchProgressiveAudio(mounted, combined, 'en.1');
       expect(player.watchAudioPreferenceFor(mounted),
@@ -5381,11 +5830,19 @@ void main() {
           (trackId: 'es.1', progressiveUrl: combined));
 
       await player.playVideo(queue, startIndex: 1);
-      expect(player.state.currentlyPlaying?.videoId, 'watch');
+      expect(player.state.currentlyPlaying?.videoId, 'other');
       expect(player.state.currentQueueId, isNot(queueId));
       expect(player.watchAudioPreferenceFor(player.state.currentlyPlaying!),
-          (trackId: null, progressiveUrl: null));
+          (trackId: 'es.1', progressiveUrl: null));
       expect(player.watchAudioPreferenceFor(mounted), isNull);
+      player.switchAudio(true);
+      expect(player.watchAudioPreferenceFor(player.state.currentlyPlaying!),
+          (trackId: 'es.1', progressiveUrl: null));
+      final reopened = _SessionPlayer(PlayerState.init(null), settings);
+      addTearDown(reopened.close);
+      expect(reopened.savedWatchAudioTrackId, 'es.1');
+      await player.saveWatchAudioChoice(player.state.currentlyPlaying!, null);
+      expect(reopened.savedWatchAudioTrackId, isNull);
     });
 
     test('closing an older player cannot replace the newer saved session',

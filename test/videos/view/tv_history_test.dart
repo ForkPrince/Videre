@@ -9,12 +9,17 @@ import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' as app_main;
+import 'package:clipious/music/models/music_card_origin.dart';
+import 'package:clipious/music/views/screens/music_history.dart';
 import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/states/player.dart';
+import 'package:clipious/player/models/named_music_queue.dart';
 import 'package:clipious/player/views/tv/screens/tv_player_view.dart';
 import 'package:clipious/router.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/server.dart';
+import 'package:clipious/settings/models/db/settings.dart';
+import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/utils/views/components/thumbnail.dart';
 import 'package:clipious/utils/views/tv/components/tv_button.dart';
@@ -38,6 +43,9 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart' as cache;
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../test_player_cubit.dart';
+import '../../test_settings_cubit.dart';
+
 class _App extends AppCubit {
   _App() : super(AppState(0, null, HomeLayout()));
 
@@ -56,6 +64,7 @@ class _HistoryService extends Service {
 
   final serverPages = <int, List<String>>{};
   final historyRequests = <int>[];
+  final localRequests = <(int, int)>[];
   final metadataRequests = <String>[];
   final failingPages = <int>{};
   final failingVideos = <String>{};
@@ -83,6 +92,13 @@ class _HistoryService extends Service {
     historyRequests.add(page);
     if (failingPages.contains(page)) throw StateError('History unavailable');
     return await historyResponse?.call(page) ?? serverPages[page] ?? [];
+  }
+
+  @override
+  Future<List<String>> getPlaybackHistoryPage(
+      PlaybackHistoryOrigin origin, int page, int maxResults) {
+    localRequests.add((page, maxResults));
+    return super.getPlaybackHistoryPage(origin, page, maxResults);
   }
 
   @override
@@ -128,7 +144,9 @@ class _CacheManager implements cache.BaseCacheManager {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _Player extends Cubit<PlayerState> implements PlayerCubit {
+class _Player extends Cubit<PlayerState>
+    with TestMusicRowSelection
+    implements PlayerCubit {
   _Player() : super(PlayerState.init(null));
 
   final calls = <({List<Video> videos, bool? audio, Duration? startAt})>[];
@@ -168,6 +186,21 @@ class _Player extends Cubit<PlayerState> implements PlayerCubit {
   }
 
   @override
+  Future<void> playMusicResultSong(Video song,
+      {Duration? startAt,
+      String? queueTitle,
+      MusicCardOrigin? cardOrigin,
+      bool Function()? isCurrent}) async {
+    if (isCurrent?.call() == false) return;
+    await playVideo([song],
+        audio: true,
+        startAt: startAt,
+        queueTitle: queueTitle,
+        fromMusic: true,
+        songTap: true);
+  }
+
+  @override
   Future<void> playVideo(List<Video> videos,
       {bool? audio,
       Duration? startAt,
@@ -184,6 +217,61 @@ class _Player extends Cubit<PlayerState> implements PlayerCubit {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _HeldHistoryPlayer extends TestPlayerCubit {
+  _HeldHistoryPlayer(SettingsCubit settings)
+      : super(PlayerState.init(null), settings);
+  final ready = Completer<void>();
+  final selected = <String>[];
+  String? committed;
+  @override
+  bool get ownsAudioDecoder => true;
+
+  Future<void> _hold(String id, {bool Function()? current}) async {
+    expect(ownsOriginatingMusicSelection, isTrue);
+    selected.add(id);
+    await ready.future;
+    if (ownsOriginatingMusicSelection && current?.call() != false) {
+      committed = id;
+    }
+  }
+
+  @override
+  Future<void> playMusicResultSong(Video song,
+      {Duration? startAt,
+      String? queueTitle,
+      MusicCardOrigin? cardOrigin,
+      bool Function()? isCurrent}) {
+    expect(startAt, Duration.zero);
+    expect(queueTitle, 'History');
+    return _hold(song.videoId, current: isCurrent);
+  }
+
+  List<String>? collection;
+  int? selectedIndex;
+  @override
+  Future<void> playMusicCollectionQueue(List<Video> tracks,
+      {required String queueTitle,
+      int? startIndex,
+      bool shuffle = false,
+      bool songTap = false,
+      bool collectionDetail = false,
+      bool Function()? isCurrent,
+      List<PlaylistReference?>? recommendationSources}) {
+    collection = tracks.map((track) => track.videoId).toList();
+    selectedIndex = startIndex;
+    return _hold(tracks[startIndex!].videoId, current: isCurrent);
+  }
+
+  @override
+  Future<void> playOfflineVideos(List<DownloadedVideo> videos,
+      {int startIndex = 0, bool fromMusic = false, bool songTap = false}) {
+    expect(fromMusic, isTrue);
+    expect(startIndex, 0);
+    expect(videos.single.accountId, 'history-owner');
+    return _hold(videos.single.videoId);
+  }
 }
 
 class _Router extends AppRouter {
@@ -661,6 +749,33 @@ void main() {
     expect(history.historyRequests, [1]);
     expect(history.metadataRequests, ['missing', 'available', 'missing']);
     expect(db.getHistoryVideoByVideoId('missing'), isNull);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('deleting a server history row keeps other metadata requests',
+      (tester) async {
+    history.serverPages[1] = ['remove', 'pending', 'ready'];
+    final pending = Completer<Video>();
+    history.metadataResponse = (id) async => id == 'pending'
+        ? await pending.future
+        : Video(videoId: id, title: 'Video $id', author: 'A channel');
+    await mountPhoneServerHistory(tester);
+    expect(find.text('Video ready'), findsOneWidget);
+    expect(history.metadataRequests, ['remove', 'pending', 'ready']);
+
+    await tester.longPress(find.byKey(const ValueKey('remove')));
+    await settle(tester);
+    await tester.tap(find.widgetWithText(TextButton, 'Delete'));
+    await settle(tester);
+    expect(history.historyRequests, [1, 1]);
+    expect(history.metadataRequests, ['remove', 'pending', 'ready']);
+    expect(find.text('Video remove'), findsNothing);
+    expect(find.text('Video ready'), findsOneWidget);
+    pending.complete(const Video(
+        videoId: 'pending', title: 'Finished loading', author: 'A channel'));
+    await settle(tester);
+    expect(find.text('Finished loading'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -1143,6 +1258,194 @@ void main() {
     }
   }
 
+  for (final saved in [false, true]) {
+    testWidgets(
+        'TV History Back keeps a pending ${saved ? 'download' : 'online song'} on the shared player',
+        (tester) async {
+      final originalIsTv = app_main.isTv;
+      app_main.isTv = true;
+      addTearDown(() => app_main.isTv = originalIsTv);
+      app_main.darkColorScheme = const ColorScheme.dark();
+      const id = 'history-song';
+      await tester.runAsync(() async {
+        await db.saveSetting(SettingsValue(
+            namedMusicQueuesSetting, NamedMusicQueue.encodeAll(const [])));
+        if (saved) {
+          await db.upsertDownload(const DownloadedVideo(
+              videoId: id,
+              title: 'History download',
+              lengthSeconds: 100,
+              quality: 'audio',
+              audioOnly: true,
+              downloadComplete: true,
+              accountId: 'history-owner'));
+        }
+        await db.recordPlaybackHistory(
+            PlaybackHistoryOrigin.music,
+            HistoryVideoCache(id, 'History song', 'Artist', '',
+                playedFromDownload: saved,
+                downloadAccountId: saved ? 'history-owner' : null,
+                musicMetadata: const MusicMetadata(
+                    title: 'History song', artist: 'Artist')));
+      });
+      final settings = TestSettingsCubit(SettingsState.init(), app);
+      final player = _HeldHistoryPlayer(settings);
+      final navigator = GlobalKey<NavigatorState>();
+      addTearDown(settings.close);
+      addTearDown(player.close);
+      await tester.pumpWidget(MultiBlocProvider(
+          providers: [
+            BlocProvider<AppCubit>.value(value: app),
+            BlocProvider<SettingsCubit>.value(value: settings),
+            BlocProvider<PlayerCubit>.value(value: player),
+          ],
+          child: MaterialApp(
+              navigatorKey: navigator,
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              home: const TvHistoryScreen(music: true))));
+      await settle(tester);
+      await focusCard(tester, id);
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      // Back arrives during the push animation while the engine is waiting.
+      await tester.pump();
+      expect(player.selected, [id]);
+      expect(navigator.currentState!.canPop(), isTrue);
+      expect(player.committed, isNull);
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      expect(card(id), findsOneWidget);
+      expect(player.musicSelectionFeedback.value, isNull);
+      player.ready.complete();
+      await settle(tester);
+      expect(player.committed, id);
+      expect(card(id), findsOneWidget);
+      expect(player.selected, [id]);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets(
+      'TV Music History menu keeps the selected listen and queue after Back',
+      (tester) async {
+    final originalIsTv = app_main.isTv;
+    app_main.isTv = true;
+    addTearDown(() => app_main.isTv = originalIsTv);
+    await tester.runAsync(() async {
+      await db.saveSetting(SettingsValue(
+          namedMusicQueuesSetting, NamedMusicQueue.encodeAll(const [])));
+      for (final (order, id)
+          in ['historySong', 'otherSong01', 'historySong'].indexed) {
+        final metadata = MusicMetadata(title: id, artist: 'Artist');
+        await db.beginMusicListening(id)!.record(
+            HistoryVideoCache(id, id, 'Artist', '', musicMetadata: metadata)
+              ..created = DateTime.utc(2025, 1, 1, 0, order));
+      }
+    });
+    final olderListen = db.getMusicListeningEvents().last;
+    final settings = TestSettingsCubit(SettingsState.init(), app);
+    final player = _HeldHistoryPlayer(settings);
+    addTearDown(settings.close);
+    addTearDown(player.close);
+    await tester.pumpWidget(MultiBlocProvider(
+        providers: [
+          BlocProvider<AppCubit>.value(value: app),
+          BlocProvider<SettingsCubit>.value(value: settings),
+          BlocProvider<PlayerCubit>.value(value: player),
+        ],
+        child: MaterialApp(
+            localizationsDelegates: AppLocalizations.localizationsDelegates,
+            supportedLocales: AppLocalizations.supportedLocales,
+            home: Scaffold(
+                body: Builder(
+                    builder: (context) => TextButton(
+                        onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                                builder: (_) => const MusicHistoryScreen())),
+                        child: const Text('Open history')))))));
+    await tester.tap(find.text('Open history'));
+    await settle(tester);
+    await tester.tap(find.text('Every listen'));
+    await settle(tester);
+    final tile = find.descendant(
+        of: find.byKey(ValueKey(olderListen.id)),
+        matching: find.byType(ListTile));
+    await tester.ensureVisible(tile);
+    await tester.longPress(tile);
+    await settle(tester);
+    expect(player.selected, isEmpty);
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    expect(player.selected, isEmpty);
+    await tester.longPress(tile);
+    await settle(tester);
+    await tester.tap(find.byKey(const ValueKey('music-song-play')));
+    await settle(tester);
+    expect(player.collection, ['historySong', 'otherSong01', 'historySong']);
+    expect(player.selectedIndex, 2);
+    expect(player.musicSelectionFeedback.value?.occurrence.id, olderListen.id);
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    expect(tile, findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    expect(find.text('Open history'), findsOneWidget);
+    player.ready.complete();
+    await settle(tester);
+    expect(player.committed, olderListen.trackId);
+    expect(player.selected, [olderListen.trackId]);
+    expect(find.text('Open history'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'TV refresh reads local history once and resumes at the next page',
+      (tester) async {
+    await tester.runAsync(() async {
+      for (var index = 0; index < 61; index++) {
+        await seed('row-$index',
+            watchedAt: DateTime.utc(2026, 1, 1, 0, -index));
+      }
+    });
+    await mount(tester);
+    await selectControl(tester, 'tv-history-more');
+    await selectControl(tester, 'tv-history-more');
+    expect(history.localRequests, [(1, 20), (2, 20), (3, 20)]);
+    await tester
+        .runAsync(() => seed('newest', watchedAt: DateTime.utc(2026, 2)));
+    history.localRequests.clear();
+    await selectControl(tester, 'tv-history-refresh');
+    expect(history.localRequests, [(1, 60)]);
+    expect(card('newest'), findsOneWidget);
+    await selectControl(tester, 'tv-history-more');
+    expect(history.localRequests.last, (4, 20));
+    expect(find.byKey(const ValueKey('tv-history-more')), findsNothing);
+    await tester.runAsync(() async {
+      await db.clearPlaybackHistory(PlaybackHistoryOrigin.video);
+      await seed('remaining');
+    });
+    history.localRequests.clear();
+    await selectControl(tester, 'tv-history-refresh');
+    await selectControl(tester, 'tv-history-refresh');
+    expect(history.localRequests, [(1, 80), (1, 20)]);
+    expect(card('remaining'), findsOneWidget);
+    expect(card('newest'), findsNothing);
+    expect(history.historyRequests, isEmpty);
+    expect(history.metadataRequests, isEmpty);
+  });
+
+  test('server history refresh keeps the account page boundaries', () async {
+    history.serverPages[1] = List.generate(20, (index) => 'server-$index');
+    history.serverPages[2] = ['tail'];
+    final pages = HistoryPages(HistorySource.server,
+        account: await db.getCurrentlySelectedServer());
+    await pages.getItems();
+    await pages.getMoreItems();
+    expect((await pages.refresh()).last, 'tail');
+    expect(history.historyRequests, [1, 2, 1, 2]);
+    expect(history.localRequests, isEmpty);
+  });
+
   testWidgets('guest TV history uses cached videos and opens with the remote',
       (tester) async {
     await tester.runAsync(() => seed('offline', progress: 0.37));
@@ -1254,6 +1557,56 @@ void main() {
     await settle(tester);
     expect(selected, [video.videoId]);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('TV card refresh keeps focus and uses the displayed Watch source',
+      (tester) async {
+    final player = _Player();
+    addTearDown(player.close);
+    final selected = <Video>[];
+    const original =
+        Video(videoId: 'same-id', title: 'First listing', isListed: true);
+    final updated = WatchVideoSelection.bind(
+        original.copyWith(title: 'Updated listing'),
+        const Server(url: 'https://instance.example'));
+    Future<void> showCard(Video video) async {
+      await tester.pumpWidget(BlocProvider<PlayerCubit>.value(
+          value: player,
+          child: tightCard(video,
+              onSelect: (_, row) => selected.add(row),
+              playbackInstanceVideo: (_, row) => row)));
+      await settle(tester);
+    }
+
+    await showCard(original);
+    final focus = Focus.of(cardContext(tester, original.videoId));
+    expect(find.text('Hold Select for playback options'), findsOneWidget);
+    await showCard(updated);
+    expect(find.text(updated.title!), findsOneWidget);
+    expect(focus.hasFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(selected.single.watchSource, updated.watchSource);
+    expect(selected.single.title, updated.title);
+    expect(find.text('Hold Select for playback options'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.contextMenu);
+    await settle(tester);
+    expect(player.instanceRequests, isEmpty);
+
+    // A newly masked row must first be revealed. Subsequent metadata changes
+    // for that occurrence should keep the reveal, not the stale recording.
+    await showCard(updated.copyWith(filtered: true));
+    expect(find.text(updated.title!), findsNothing);
+    await focusCard(tester, updated.videoId);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(selected, hasLength(1));
+    expect(find.text(updated.title!), findsOneWidget);
+    await showCard(updated.copyWith(filtered: true, title: 'Latest title'));
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await settle(tester);
+    expect(selected.last.title, 'Latest title');
+    expect(selected.last.filtered, isFalse);
   });
 
   testWidgets('TV card hides the chooser for an account-bound recording',

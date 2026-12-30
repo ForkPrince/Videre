@@ -6,6 +6,7 @@ import 'package:clipious/downloads/models/download_formats.dart';
 import 'package:clipious/downloads/models/download_source_plan.dart';
 import 'package:clipious/downloads/models/music_offline_policy.dart';
 import 'package:clipious/globals.dart';
+import 'package:clipious/music/models/music_collection.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' as app_main;
@@ -15,8 +16,10 @@ import 'package:clipious/playlists/models/playlist_reference.dart';
 import 'package:clipious/playlists/services/playlist_load_session.dart';
 import 'package:clipious/playlists/services/playlist_progress.dart';
 import 'package:clipious/playlists/states/playlist.dart';
+import 'package:clipious/playlists/views/components/add_to_playlist_list.dart';
 import 'package:clipious/playlists/views/components/playlist_information.dart';
 import 'package:clipious/playlists/views/components/playlist_inner_view.dart';
+import 'package:clipious/playlists/views/components/playlist_list.dart';
 import 'package:clipious/playlists/views/components/playlist_playback_actions.dart';
 import 'package:clipious/playlists/views/screens/playlist.dart';
 import 'package:clipious/playlists/views/tablet/playlist_inner_view.dart';
@@ -24,12 +27,16 @@ import 'package:clipious/service.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
+import 'package:clipious/utils/models/paginated_list.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
+import 'package:clipious/videos/models/dearrow.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:clipious/videos/models/watch_video_selection.dart';
+import 'package:clipious/videos/views/components/add_to_playlist_dialog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 import '../test_app_cubit.dart';
 import '../test_player_cubit.dart';
@@ -62,7 +69,12 @@ const _choice = Server(id: 'other', name: 'Other', url: 'https://other.test');
 
 class _PlaylistProbe extends Service {
   final requests = <Video>[];
+  final branding = <String, Completer<DeArrow?>>{};
   bool confirmed = true;
+
+  @override
+  Future<DeArrow?> getDeArrow(String videoId) =>
+      (branding[videoId] ??= Completer<DeArrow?>()).future;
 
   @override
   Future<Video> verifyPlaylistMemberVisibility(Video video,
@@ -71,6 +83,20 @@ class _PlaylistProbe extends Service {
     return confirmed && isCurrent()
         ? video.copyWith(isListed: true, watchSource: null)
         : video;
+  }
+}
+
+class _PendingCreate extends Service {
+  final result = Completer<String?>();
+  final names = <String>[];
+
+  @override
+  Future<bool> isLoggedIn() async => false;
+
+  @override
+  Future<String?> createPlayList(String name, String type) {
+    names.add(name);
+    return result.future;
   }
 }
 
@@ -97,6 +123,7 @@ class _SkippedSongPlayer extends TestPlayerCubit {
       required int startIndex,
       required int expectedGeneration,
       PlaylistLoadSession? playlistLoader,
+      MusicMixContinuation? continueMix,
       bool? audio,
       Duration? startAt,
       bool Function()? isCurrent}) async {
@@ -121,10 +148,16 @@ class _Playlist extends PlaylistCubit {
   final starts = <bool?>[];
   final resumes = <bool>[];
   var retries = 0;
+  var checkpointReads = 0;
 
   _Playlist(super.initialState, super.player,
       {this.target, this.readyToPlay = true, super.loadSession})
       : super(reference: _reference);
+
+  Completer<void>? deleting;
+
+  @override
+  Future<void> deletePlaylist() => deleting?.future ?? super.deletePlaylist();
 
   @override
   void onReady() {}
@@ -132,11 +165,23 @@ class _Playlist extends PlaylistCubit {
   @override
   bool get canPlayEntries => readyToPlay;
 
-  @override
-  PlaylistResumeTarget? get resumeTarget => target;
+  void replaceEntries(List<Video> videos) =>
+      emit(state.copyWith(playlist: state.playlist.copyWith(videos: videos)));
 
   @override
-  Duration get resumePosition => const Duration(minutes: 12, seconds: 34);
+  PlaylistCheckpoint? get checkpoint {
+    checkpointReads++;
+    return super.checkpoint;
+  }
+
+  @override
+  PlaylistResumeDetails get resumeDetails => target == null
+      ? super.resumeDetails
+      : (
+          checkpoint: checkpoint,
+          target: target,
+          position: const Duration(minutes: 12, seconds: 34)
+        );
 
   @override
   Future<void> play(bool? isAudio) async => starts.add(isAudio);
@@ -165,13 +210,21 @@ class _SnapshotLoader extends Fake implements PlaylistLoadSession {
   _SnapshotLoader(
       {required this.complete,
       this.hasWatchSource = false,
+      this.reference = _reference,
       this.videos = const []});
+
+  @override
+  Video? currentEntry(Video video) => videos
+      .where((row) =>
+          row.videoId == video.videoId &&
+          row.queueEntryId == video.queueEntryId)
+      .firstOrNull;
 
   @override
   Video watchEntry(Video video) => video;
 
   @override
-  PlaylistReference get reference => _reference;
+  final PlaylistReference reference;
   @override
   Future<void> get ready async {}
 
@@ -187,6 +240,7 @@ class _Downloads extends Cubit<DownloadManagerState>
   final queued = <List<String>>[];
   Map<String, DownloadSourcePlan> queuedSourcePlans = {};
   MusicOfflinePolicy? queuedAudioPolicy;
+  bool Function()? batchCurrent;
 
   _Downloads() : super(const DownloadManagerState());
 
@@ -204,6 +258,7 @@ class _Downloads extends Cubit<DownloadManagerState>
       bool publicContent = false,
       Server? originatingAccount,
       bool Function()? stillRequested}) async {
+    batchCurrent = stillRequested;
     queued.add(videoIds.toList());
     queuedSourcePlans = sourcePlansById;
     if (audioOnly) queuedAudioPolicy = musicPolicy;
@@ -284,6 +339,214 @@ void main() {
     addTearDown(() async => tester.pumpWidget(const SizedBox.shrink()));
   }
 
+  _PendingCreate delayCreation() {
+    final previous = service;
+    final pending = _PendingCreate();
+    service = pending;
+    addTearDown(() => service = previous);
+    return pending;
+  }
+
+  Future<void> submitCreate(WidgetTester tester) async {
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'New playlist');
+    await tester.tap(find.widgetWithText(TextButton, 'Add'));
+    await tester.pump();
+  }
+
+  Future<void> openPicker(WidgetTester tester,
+      {required Future<void> Function(String) onAdd,
+      bool Function()? isCurrent,
+      bool nested = false}) async {
+    final button = Builder(
+        builder: (context) => TextButton(
+              onPressed: () => AddToPlaylistDialog.showAddToPlaylistDialog(
+                  context,
+                  videoId: 'new-item',
+                  playlists: const [_playlist],
+                  isCurrent: isCurrent,
+                  onAdd: onAdd),
+              child: const Text('Open picker'),
+            ));
+    await pump(
+        tester,
+        nested
+            ? Navigator(
+                onGenerateRoute: (_) =>
+                    MaterialPageRoute<void>(builder: (_) => button))
+            : button);
+    await tester.tap(find.text('Open picker'));
+    await tester.pumpAndSettle();
+  }
+
+  Future<List<String>> createFromPicker(WidgetTester tester,
+      {bool Function()? isCurrent, bool nested = false}) async {
+    final additions = <String>[];
+    await openPicker(tester,
+        isCurrent: isCurrent,
+        nested: nested,
+        onAdd: (id) async => additions.add(id));
+    await tester.tap(find.text('Create new playlist'));
+    await submitCreate(tester);
+    return additions;
+  }
+
+  testWidgets('current playlist save allows retry and confirms exactly once',
+      (tester) async {
+    var attempts = 0;
+    await openPicker(tester, onAdd: (id) async {
+      expect(id, _playlist.playlistId);
+      if (++attempts == 1) throw StateError('Add failed');
+    });
+    final target = find.text(_playlist.title);
+    final locals = AppLocalizations.of(tester.element(target))!;
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+    expect(find.text(locals.errorAddingVideoToPlaylist), findsOneWidget);
+    expect(target.hitTestable(), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    await tester.tap(target);
+    await tester.pumpAndSettle();
+    expect(attempts, 2);
+    expect(find.byType(AddToPlaylistDialog), findsNothing);
+    expect(find.text(locals.videoAddedToPlaylist), findsOneWidget);
+  });
+
+  for (final covered in [false, true]) {
+    for (final fails in [false, true]) {
+      testWidgets(
+          'late playlist save keeps feedback on its own sheet (covered: $covered, failure: $fails)',
+          (tester) async {
+        final pending = Completer<void>();
+        var attempts = 0;
+        await openPicker(tester, nested: covered, onAdd: (id) {
+          attempts++;
+          return pending.future;
+        });
+        await tester.tap(find.text(_playlist.title));
+        await tester.pump();
+        expect(attempts, 1);
+        final sheet = tester.element(find.byType(AddToPlaylistDialog));
+        if (covered) {
+          unawaited(showDialog<void>(
+              context: sheet,
+              builder: (_) => const AlertDialog(title: Text('Newer dialog'))));
+          await tester.pumpAndSettle();
+        } else {
+          Navigator.of(sheet).pop();
+        }
+        if (fails) {
+          pending.completeError(StateError('Add failed'));
+        } else {
+          pending.complete();
+        }
+        await tester.pumpAndSettle();
+        expect(find.byType(SnackBar, skipOffstage: false), findsNothing);
+        expect(
+            find.text(covered ? 'Newer dialog' : 'Open picker').hitTestable(),
+            findsOneWidget);
+        if (covered) {
+          Navigator.pop(tester.element(find.text('Newer dialog')));
+          await tester.pumpAndSettle();
+          expect(find.byType(AddToPlaylistDialog),
+              fails ? findsOneWidget : findsNothing);
+        }
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+
+  for (final fails in [false, true]) {
+    testWidgets(
+        'cancelled playlist creation keeps the Save picker (failure: $fails)',
+        (tester) async {
+      final pending = delayCreation();
+      final additions = await createFromPicker(tester);
+      expect(pending.names, ['New playlist']);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      // Finish the request before the dismissed form's exit animation ends.
+      if (fails) {
+        pending.result.completeError(StateError('Create failed'));
+      } else {
+        pending.result.complete('local:new');
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('Create new playlist').hitTestable(), findsOneWidget);
+      expect(additions, isEmpty);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final stillCurrent in [true, false]) {
+    testWidgets(
+        'playlist creation adds the video only for the current owner ($stillCurrent)',
+        (tester) async {
+      final pending = delayCreation();
+      var current = true;
+      final additions =
+          await createFromPicker(tester, isCurrent: () => current);
+      current = stillCurrent;
+      pending.result.complete('local:new');
+      await tester.pumpAndSettle();
+      expect(additions, stillCurrent ? ['local:new'] : isEmpty);
+      expect(find.byType(AddPlayListForm), findsNothing);
+      expect(find.byType(AddToPlaylistDialog),
+          stillCurrent ? findsNothing : findsOneWidget);
+    });
+  }
+
+  for (final fails in [false, true]) {
+    testWidgets(
+        'a covered playlist creation leaves the newer dialog active (failure: $fails)',
+        (tester) async {
+      final pending = delayCreation();
+      final additions = await createFromPicker(tester, nested: true);
+      final form = tester.element(find.byType(AddPlayListForm));
+      unawaited(showDialog<void>(
+          context: form,
+          builder: (_) => const AlertDialog(title: Text('Newer dialog'))));
+      await tester.pumpAndSettle();
+      if (fails) {
+        pending.result.completeError(StateError('Create failed'));
+      } else {
+        pending.result.complete('local:new');
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('Newer dialog').hitTestable(), findsOneWidget);
+      expect(additions, isEmpty);
+      Navigator.pop(tester.element(find.text('Newer dialog')));
+      await tester.pumpAndSettle();
+      expect(
+          find.byType(AddPlayListForm), fails ? findsOneWidget : findsNothing);
+    });
+  }
+
+  testWidgets(
+      'cancelled playlist creation refreshes the library after a commit',
+      (tester) async {
+    final pending = delayCreation();
+    var reads = 0;
+    final pages = SingleEndpointList<Playlist>(() async {
+      reads++;
+      return pending.result.isCompleted ? [_playlist] : [];
+    });
+    await pump(
+        tester, PlaylistList(paginatedList: pages, canDeleteVideos: true));
+    await tester.tap(find.byType(AddPlayListButton));
+    await submitCreate(tester);
+    expect(pending.names, ['New playlist']);
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AddPlayListForm), findsNothing);
+    expect(reads, 1);
+    pending.result.complete(_playlist.playlistId);
+    await tester.pumpAndSettle();
+    expect(reads, 2);
+    expect(find.text(_playlist.title), findsOneWidget);
+  });
+
   testWidgets('playlist total duration includes more than 24 hours',
       (tester) async {
     await pump(tester, const PlaylistPlaybackActions(),
@@ -296,6 +559,50 @@ void main() {
     expect(find.text('2 videos'), findsOneWidget);
     expect(find.text('Update date unavailable'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'public playlist entries stay usable during visible-card branding',
+      (tester) async {
+    final api = _PlaylistProbe();
+    final previousService = service;
+    service = api;
+    final controller = VisibilityDetectorController.instance;
+    final previousInterval = controller.updateInterval;
+    controller.updateInterval = Duration.zero;
+    addTearDown(() {
+      controller.updateInterval = previousInterval;
+      service = previousService;
+    });
+    await tester.runAsync(() async => settings.setDearrow(true));
+    const reference = PlaylistReference(
+        kind: PlaylistSourceKind.public,
+        playlistId: 'PLwatch',
+        profileId: 'default');
+    final data = _playlist.copyWith(playlistId: reference.playlistId, videos: [
+      _first.copyWith(videoId: 'public', isListed: true),
+      _second.copyWith(videoId: 'private', isListed: false),
+    ]);
+    final opened = <Video>[];
+    await pump(
+        tester,
+        PlaylistInnerView(
+            canDeleteVideos: false,
+            removeVideoFromPlaylist: (_, video) {},
+            openVideo: (_, video) => opened.add(video)),
+        data: data,
+        size: const Size(480, 1100),
+        loadSession: _SnapshotLoader(complete: true, reference: reference));
+    expect(api.branding.keys, ['public']);
+    await tester.tap(find.text('First occurrence'));
+    expect(opened.single.queueEntryId, _first.queueEntryId);
+    api.branding['public']!.complete(DeArrow(titles: [
+      DeArrowTitle(title: 'New title', original: false, votes: 1, locked: false)
+    ], thumbnails: []));
+    await tester.pumpAndSettle();
+    expect(find.text('New title'), findsOneWidget);
+    expect(find.text('Second occurrence'), findsOneWidget);
+    expect(api.branding.keys, ['public']);
   });
 
   testWidgets('partial playlist duration is labeled as known duration',
@@ -369,6 +676,31 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+      'each header refresh and resume request reads one current checkpoint',
+      (tester) async {
+    final progress = PlaylistProgressService.forProfile(db, db.profileId);
+    await tester.runAsync(() => progress.save(_reference, _second,
+        entries: _playlist.videos, audio: false));
+    await pump(tester, const PlaylistPlaybackActions(),
+        loadSession: _SnapshotLoader(complete: true, videos: _playlist.videos));
+    final cubit = playlist!;
+    cubit.checkpointReads = 0;
+    playbackHistoryRevision.value++;
+    await tester.pump();
+    final headerReads = cubit.checkpointReads;
+    expect(find.textContaining('Second occurrence ·'), findsOneWidget);
+
+    // A tap must use a checkpoint saved after the header was drawn.
+    await tester.runAsync(() => progress.save(_reference, _first,
+        entries: _playlist.videos, audio: true));
+    cubit.checkpointReads = 0;
+    final request = await cubit.playbackRequest(resume: true);
+    expect(request?.startIndex, 0);
+    expect(request?.audio, isTrue);
+    expect([headerReads, cubit.checkpointReads], [1, 1]);
+  });
+
   testWidgets('resume shows its time and stays distinct from start over',
       (tester) async {
     await pump(tester, const PlaylistPlaybackActions(),
@@ -379,6 +711,36 @@ void main() {
     expect(playlist!.resumes, [false]);
     expect(playlist!.starts, isEmpty);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('locating a saved entry keeps play from beginning available',
+      (tester) async {
+    await tester.runAsync(() =>
+        PlaylistProgressService.forProfile(db, db.profileId)
+            .save(_reference, _second, entries: _playlist.videos));
+    await pump(tester, const PlaylistPlaybackActions(connected: true),
+        loading: true, loadSession: _SnapshotLoader(complete: false));
+    expect(find.text('Finding where you left off…'), findsOneWidget);
+    expect(find.text('Play from beginning'), findsOneWidget);
+    expect(find.byKey(const ValueKey('playlist-resume')), findsNothing);
+    expect(find.byKey(const ValueKey('playlist-retry')), findsNothing);
+    expect(find.textContaining('no longer available'), findsNothing);
+  });
+
+  testWidgets('failed resume lookup offers one retry without starting playback',
+      (tester) async {
+    await tester.runAsync(() =>
+        PlaylistProgressService.forProfile(db, db.profileId)
+            .save(_reference, _second, entries: _playlist.videos));
+    await pump(tester, const PlaylistPlaybackActions(autofocus: true),
+        error: 'offline', loadSession: _SnapshotLoader(complete: false));
+    expect(find.text('Couldn’t load your saved place.'), findsOneWidget);
+    expect(find.textContaining('no longer available'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('playlist-retry')));
+    await tester.pump();
+    expect(playlist!.retries, 1);
+    expect(playlist!.resumes, isEmpty);
+    expect(playlist!.starts, isEmpty);
   });
 
   testWidgets('shared playback actions honor TV callbacks and audio mode',
@@ -534,12 +896,12 @@ void main() {
 
   testWidgets('tablet keeps duplicate occurrences independently selectable',
       (tester) async {
-    final selected = <String?>[];
+    final selected = <Video>[];
     await pump(
       tester,
       TabletPlaylistInnerView(
         canDeleteVideos: false,
-        openVideo: (_, video) => selected.add(video.queueEntryId),
+        openVideo: (_, video) => selected.add(video),
         removeVideoFromPlaylist: (_, __) {},
       ),
       size: const Size(1024, 500),
@@ -548,7 +910,13 @@ void main() {
     await tester.tap(find.text('First occurrence'));
     await tester.tap(find.text('Second occurrence'));
     await tester.pump();
-    expect(selected, ['occurrence-1', 'occurrence-2']);
+    expect(selected.map((item) => item.queueEntryId),
+        ['occurrence-1', 'occurrence-2']);
+    final refreshed = _first.copyWith(title: 'Updated first');
+    playlist!.replaceEntries([refreshed, _second]);
+    await tester.pump();
+    await tester.tap(find.text(refreshed.title!));
+    expect(selected.last, refreshed);
     expect(tester.takeException(), isNull);
   });
 
@@ -699,6 +1067,104 @@ void main() {
       await tester.pump();
       expect(downloads.queued, isEmpty);
       expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final nested in [false, true]) {
+    testWidgets(
+        'pending playlist download keeps a newer dialog in front (nested: $nested)',
+        (tester) async {
+      await tester.runAsync(() => db.upsertServer(_origin));
+      late BuildContext context;
+      final origin = Builder(builder: (value) {
+        context = value;
+        return const SizedBox.shrink();
+      });
+      await pump(
+          tester,
+          nested
+              ? Navigator(
+                  onGenerateRoute: (_) =>
+                      MaterialPageRoute<void>(builder: (_) => origin))
+              : origin,
+          loadSession: _SnapshotLoader(complete: true));
+      const screen =
+          PlaylistViewScreen(playlist: _playlist, canDeleteVideos: false);
+      final download = screen.downloadPlaylist(context);
+      unawaited(showDialog<void>(
+          context: context,
+          builder: (_) => const AlertDialog(title: Text('Newer dialog'))));
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.text('Newer dialog').hitTestable(), findsOneWidget);
+      expect(downloads.queued, isEmpty);
+      await download;
+    });
+  }
+
+  testWidgets('two playlist download requests present only one options sheet',
+      (tester) async {
+    await tester.runAsync(() => db.upsertServer(_origin));
+    late BuildContext context;
+    await pump(tester, Builder(builder: (value) {
+      context = value;
+      return const SizedBox.shrink();
+    }), loadSession: _SnapshotLoader(complete: true));
+    const screen =
+        PlaylistViewScreen(playlist: _playlist, canDeleteVideos: false);
+    final requests = [
+      screen.downloadPlaylist(context),
+      screen.downloadPlaylist(context)
+    ];
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet, skipOffstage: false), findsOneWidget);
+    Navigator.pop(tester.element(find.byType(BottomSheet)));
+    await tester.pumpAndSettle();
+    await Future.wait(requests);
+    expect(downloads.queued, isEmpty);
+    // Cancelling a picker permits a fresh request. Once confirmed, covering
+    // the playlist must not revoke the callback used between batch entries.
+    final confirmed = screen.downloadPlaylist(context);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Download'));
+    await tester.pumpAndSettle();
+    await confirmed;
+    unawaited(showDialog<void>(
+        context: context,
+        builder: (_) => const AlertDialog(title: Text('Later dialog'))));
+    await tester.pumpAndSettle();
+    expect(downloads.batchCurrent!(), isTrue);
+    expect(downloads.queued, hasLength(1));
+  });
+
+  for (final fails in [false, true]) {
+    testWidgets(
+        'late playlist deletion preserves a newer dialog (failure: $fails)',
+        (tester) async {
+      late BuildContext context;
+      await pump(tester, Builder(builder: (value) {
+        context = value;
+        return const SizedBox.shrink();
+      }), loadSession: _SnapshotLoader(complete: true));
+      final deleting = playlist!.deleting = Completer<void>();
+      const PlaylistViewScreen(playlist: _playlist, canDeleteVideos: true)
+          .deletePlayList(context);
+      await tester.pumpAndSettle();
+      final ok = AppLocalizations.of(context)!.ok;
+      await tester.tap(find.widgetWithText(TextButton, ok));
+      await tester.pumpAndSettle();
+      unawaited(showDialog<void>(
+          context: context,
+          builder: (_) => const AlertDialog(title: Text('Newer dialog'))));
+      await tester.pumpAndSettle();
+      if (fails) {
+        deleting.completeError(StateError('Failed'));
+      } else {
+        deleting.complete();
+      }
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.text('Newer dialog').hitTestable(), findsOneWidget);
     });
   }
 

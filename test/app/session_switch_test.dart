@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:clipious/app/states/app.dart';
+import 'package:clipious/downloads/services/download_stop_pending.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/music/models/music_artwork_cache.dart';
@@ -18,10 +19,12 @@ import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
 import 'package:clipious/settings/models/errors/invidious_service_error.dart';
 import 'package:clipious/settings/states/server_list_settings.dart';
+import 'package:clipious/settings/states/server_settings.dart';
 import 'package:clipious/utils/file_db.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -150,6 +153,120 @@ void main() {
     expect(app.state.sessionRecoveryRequired, isFalse);
   }
 
+  test('overlapping Settings deletions revoke only the removed account',
+      () async {
+    final survivor = first.copyWith(id: 'survivor', authToken: 'keep');
+    await db.upsertServer(survivor);
+    final removeFirst =
+        ServerSettingsCubit(ServerSettingsState(server: first), app);
+    final removeOther =
+        ServerSettingsCubit(ServerSettingsState(server: survivor), app);
+    addTearDown(removeFirst.close);
+    addTearDown(removeOther.close);
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    sessionService.revoke = (account) async {
+      if (account.accountId == first.accountId) {
+        entered.complete();
+        await release.future;
+      }
+      await db.upsertServer(
+          db.getAccount(account.accountId)!.copyWith(authToken: null));
+    };
+    final deleting = removeFirst.deleteServer();
+    await entered.future;
+    final overlapping = removeOther.deleteServer();
+    release.complete();
+    await Future.wait([deleting, overlapping]);
+    expect(sessionService.revokedAccounts, ['default/first']);
+    expect((await db.getServers()).single.accountId, survivor.accountId);
+    await expectSelected(survivor);
+  });
+
+  test('a queued Settings deletion cannot reopen a profile being left',
+      () async {
+    final spare = first.copyWith(id: 'spare');
+    await db.upsertServer(spare);
+    final removeFirst =
+        ServerSettingsCubit(ServerSettingsState(server: first), app);
+    addTearDown(removeFirst.close);
+    final entered = Completer<void>();
+    final release = Completer<void>();
+    app.beforeAccountSwitch = () async {
+      if (!entered.isCompleted) entered.complete();
+      await release.future;
+    };
+    final switching = app.switchProfile(second.profileId);
+    await entered.future;
+    final deleting = removeFirst.deleteServer();
+    release.complete();
+    await Future.wait([switching, deleting]);
+    await expectSelected(second);
+    expect(sessionService.revokedAccounts, isEmpty);
+    expect(
+        db.forProfile(first.profileId).getAccount(first.accountId)?.authToken,
+        first.authToken);
+  });
+
+  testWidgets(
+      'startup draws before validation and reflects rejected credentials',
+      (tester) async {
+    final response = Completer<void>();
+    final selected = app.state.server!;
+    final revision = app.state.routeRevision;
+    sessionService.validate = () async {
+      await response.future;
+      await db.upsertServer(selected.copyWith(authToken: null));
+    };
+
+    app.scheduleStartupSessionCheck();
+    await tester.idle();
+    expect(sessionService.validatedAccounts, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(sessionService.validatedAccounts, ['default/first']);
+    expect(app.isLoggedIn, isTrue);
+    expect(app.state.globalLoading, isFalse);
+    response.complete();
+    await tester.pumpAndSettle();
+    expect(app.isLoggedIn, isFalse);
+    expect(app.state.server?.accountId, selected.accountId);
+    expect(app.state.routeRevision, revision);
+  });
+
+  testWidgets('late startup validation leaves a newly selected profile alone',
+      (tester) async {
+    final response = Completer<void>();
+    sessionService.validate = () => response.future;
+    app.scheduleStartupSessionCheck();
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(sessionService.validatedAccounts, ['default/first']);
+    sessionService.validate = null;
+    await tester.runAsync(() => app.switchProfile(second.profileId));
+    response.complete();
+    await tester.pumpAndSettle();
+    await tester.runAsync(() => expectSelected(second));
+  });
+
+  testWidgets('a blocked profile switch keeps the active session check',
+      (tester) async {
+    final selected = app.state.server!;
+    final response = Completer<void>();
+    sessionService.validate = () async {
+      await response.future;
+      await db.upsertServer(selected.copyWith(authToken: null));
+    };
+    app.scheduleStartupSessionCheck();
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(sessionService.validatedAccounts, ['default/first']);
+    app.beforeAccountSwitch = () async => throw const DownloadStopPending();
+    await tester.runAsync(() => expectLater(app.switchProfile(second.profileId),
+        throwsA(isA<DownloadStopPending>())));
+    response.complete();
+    await tester.pumpAndSettle();
+    expect(app.state.profileId, first.profileId);
+    expect(app.isLoggedIn, isFalse);
+  });
+
   test('same-profile account handoff serves Watch before sign-in validation',
       () async {
     const target = Server(
@@ -268,6 +385,29 @@ void main() {
     await expectSelected(second);
   });
 
+  test('a blocked profile switch reports a committed backup import', () async {
+    final source = await SembastSqfDb.createInMemory();
+    addTearDown(source.close);
+    final archive = await source.exportFullBackup();
+    final target = db as SembastSqfDb;
+    final count = (await target.getProfiles()).length;
+    app.beforeAccountSwitch = () async => throw const DownloadStopPending();
+    late String importedId;
+    final result = await app.restoreProfiles(
+      profileId: app.state.profileId,
+      sessionRevision: app.state.sessionRevision,
+      importProfiles: () async => importedId =
+          (await target.restoreFullBackup(archive)).activeProfileId,
+    );
+    expect(result, ProfileRestoreResult.importedOnly);
+    await expectSelected(first);
+    expect(await target.getProfiles(), hasLength(count + 1));
+    app.beforeAccountSwitch = null;
+    await app.switchProfile(importedId);
+    expect(app.state.profileId, importedId);
+    expect(await target.getProfiles(), hasLength(count + 1));
+  });
+
   test('full backup restore schedules imported RSS even if scheduling fails',
       () async {
     final target = db as SembastSqfDb;
@@ -308,7 +448,7 @@ void main() {
           (await target.restoreFullBackup(archive)).activeProfileId,
     );
 
-    expect(restored, isTrue);
+    expect(restored, ProfileRestoreResult.opened);
     expect(app.state.server?.url, importedServer.url);
     expect(scheduled, [app.state.profileId]);
   });
@@ -685,6 +825,33 @@ void main() {
       await expectSelected(second);
     });
   }
+
+  test('a download still stopping keeps the current profile until retry',
+      () async {
+    var pending = true;
+    final reloaded = <String>[];
+    final navigated = <String>[];
+    app.beforeAccountSwitch = () async {
+      if (pending) throw const DownloadStopPending();
+    };
+    app.afterAccountSwitch = () async => reloaded.add(db.profileId);
+    app.resetNavigation = (_) async => navigated.add(db.profileId);
+    final revision = app.state.sessionRevision;
+
+    await expectLater(app.switchProfile(second.profileId),
+        throwsA(isA<DownloadStopPending>()));
+    await expectSelected(first);
+    expect(app.state.sessionRevision, revision);
+    expect(reloaded, isEmpty);
+    expect(navigated, isEmpty);
+    expect(sessionService.validatedAccounts, isEmpty);
+
+    pending = false;
+    await app.switchProfile(second.profileId);
+    await expectSelected(second);
+    expect(reloaded, [second.profileId]);
+    expect(navigated, [second.profileId]);
+  });
 
   test(
       'rollback reloads the latest saved credentials instead of the old snapshot',

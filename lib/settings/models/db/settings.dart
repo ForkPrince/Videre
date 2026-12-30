@@ -18,10 +18,13 @@ const playRecommendedNextSettingName = 'play-recommended-next';
 // Retained so backups from versions with a direct playback setting import.
 const useProxySettingName = 'use-proxy';
 const networkSocksProxySettingName = 'network-socks-proxy';
+const appUpdateChecksSettingName = 'app-update-checks';
+const appUpdateStatusSettingName = 'app-update-status';
 const useReturnYoutubeDislikeSettingName = 'use-return-youtube-dislike';
 const returnYoutubeDislikeUrlSettingName = 'custom-return-youtube-dislike-url';
 const blackBackgroundSettingName = 'black-background';
 const subtitleSizeSettingName = 'subtitles-size';
+const maxSubtitleSize = 200;
 const rememberLastSubtitle = 'remember-last-subtitle';
 const lastSubtitle = 'last-subtitle';
 const skipSslVerificationSettingName = 'skip-ssl-verification';
@@ -30,6 +33,8 @@ const motionPreferenceSettingName = 'motion-preference';
 const localeSettingName = 'locale';
 const useSearchHistorySettingName = 'use-search-history';
 const searchHistoryLimitSettingName = 'search-history-limit';
+const searchHistoryDefaultLength = 12;
+const maxSearchHistoryLimit = 30;
 const remeberPlaybackSpeed = 'remember-playback-speed';
 // Older versions stored one speed for every type of playback.
 const lastSpeedSettingName = 'last-speed';
@@ -47,6 +52,7 @@ const rememberVideoQualitySettingName = 'remember-video-quality';
 const lastVideoQualitySettingName = 'last-video-quality';
 const lockOrientationFullScreen = 'lock-orientation-fullscreen';
 const skipStepSettingName = 'skip-step';
+const maxSkipStep = 600;
 const skipExponentialSettingName = 'skip-exponentially';
 const fillFullScreen = 'fill-fullscreen';
 const videoDisplayModeSettingName = 'video-display-mode';
@@ -80,6 +86,16 @@ const musicPlaybackVolumeSettingName = 'music-playback-volume';
 const musicScreenPrivacySettingName = 'music-screen-privacy';
 const musicQueueLockedSettingName = 'music-queue-locked';
 const musicQueuePrefetchCountSettingName = 'music-queue-prefetch-count';
+const musicSimilarRadioSettingName = 'music-similar-radio-enabled';
+// These opt-ins allow network requests before selection. Keep them local to
+// the profile and outside the backup allowlist.
+const preloadMusicWhileBrowsingSettingName = 'preload-music-while-browsing';
+const preloadMusicOpeningsWhileBrowsingSettingName =
+    'preload-music-openings-while-browsing';
+const preloadMusicCompanionOpeningsWhileBrowsingSettingName =
+    'preload-music-companion-openings-while-browsing';
+const preloadPausedMusicSettingName = 'preload-paused-music';
+const preloadPausedVideoSettingName = 'preload-paused-video';
 const musicQueuePrefetchCounts = [0, 1, 3, 5];
 const defaultMusicQueuePrefetchCount = 3;
 
@@ -90,6 +106,10 @@ int? parseMusicQueuePrefetchCount(String? value) {
 
 const songTransitionModeSettingName = 'music-song-transition';
 const songTransitionSecondsSettingName = 'music-song-transition-seconds';
+const manualReadyCrossfadeSecondsSettingName =
+    'music-manual-ready-crossfade-seconds';
+const manualLoadingCrossfadeSecondsSettingName =
+    'music-manual-loading-crossfade-seconds';
 const preserveAlbumTransitionsSettingName = 'music-preserve-album-transitions';
 const musicStreamingQualitySettingName = 'music-streaming-quality';
 const musicResumeAfterAudioFocusLossSettingName =
@@ -116,12 +136,14 @@ const deviceMusicArtworkQualitySettingName = 'device-music-artwork-quality';
 const deviceMusicArtworkCropSettingName = 'device-music-artwork-crop';
 const musicCommunityCoverSettingName = 'music-community-cover-art-enabled';
 const musicDiscoverCacheSettingName = 'music-discover-cache-v1';
+const videoForYouCacheSettingName = 'video-for-you-cache-v1';
 const musicPublicDiscoverCacheSettingName = 'music-public-discover-cache-v1';
 const musicDownloadFormatSettingName = 'music-download-output-format';
 const musicDownloadOrderSettingName = 'music-download-order';
 const navigationBarLabelBehaviorSettingName = 'navigation-bar-label-behavior';
 const refreshOnActiveTabTapSettingName = 'refresh-on-active-tab-tap';
 const distractionFreeModeSettingName = 'distraction-free-mode';
+const hideSuggestedVideosSettingName = 'hide-suggested-videos';
 const hideCommentsByDefaultSettingName = 'hide-comments-by-default';
 const hideWatchedSubscriptionsSettingName = 'hide-watched-subscriptions';
 const showSubscriptionGroupsSettingName = 'show-subscription-groups';
@@ -142,6 +164,9 @@ const forceTvUiSettingName = "force-tv-ui";
 const hideDesktopTitleBarSettingName = 'hide-desktop-title-bar';
 
 const onOpenSettingName = "on-open";
+
+int? parseSearchHistoryLimit(String? value) =>
+    value == null ? searchHistoryDefaultLength : int.tryParse(value);
 
 int parseStartupIndex(String? value) {
   final index = int.tryParse(value ?? '');

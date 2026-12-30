@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:clipious/search/views/components/voice_search_field.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -13,7 +14,7 @@ import '../../../l10n/generated/app_localizations.dart';
 import '../../../main.dart' show isTv;
 import '../../../player/views/components/player_modal_back_handler.dart';
 import '../../../settings/states/settings.dart';
-import '../../../utils.dart' show selectKeys;
+import '../../../utils.dart' show selectKeyShortcuts;
 import '../../../videos/models/video.dart';
 import '../../models/local_music_browse.dart';
 import '../../models/device_playlist_track.dart';
@@ -352,6 +353,7 @@ class _LocalMusicFolderState extends State<LocalMusicFolder>
                       routeContext: context, folder: folder, songTap: true);
                 }
               },
+                      aliases: _activeArtistAliases?.artistAliases,
                       folder: folder,
                       showFileName: true,
                       autofocus: autofocus,
@@ -553,10 +555,8 @@ class _LocalMusicFolderState extends State<LocalMusicFolder>
         );
       });
     }
-    final artistAliases = widget._settings ? null : _activeArtistAliases;
-    final catalogChanges = widget._settings
-        ? _library
-        : Listenable.merge([_library, _downloads, artistAliases?.changes]);
+    final catalogChanges =
+        widget._settings ? _library : Listenable.merge([_library, _downloads]);
     return _withSelectKeys(ListenableBuilder(
         listenable: catalogChanges,
         builder: (context, _) {
@@ -661,7 +661,7 @@ class _LocalMusicFolderState extends State<LocalMusicFolder>
             key: ValueKey(scope),
             library: _library,
             catalogChanges: catalogChanges,
-            artistAliases: artistAliases,
+            artistAliases: _activeArtistAliases,
             currentEntries: _currentEntries,
             tracks: tracks,
             sort: sort,
@@ -684,9 +684,13 @@ class _LocalMusicFolderState extends State<LocalMusicFolder>
                 !roots.any(_library.isProviderUnreachable) &&
                 _library.error == null,
             row: (visible, index,
-                    {selected, onToggleSelection, onStartSelection}) =>
+                    {required aliases,
+                    selected,
+                    onToggleSelection,
+                    onStartSelection}) =>
                 _buildTrack(context, visible[index], sort, profile, selection,
                     () => _play(visible, index, songTap: true),
+                    aliases: aliases,
                     selected: selected,
                     onToggleSelection: onToggleSelection,
                     onStartSelection: onStartSelection),
@@ -934,6 +938,7 @@ class _LocalMusicFolderState extends State<LocalMusicFolder>
     Object? profile,
     String? selection,
     Future<void> Function() play, {
+    required MusicArtistAliases? aliases,
     LocalMusicFolderLocation? folder,
     bool showFileName = false,
     bool autofocus = false,
@@ -980,7 +985,7 @@ class _LocalMusicFolderState extends State<LocalMusicFolder>
     final description = [
       if (entry.download != null) locals.localMusicDownloadedFile,
       if (showFileName && entry.fileName != entry.title) entry.fileName,
-      musicFileArtistByline(_activeArtistAliases, entry),
+      musicFileArtistByline(aliases, entry),
       entry.album,
       if (date != null)
         '$dateLabel · ${MaterialLocalizations.of(context).formatMediumDate(date.toLocal())}',
@@ -1108,7 +1113,8 @@ class _LocalTrackBrowser extends StatefulWidget {
   final bool complete;
   final Widget header;
   final Widget Function(List<OnDeviceMusicEntry>, int,
-      {bool? selected,
+      {required MusicArtistAliases? aliases,
+      bool? selected,
       VoidCallback? onToggleSelection,
       VoidCallback? onStartSelection}) row;
 
@@ -1127,6 +1133,7 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
   final _search = TextEditingController();
   // Scan updates replace immutable track objects. Updated tags get a fresh key.
   final _searchText = Expando<String>();
+  final _songTokens = Expando<List<String>>();
   bool _savingFilters = false;
   final _selectFocus = FocusNode();
   final _closeSelectionFocus = FocusNode();
@@ -1346,7 +1353,7 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
     ]);
   }
 
-  _LocalMusicFilters get _activeFilters {
+  _LocalMusicFilters _activeFilters(List<OnDeviceMusicEntry> tracks) {
     final saved = widget.filters;
     final library = widget.library;
     // A partial or failed scan cannot establish that a tag has disappeared.
@@ -1356,11 +1363,11 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
       return saved;
     }
     final (artist: artist, album: album) = saved;
-    if (artist != null && !_hasArtist(artist)) {
+    if (artist != null && !_hasArtist(tracks, artist)) {
       return (artist: null, album: null);
     }
     if (album == null) return saved;
-    final title = _findAlbum(album, artist)?.album?.trim();
+    final title = _findAlbum(tracks, album, artist)?.album?.trim();
     return (
       artist: artist,
       album: title == null
@@ -1369,12 +1376,12 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
     );
   }
 
-  bool _hasArtist(String credit) =>
-      widget.currentEntries().any((track) => track.artist?.trim() == credit);
+  bool _hasArtist(List<OnDeviceMusicEntry> tracks, String credit) =>
+      tracks.any((track) => track.artist?.trim() == credit);
 
-  OnDeviceMusicEntry? _findAlbum(_LocalAlbumFilter album, String? withArtist) =>
-      widget
-          .currentEntries()
+  OnDeviceMusicEntry? _findAlbum(List<OnDeviceMusicEntry> tracks,
+          _LocalAlbumFilter album, String? withArtist) =>
+      tracks
           .where((track) =>
               (withArtist == null || track.artist?.trim() == withArtist) &&
               _matchesAlbum(track, album))
@@ -1412,7 +1419,7 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
 
   Future<void> _chooseTag({required bool artist}) async {
     final isCurrent = widget.preferenceScopeIsCurrent;
-    final filters = _activeFilters;
+    final filters = _activeFilters(widget.tracks);
     final locals = AppLocalizations.of(context)!;
     final label =
         artist ? locals.localMusicSortArtist : locals.localMusicSortAlbum;
@@ -1493,10 +1500,12 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
       )),
     );
     if (!mounted || value == null || !isCurrent()) return;
-    final current = _activeFilters;
+    // The catalog may have changed while the picker was open.
+    final tracks = widget.currentEntries();
+    final current = _activeFilters(tracks);
     if (artist
-        ? !_hasArtist(value.label)
-        : _findAlbum(value, current.artist) == null) {
+        ? !_hasArtist(tracks, value.label)
+        : _findAlbum(tracks, value, current.artist) == null) {
       return;
     }
     if (artist && current.artist != value.label) {
@@ -1508,10 +1517,20 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
 
   @override
   Widget build(BuildContext context) {
+    final library = widget.artistAliases;
+    if (library == null) return _buildBrowser(context, null);
+    return ListenableBuilder(
+      listenable: library.changes,
+      builder: (context, _) => _buildBrowser(context, library.artistAliases),
+    );
+  }
+
+  Widget _buildBrowser(BuildContext context, MusicArtistAliases? aliases) {
     final locals = AppLocalizations.of(context)!;
     final material = MaterialLocalizations.of(context);
     final terms = musicSearchTerms(_search.text);
-    final (artist: artist, album: album) = _activeFilters;
+    late final matcher = MusicSongSearchMatcher(_search.text);
+    final (artist: artist, album: album) = _activeFilters(widget.tracks);
     final selected = _selected;
     final canFilter =
         selected == null && widget.saveFilters != null && !_savingFilters;
@@ -1532,8 +1551,25 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
               track.deviceTrack?.albumArtist,
               ...fileArtistCreditNames(track),
             ].nonNulls.join(' '));
-            return musicSearchMatchesWithArtistAliases(terms, text,
-                fileArtistSearchAliases(widget.artistAliases, track));
+            if (terms.every(text.contains)) return true;
+            final names = aliases == null || aliases.isEmpty
+                ? const <String>[]
+                : fileArtistSearchAliases(aliases, track)
+                    .toList(growable: false);
+            if (names.isNotEmpty &&
+                musicSearchMatchesWithArtistAliases(terms, text, names)) {
+              return true;
+            }
+            if (!matcher.enabled) return false;
+            final tokens =
+                _songTokens[input] ??= MusicSongSearchMatcher.tokens([
+              track.title,
+              track.artist,
+              ...fileArtistCreditNames(track),
+            ]);
+            if (names.isEmpty) return matcher.matchesTokens(tokens);
+            return matcher.matchesTokens(
+                [...tokens, ...MusicSongSearchMatcher.tokens(names)]);
           }).toList(growable: false);
     final indexes = {
       for (final (index, track) in visible.indexed) ValueKey(track.id): index
@@ -1568,7 +1604,7 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
               child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    TextField(
+                    VoiceSearchField(
                       controller: _search,
                       enabled: selected == null,
                       textInputAction: TextInputAction.search,
@@ -1617,6 +1653,7 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
             itemBuilder: (context, index) {
               final entry = visible[index];
               return widget.row(visible, index,
+                  aliases: aliases,
                   selected: selected?.containsKey(entry.id),
                   onToggleSelection:
                       selected == null ? null : () => _toggleSelection(entry),
@@ -1663,10 +1700,8 @@ class _LocalTrackBrowserState extends State<_LocalTrackBrowser> {
   }
 }
 
-Widget _withSelectKeys(Widget child) => Shortcuts(shortcuts: {
-      for (final key in selectKeys)
-        SingleActivator(key): const ActivateIntent(),
-    }, child: child);
+Widget _withSelectKeys(Widget child) =>
+    Shortcuts(shortcuts: selectKeyShortcuts, child: child);
 
 extension on LocalMusicTrackSortField {
   String label(AppLocalizations locals) => switch (this) {

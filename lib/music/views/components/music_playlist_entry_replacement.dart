@@ -1,16 +1,17 @@
+import 'package:clipious/search/views/components/voice_search_field.dart';
 import 'package:clipious/app/states/app.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/music/models/music_catalog_search.dart';
 import 'package:clipious/music/models/music_track.dart';
 import 'package:clipious/music/services/music_catalog_service.dart';
 import 'package:clipious/network/network_proxy.dart';
-import 'package:clipious/utils.dart' show selectKeys;
+import 'package:clipious/utils.dart' show selectKeyShortcuts;
 import 'package:clipious/utils/motion.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
-import 'music_duration_label.dart';
+import 'package:clipious/utils/media_duration.dart';
 
 Future<void> showMusicPlaylistEntryReplacement(
   BuildContext context, {
@@ -39,10 +40,7 @@ Future<void> showMusicPlaylistEntryReplacement(
         }
       },
       child: Shortcuts(
-        shortcuts: {
-          for (final key in selectKeys)
-            SingleActivator(key): const ActivateIntent(),
-        },
+        shortcuts: selectKeyShortcuts,
         child: _ReplacementDialog(
           original: original,
           isCurrent: current,
@@ -205,7 +203,7 @@ class _ReplacementDialogState extends State<_ReplacementDialog> {
         if (music.artist.isNotEmpty) music.artist,
         if (music.album case final album? when album.isNotEmpty) album,
         if (video.lengthSeconds case final length? when length > 0)
-          formatMusicDuration(length),
+          formatMediaDuration(length),
       ].join(' · ')),
     );
   }
@@ -232,8 +230,10 @@ class _ReplacementDialogState extends State<_ReplacementDialog> {
               ),
             if (missing && candidate == null) ...[
               Text(locals.musicPlaylistEntryMissing),
-              TextField(
-                key: const ValueKey('music-playlist-replacement-search'),
+              VoiceSearchField(
+                mode: VoiceSearchMode.online,
+                scope: widget.original.videoId,
+                fieldKey: const ValueKey('music-playlist-replacement-search'),
                 controller: _query,
                 enabled: !_busy,
                 textInputAction: TextInputAction.search,

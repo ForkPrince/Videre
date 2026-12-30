@@ -8,6 +8,7 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/playlists/models/playlist.dart';
 import 'package:clipious/playlists/views/components/playlist_in_list.dart';
 import 'package:clipious/router.dart';
+import 'package:clipious/search/models/search_results.dart';
 import 'package:clipious/search/models/search_type.dart';
 import 'package:clipious/utils/models/paginated_list.dart';
 import 'package:clipious/utils/views/components/placeholders.dart';
@@ -23,6 +24,7 @@ import '../../../../settings/states/settings.dart';
 import '../../../states/search.dart';
 import '../../../states/tv_search.dart';
 import '../../components/pasted_link_dialog.dart';
+import '../../components/voice_search_field.dart';
 import '../../screens/search.dart';
 
 @RoutePage()
@@ -32,8 +34,16 @@ class TvSearchScreen extends StatelessWidget {
 
   const TvSearchScreen({super.key, this.query, this.searchNow});
 
-  Widget _buildSuggestions(BuildContext context, SearchState state) {
-    final history = state.queryController.text.trim().isEmpty;
+  Widget _buildSuggestions(BuildContext context, SearchState state) =>
+      ValueListenableBuilder<TextEditingValue>(
+        valueListenable: state.queryController,
+        builder: (context, value, _) =>
+            _suggestionsFor(context, state, value.text),
+      );
+
+  Widget _suggestionsFor(
+      BuildContext context, SearchState state, String query) {
+    final history = query.trim().isEmpty;
     final entries = history ? state.searchHistory : state.suggestions;
     final colors = Theme.of(context).colorScheme;
     final search = context.read<SearchCubit>();
@@ -78,7 +88,7 @@ class TvSearchScreen extends StatelessWidget {
           child: MultiBlocProvider(
             providers: [
               BlocProvider(
-                create: (context) => TvSearchCubit(const TvSearchState()),
+                create: (context) => TvSearchCubit(),
               ),
               BlocProvider(
                 create: (context) => SearchCubit(
@@ -93,11 +103,30 @@ class TvSearchScreen extends StatelessWidget {
                 builder: (context, search) {
               final searchCubit = context.read<SearchCubit>();
               final query = searchCubit.submittedQuery;
-              final scope = searchCubit.resultScope;
+              final country =
+                  context.select((SettingsCubit s) => s.state.country.code);
+              final scope = searchCubit.resultScopeFor(country);
               return BlocBuilder<TvSearchCubit, TvSearchState>(
                 builder: (context, _) {
                   final tvCubit = context.read<TvSearchCubit>();
                   final tv = tvCubit.resultsFor(scope);
+                  PageBasedPaginatedList<T> section<T>(SearchType type,
+                          List<T> Function(SearchResults) select) =>
+                      PageBasedPaginatedList<T>.onDemand(
+                        maxResults: searchPageSize,
+                        getPage: (page) async {
+                          final results = await service.search(query,
+                              enrichResults: false, page: page, type: type);
+                          final items = select(results);
+                          // A full skipped page can precede the first match.
+                          if ((page == 1 || items.isNotEmpty) &&
+                              searchCubit.isShowingResultsFor(scope)) {
+                            tvCubit.setHeading(scope, type, items.isNotEmpty);
+                          }
+                          return results.pageOf(items);
+                        },
+                      );
+
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -105,30 +134,40 @@ class TvSearchScreen extends StatelessWidget {
                         locals.search,
                         style: textTheme.titleLarge,
                       ),
-                      TvTextField(
-                        leading: Icon(
-                          Icons.search,
-                          color: colors.secondary,
-                        ),
+                      VoiceSearchInput(
                         controller: search.queryController,
-                        autofocus: true,
-                        autocorrect: true,
                         focusNode: tvCubit.searchFocus,
-                        onSubmitted: (value) async {
-                          // The full-screen TV keyboard calls this immediately
-                          // before popping. Let its search route regain focus.
-                          if (ModalRoute.of(context)?.isCurrent == false) {
-                            await WidgetsBinding.instance.endOfFrame;
-                            if (!context.mounted || searchCubit.isClosed) {
-                              return;
-                            }
-                          }
-                          await searchCubit.search(value);
-                          if (!searchCubit.isClosed) {
-                            searchCubit.getSuggestions(hideResult: false);
-                          }
-                        },
-                        textInputAction: TextInputAction.search,
+                        mode: VoiceSearchMode.online,
+                        onVoiceInput: searchCubit.fillVoiceDraft,
+                        builder: (controller, microphone) => Row(children: [
+                          Expanded(
+                              child: TvTextField(
+                            leading: Icon(
+                              Icons.search,
+                              color: colors.secondary,
+                            ),
+                            controller: controller,
+                            autofocus: true,
+                            autocorrect: true,
+                            focusNode: tvCubit.searchFocus,
+                            onSubmitted: (value) async {
+                              // The full-screen TV keyboard calls this immediately
+                              // before popping. Let its search route regain focus.
+                              if (ModalRoute.of(context)?.isCurrent == false) {
+                                await WidgetsBinding.instance.endOfFrame;
+                                if (!context.mounted || searchCubit.isClosed) {
+                                  return;
+                                }
+                              }
+                              await searchCubit.search(value);
+                              if (!searchCubit.isClosed) {
+                                searchCubit.getSuggestions(hideResult: false);
+                              }
+                            },
+                            textInputAction: TextInputAction.search,
+                          )),
+                          if (microphone != null) microphone,
+                        ]),
                       ),
                       Expanded(
                         child: Padding(
@@ -174,31 +213,10 @@ class TvSearchScreen extends StatelessWidget {
                                                 child: TvHorizontalVideoList(
                                                     publicRecordingSource: true,
                                                     paginatedVideoList:
-                                                        PageBasedPaginatedList<
-                                                            Video>(
-                                                      getItemsFunc: (page,
-                                                              maxResults) =>
-                                                          service
-                                                              .search(query,
-                                                                  page: page,
-                                                                  type:
-                                                                      SearchType
-                                                                          .video)
-                                                              .then((value) {
-                                                        if (page == 1 &&
-                                                            searchCubit
-                                                                .isShowingResultsFor(
-                                                                    scope)) {
-                                                          tvCubit.setHasVideo(
-                                                              scope,
-                                                              value.videos
-                                                                  .isNotEmpty);
-                                                        }
-                                                        return value.videos;
-                                                      }),
-                                                      maxResults:
-                                                          searchPageSize,
-                                                    ))),
+                                                        section<Video>(
+                                                            SearchType.video,
+                                                            (results) => results
+                                                                .videos))),
                                             Visibility(
                                                 visible: tv.hasChannels,
                                                 child: Text(
@@ -217,30 +235,10 @@ class TvSearchScreen extends StatelessWidget {
                                                   padding: EdgeInsets.all(8.0),
                                                   child: TvChannelPlaceholder(),
                                                 ),
-                                                paginatedList:
-                                                    PageBasedPaginatedList<
-                                                        Channel>(
-                                                  getItemsFunc: (page,
-                                                          maxResults) =>
-                                                      service
-                                                          .search(query,
-                                                              page: page,
-                                                              type: SearchType
-                                                                  .channel)
-                                                          .then((value) {
-                                                    if (page == 1 &&
-                                                        searchCubit
-                                                            .isShowingResultsFor(
-                                                                scope)) {
-                                                      tvCubit.setHasChannels(
-                                                          scope,
-                                                          value.channels
-                                                              .isNotEmpty);
-                                                    }
-                                                    return value.channels;
-                                                  }),
-                                                  maxResults: searchPageSize,
-                                                ),
+                                                paginatedList: section<Channel>(
+                                                    SearchType.channel,
+                                                    (results) =>
+                                                        results.channels),
                                                 startItems: const [],
                                                 itemBuilder: (e) => Padding(
                                                   padding:
@@ -283,30 +281,10 @@ class TvSearchScreen extends StatelessWidget {
                                             TvHorizontalItemList<Playlist>(
                                               getPlaceholder: () =>
                                                   const TvPlaylistPlaceHolder(),
-                                              paginatedList:
-                                                  PageBasedPaginatedList<
-                                                      Playlist>(
-                                                getItemsFunc:
-                                                    (page, maxResults) =>
-                                                        service
-                                                            .search(query,
-                                                                page: page,
-                                                                type: SearchType
-                                                                    .playlist)
-                                                            .then((value) {
-                                                  if (page == 1 &&
-                                                      searchCubit
-                                                          .isShowingResultsFor(
-                                                              scope)) {
-                                                    tvCubit.setHasPlaylists(
-                                                        scope,
-                                                        value.playlists
-                                                            .isNotEmpty);
-                                                  }
-                                                  return value.playlists;
-                                                }),
-                                                maxResults: searchPageSize,
-                                              ),
+                                              paginatedList: section<Playlist>(
+                                                  SearchType.playlist,
+                                                  (results) =>
+                                                      results.playlists),
                                               buildItem: (context, index,
                                                       item) =>
                                                   Padding(

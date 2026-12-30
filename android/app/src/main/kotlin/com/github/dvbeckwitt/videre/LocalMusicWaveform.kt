@@ -4,16 +4,14 @@ import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.media.AudioFormat
 import android.media.MediaCodec
+import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
-import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.system.Os
-import android.system.OsConstants
-import android.system.StructStat
 import java.io.File
 import java.io.FileDescriptor
 
@@ -33,7 +31,9 @@ internal class LocalMusicWaveform(private val context: Context) {
         val revision = source.revision(allowCoarse = expectedRevision == null)
             ?: return@withAudio null
         if (expectedRevision != null && revision != expectedRevision) return@withAudio null
-        val peaks = decode(source, cancellation, startUs, endUs, binCount) ?: return@withAudio null
+        val peaks = decode(cancellation, startUs, endUs, binCount) {
+            it.setDataSource(source.descriptor, source.offset, source.length)
+        } ?: return@withAudio null
         cancellation.check()
         peaks.takeIf { source.revision(allowCoarse = true) == revision }
     }
@@ -56,7 +56,7 @@ internal class LocalMusicWaveform(private val context: Context) {
         return descriptor.use { asset ->
             cancellation.check()
             val stat = Os.fstat(asset.fileDescriptor)
-            if (!stat.isRegularAudioFile()) return@use null
+            if (!stat.isRegularMusicFile()) return@use null
             val offset = asset.startOffset
             if (offset < 0 || offset >= stat.st_size) return@use null
             val available = stat.st_size - offset
@@ -91,16 +91,42 @@ internal class LocalMusicWaveform(private val context: Context) {
         }
     }
 
+    /** Decode actual PCM without an AudioTrack, playback focus, a file or network access. */
+    fun decodesOpening(bytes: ByteArray): Boolean {
+        if (bytes.size !in 1..(256 * 1024)) return false
+        val prefix = object : MediaDataSource() {
+            override fun getSize() = bytes.size.toLong()
+            override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                if (size == 0) return 0
+                if (position < 0 || position >= bytes.size) return -1
+                val count = minOf(size, bytes.size - position.toInt())
+                bytes.copyInto(buffer, offset, position.toInt(), position.toInt() + count)
+                return count
+            }
+            override fun close() = Unit
+        }
+        return try {
+            prefix.use {
+                decode(WaveformCancellation(), 0, 1_000_000L, 1, openingOnly = true) {
+                    it.setDataSource(prefix)
+                } != null
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun decode(
-        source: AudioFile,
         cancellation: WaveformCancellation,
         startUs: Long,
         requestedEndUs: Long?,
         binCount: Int,
+        openingOnly: Boolean = false,
+        setSource: (MediaExtractor) -> Unit,
     ): List<Double>? {
         val extractor = MediaExtractor()
         try {
-            extractor.setDataSource(source.descriptor, source.offset, source.length)
+            setSource(extractor)
             cancellation.check()
             val audioTracks = (0 until extractor.trackCount).filter {
                 extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
@@ -125,7 +151,7 @@ internal class LocalMusicWaveform(private val context: Context) {
             try {
                 codec.configure(format, null, null, 0)
                 codec.start()
-                return decodePcm(extractor, codec, cancellation, startUs, endUs, binCount)
+                return decodePcm(extractor, codec, cancellation, startUs, endUs, binCount, openingOnly)
             } finally {
                 codec.release()
             }
@@ -141,13 +167,16 @@ internal class LocalMusicWaveform(private val context: Context) {
         startUs: Long,
         endUs: Long,
         binCount: Int,
+        openingOnly: Boolean,
     ): List<Double>? {
         val peaks = WaveformPeaks(startUs, endUs, binCount)
         val info = MediaCodec.BufferInfo()
         var pcmFormat: PcmFormat? = null
         var inputEnded = false
-        var lastProgress = SystemClock.elapsedRealtime()
+        val started = SystemClock.elapsedRealtime()
+        var lastProgress = started
         while (SystemClock.elapsedRealtime() - lastProgress < DECODER_STALL_MS) {
+            if (openingOnly && SystemClock.elapsedRealtime() - started > 1_200L) return null
             cancellation.check()
             if (!inputEnded) {
                 val input = codec.dequeueInputBuffer(0)
@@ -174,12 +203,14 @@ internal class LocalMusicWaveform(private val context: Context) {
             if (output < 0) continue
             try {
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                    if (info.presentationTimeUs >= endUs) return peaks.result()
+                    if (!openingOnly && info.presentationTimeUs >= endUs) return peaks.result()
                     val pcm = pcmFormat ?: PcmFormat.parse(codec.getOutputFormat(output))
                         ?: return null
                     pcmFormat = pcm
                     val buffer = codec.getOutputBuffer(output) ?: return null
-                    peaks.add(buffer, info.presentationTimeUs, pcm.sampleRate, pcm.channels, pcm.floatPcm)
+                    val timeUs = if (openingOnly) 0L else info.presentationTimeUs
+                    peaks.add(buffer, timeUs, pcm.sampleRate, pcm.channels, pcm.floatPcm)
+                    if (openingOnly) peaks.result()?.let { return it }
                 }
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return peaks.result()
             } finally {
@@ -191,18 +222,8 @@ internal class LocalMusicWaveform(private val context: Context) {
     }
 
     private data class AudioFile(val descriptor: FileDescriptor, val offset: Long, val length: Long) {
-        fun revision(allowCoarse: Boolean = false): String? {
-            val stat = Os.fstat(descriptor)
-            if (!stat.isRegularAudioFile()) return null
-            // API 24–26 can detect some changes during decoding. Their
-            // second-precision timestamps cannot safely key the cache.
-            val nanos = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1
-            if (!nanos && !allowCoarse) return null
-            val modifiedNanos = if (nanos) stat.st_mtim.tv_nsec else 0
-            val changedNanos = if (nanos) stat.st_ctim.tv_nsec else 0
-            return listOf(stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime, modifiedNanos,
-                stat.st_ctime, changedNanos, offset, length).joinToString("/")
-        }
+        fun revision(allowCoarse: Boolean = false): String? =
+            Os.fstat(descriptor).localMusicRevision(allowCoarse)?.let { "$it/$offset/$length" }
     }
 
     private data class PcmFormat(val sampleRate: Int, val channels: Int, val floatPcm: Boolean) {
@@ -227,6 +248,3 @@ internal class LocalMusicWaveform(private val context: Context) {
         const val DECODER_STALL_MS = 3_000L
     }
 }
-
-private fun StructStat.isRegularAudioFile() =
-    OsConstants.S_ISREG(st_mode) && st_ino != 0L && st_nlink > 0

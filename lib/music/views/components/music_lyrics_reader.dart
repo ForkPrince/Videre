@@ -176,7 +176,10 @@ class _MusicLyricsReaderState extends State<MusicLyricsReader> {
             !player.canSeekCurrentMedia)) {
       return null;
     }
-    if (widget.localDuration case final duration?) return duration;
+    if ((player.observedMusicDuration ?? widget.localDuration)
+        case final duration?) {
+      return duration;
+    }
     final seconds = state.currentlyPlaying?.lengthSeconds ??
         state.offlineCurrentlyPlaying?.lengthSeconds;
     return seconds != null && seconds > 0 ? Duration(seconds: seconds) : null;
@@ -257,12 +260,13 @@ class _MusicLyricsReaderState extends State<MusicLyricsReader> {
     if (saved == true && mounted) _reload();
   }
 
-  void _seek(Duration position) {
+  void _seek(Duration position, Duration expectedLimit) {
     final player = context.read<PlayerCubit>();
     final limit = _seekLimit(player);
     if (widget.isCurrent() &&
         ModalRoute.isCurrentOf(context) == true &&
         limit != null &&
+        limit == expectedLimit &&
         position >= Duration.zero &&
         position <= limit) {
       player.seek(position);
@@ -503,9 +507,8 @@ class _MusicLyricsReaderState extends State<MusicLyricsReader> {
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 760),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
+            child: LayoutBuilder(builder: (context, constraints) {
+              final header = <Widget>[
                 Padding(
                   padding: const EdgeInsetsDirectional.fromSTEB(24, 8, 24, 8),
                   child: Column(
@@ -524,10 +527,8 @@ class _MusicLyricsReaderState extends State<MusicLyricsReader> {
                   ),
                 ),
                 if (hasTiming && _showTimingControls) _timingControls(locals),
-                const Divider(height: 1),
-                Expanded(
-                  child: hasText ? MusicLyricsKeepAwake(child: body) : body,
-                ),
+              ];
+              final footer = <Widget>[
                 if (_offlineUpdateFailed)
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -556,8 +557,40 @@ class _MusicLyricsReaderState extends State<MusicLyricsReader> {
                       ),
                     ),
                   ),
-              ],
-            ),
+              ];
+              final content =
+                  hasText ? MusicLyricsKeepAwake(child: body) : body;
+              final fontSize = theme.textTheme.bodyLarge!.fontSize!;
+              final scaledRow = kMinInteractiveDimension *
+                  MediaQuery.textScalerOf(context).scale(fontSize) /
+                  fontSize;
+              // Metadata, lyrics, seeking and selection occupy separate rows.
+              final rows =
+                  4 + (hasTiming ? 1 : 0) + (footer.isNotEmpty ? 1 : 0);
+              if (MediaQuery.orientationOf(context) == Orientation.landscape &&
+                  constraints.maxHeight < rows * scaledRow) {
+                return Row(children: [
+                  Expanded(
+                    flex: 2,
+                    child: SingleChildScrollView(
+                      child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [...header, ...footer]),
+                    ),
+                  ),
+                  const VerticalDivider(width: 1),
+                  Expanded(flex: 3, child: content),
+                ]);
+              }
+              return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ...header,
+                    const Divider(height: 1),
+                    Expanded(child: content),
+                    ...footer,
+                  ]);
+            }),
           ),
         ),
       ),
@@ -623,7 +656,7 @@ class _MusicLyricsReaderState extends State<MusicLyricsReader> {
                     seekLimit: seekLimit,
                     delay: Duration(milliseconds: _delayMilliseconds),
                     isCurrent: widget.isCurrent,
-                    onSeek: _seek,
+                    onSeek: (position) => _seek(position, seekLimit),
                   ),
                 MusicLyricsKind.synced ||
                 MusicLyricsKind.plain =>

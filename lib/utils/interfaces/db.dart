@@ -1,4 +1,3 @@
-import 'package:easy_debounce/easy_debounce.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
 import 'package:clipious/offline_subscriptions/models/offline_subscription.dart';
 
@@ -110,12 +109,12 @@ abstract class IDbClient {
 
   deleteServerById(Server server);
 
-  deleteServer(Server server) async {
+  /// Multi-account stores must check the last-account guard and select any
+  /// fallback in the same transaction as the deletion.
+  Future<void> deleteServer(Server server) async {
     if ((await getServers()).length >= 2) {
       await deleteServerById(server);
-      if (server.inUse) {
-        getCurrentlySelectedServer();
-      }
+      await getCurrentlySelectedServer();
     }
   }
 
@@ -213,6 +212,13 @@ abstract class IDbClient {
   List<MusicListeningEvent> getMusicListeningEvents({String? trackId}) =>
       const [];
 
+  List<MusicListeningEvent> recentCatalogListens(int limit) =>
+      getMusicListeningEvents()
+          .where((event) =>
+              !event.isLegacy && event.source == MusicListeningSource.catalog)
+          .take(limit)
+          .toList();
+
   Future<void> removeMusicListeningTracks(Set<String>? trackIds) async =>
       throw UnsupportedError('Music history requires the app database');
 
@@ -253,14 +259,7 @@ abstract class IDbClient {
 
   Future<void> clearSearchHistory();
 
-  /// Call super at the end
-  @mustCallSuper
-  @mustBeOverridden
-  Future<void> insertLogs(AppLog log) async {
-    EasyDebounce.debounce('log-cleaning', const Duration(seconds: 5), () {
-      cleanOldLogs();
-    });
-  }
+  Future<void> insertLogs(AppLog log);
 
   Future<void> cleanOldLogs();
 
@@ -275,6 +274,16 @@ abstract class IDbClient {
   List<DownloadedVideo> getAllDownloads();
 
   Future<void> upsertDownload(DownloadedVideo vid);
+
+  /// Mark the observed file unavailable only while its saved source still matches.
+  Future<void> markDownloadFileMissing(DownloadedVideo expected) =>
+      throw UnsupportedError(
+          'Download verification requires a writable library');
+
+  /// Bind a legacy transfer only if it is still queued when the write runs.
+  Future<DownloadedVideo?> bindQueuedDownloadAccount(
+          DownloadedVideo job, String accountId) =>
+      throw UnsupportedError('Queued downloads require a writable library');
 
   /// Stores the first observed date of this kind for a matching legacy file.
   Future<DateTime?> backfillMusicDownloadDate(
@@ -359,6 +368,8 @@ abstract class IDbClient {
   Future<void> deleteDownload(DownloadedVideo vid);
 
   DownloadedVideo? getDownloadByVideoId(String videoId);
+
+  Stream<void> downloadChanges(String videoId) => const Stream.empty();
 
   HistoryVideoCache? getHistoryVideoByVideoId(String videoId);
 

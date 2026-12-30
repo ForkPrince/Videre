@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:clipious/search/views/components/voice_search_field.dart';
 import 'package:clipious/app/states/app.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/downloads/services/explicit_music_download.dart';
@@ -10,8 +11,8 @@ import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' show isTv;
 import 'package:clipious/music/models/device_playlist_track.dart';
 import 'package:clipious/music/models/on_device_music_entry.dart';
-import 'package:clipious/music/models/local_music_artist.dart';
 import 'package:clipious/music/models/local_music_track.dart';
+import 'package:clipious/music/models/music_alternate_upload.dart';
 import 'package:clipious/music/models/music_artist.dart';
 import 'package:clipious/music/models/music_artist_identity.dart';
 import 'package:clipious/music/models/music_content_advisory.dart';
@@ -45,7 +46,7 @@ import 'package:clipious/player/views/components/playlist_loading_notice.dart';
 import 'package:clipious/player/views/components/sponsor_skip_notice.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/settings/models/db/settings.dart';
-import 'package:clipious/utils.dart';
+import 'package:clipious/utils/media_duration.dart';
 import 'package:clipious/utils/motion.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/ided_video.dart';
@@ -60,14 +61,15 @@ import 'device_music_song_actions.dart';
 import 'local_music_folder.dart' show renameLocalMusicTrack;
 import 'music_ab_repeat_control.dart';
 import 'music_alternate_upload_button.dart';
+import 'music_performance_picker.dart';
 import 'music_audio_quality_button.dart';
-import 'music_duration_label.dart';
 import 'music_library_actions.dart';
 import 'music_lyrics_button.dart';
 import 'music_player_artwork.dart';
 import 'music_row_action_menu.dart';
 import 'music_song_hold.dart';
 import 'music_player_background.dart';
+import 'music_player_body.dart';
 import 'music_player_colors.dart';
 import 'music_player_scrubber.dart';
 import 'music_playback_artwork.dart';
@@ -100,6 +102,36 @@ class MusicPlayer extends StatefulWidget {
 
 const _canvas = Color(0xff121212);
 
+PlayerCubit watchMusicTransport(BuildContext context) {
+  context.select((PlayerCubit player) {
+    final state = player.state;
+    return (
+      player,
+      player.playlistGeneration,
+      player.playbackOccurrenceRevision,
+      player.backendPlaybackGeneration,
+      player.musicQueueRevision,
+      player.openingMusicEntry,
+      player.observedMusicDuration,
+      player.playbackStatus,
+      player.isMusicPlaybackLoading,
+      state.currentlyPlaying,
+      state.offlineCurrentlyPlaying,
+      state.isPlaying,
+      state.isAudio,
+      state.isMini,
+      state.isHidden,
+      state.isClosing,
+      state.hasTimer,
+      state.sleepTracksRemaining,
+      state.backendRecovery,
+      state.requestedBackend,
+      state.mediaEvent.state == MediaState.error ? state.mediaEvent : null,
+    );
+  });
+  return context.read<PlayerCubit>();
+}
+
 /// Rebuilds playback labels when the active profile's library changes.
 class MusicPlaybackTitles extends StatelessWidget {
   const MusicPlaybackTitles({super.key, required this.builder});
@@ -125,6 +157,57 @@ class MusicPlaybackTitles extends StatelessWidget {
       listenable: library?.changes ?? const AlwaysStoppedAnimation(0),
       builder: (context, _) => builder(context, MusicPlaybackLabels._(library)),
     );
+  }
+}
+
+void openCurrentMusicArtist(BuildContext context, MusicArtistCredit selected,
+    (String, int, int, String?) occurrence,
+    {required bool television, required bool mini}) {
+  if (!context.mounted || !TickerMode.of(context)) return;
+  final app = context.read<AppCubit>();
+  final player = context.read<PlayerCubit>();
+  if (app.isClosed || player.isClosed) return;
+  final session = app.state;
+  final state = player.state;
+  final currentEntry = player.openingMusicEntry ??
+      state.currentlyPlaying ??
+      state.offlineCurrentlyPlaying;
+  if (session.globalLoading ||
+      session.sessionRecoveryRequired ||
+      session.profileId != db.profileId ||
+      !state.isAudio ||
+      state.isHidden ||
+      state.isMini != mini ||
+      state.isClosing ||
+      currentEntry == null ||
+      isLocalMusicPlaybackId(currentEntry.videoId) ||
+      occurrence !=
+          (
+            session.profileId,
+            session.sessionRevision,
+            player.playlistGeneration,
+            playbackQueueId(currentEntry)
+          )) {
+    return;
+  }
+  final source =
+      currentEntry is Video ? currentEntry.soundingMusicVersion : currentEntry;
+  final current = switch (source) {
+    Video() => source.musicMetadata,
+    DownloadedVideo() => source.musicMetadata,
+    _ => null,
+  };
+  if (current == null ||
+      !playingArtistCredits(current, source).any((credit) =>
+          credit.id == selected.id && credit.name == selected.name)) {
+    return;
+  }
+  if (selected.id case final id?) {
+    MusicScreen.openPlayingArtist(context, id,
+        television: television, artistName: selected.name);
+  } else {
+    MusicScreen.openPlayingArtistSearch(context, selected.name,
+        television: television, fromSong: true);
   }
 }
 
@@ -158,9 +241,22 @@ class MusicPlaybackLabels {
     return metadata == null ? null : (library: library, metadata: metadata);
   }
 
-  String? savedTitle(IdedVideo? entry) {
+  static final _bylineSeparator = RegExp(r'\s+[-–—]\s+');
+
+  String? titleOverride(IdedVideo? entry) {
     if (entry == null || isLocalMusicPlaybackId(entry.videoId)) return null;
-    return _ownedMusic(entry)?.library.savedSong(entry.videoId)?.savedTitle;
+    final owned = _ownedMusic(entry);
+    if (owned == null) return null;
+    final saved = owned.library.savedSong(entry.videoId)?.savedTitle;
+    final music = owned.metadata;
+    if (saved != null || music.isArtTrack) return saved;
+    final artist = musicTopicArtistName(music.artist) ?? music.artist.trim();
+    if (artist.isEmpty || !music.title.startsWith(artist)) return null;
+    final separator =
+        _bylineSeparator.matchAsPrefix(music.title, artist.length);
+    if (separator == null) return null;
+    final song = music.title.substring(separator.end).trim();
+    return song.isEmpty ? null : song;
   }
 
   String artistName(
@@ -178,10 +274,18 @@ class MusicPlaybackLabels {
           ? fallback
           : owned.library.deviceArtistByline(track) ?? fallback;
     }
-    return owned.library.catalogArtistByline(
-      fallback,
-      owned.metadata.artistCredits,
-    );
+    final credits = playingArtistCredits(owned.metadata, entry);
+    if (credits.any((credit) => credit.songArtistName != credit.name) &&
+        credits.artistNames.join(', ') == fallback) {
+      return credits.map((credit) {
+        final id = credit.id;
+        return id == null
+            ? credit.songArtistName
+            : owned.library.artistDisplayName(
+                MusicArtistIdentity.catalog(id), credit.songArtistName);
+      }).join(', ');
+    }
+    return owned.library.catalogArtistByline(fallback, credits);
   }
 }
 
@@ -289,18 +393,21 @@ class MusicPlayerOpening extends StatelessWidget {
         final offline =
             entry is DownloadedVideo ? entry as DownloadedVideo : null;
         final music = video?.musicMetadata ?? offline?.musicMetadata;
+        final rendition = video?.soundingMusicVersion;
+        final displayEntry = rendition ?? offline;
+        final displayMusic = rendition?.musicMetadata ?? music;
         return ListenableBuilder(
           listenable: Listenable.merge(
               [MusicPlayerAppearance.revision, MusicCoverCorners.revision]),
           builder: (_, __) => MusicPlaybackTitles(builder: (context, labels) {
-            final displayTitle = labels.savedTitle(entry) ??
-                music?.title ??
+            final displayTitle = labels.titleOverride(displayEntry) ??
+                displayMusic?.title ??
                 title ??
                 video?.title ??
                 offline?.title;
             final displayArtist = labels.artistByline(
-                entry,
-                music?.artist ??
+                displayEntry,
+                displayMusic?.artist ??
                     artist ??
                     video?.author ??
                     offline?.author ??
@@ -444,15 +551,18 @@ class _MusicPlayerState extends State<MusicPlayer>
   bool? _queueVisibility;
   bool _wideQueueVisible = true;
   late final AnimationController _queueMotion;
+  final _moreActions = ScrollController();
   bool _draggingQueue = false;
   // The cover and its active inline video move between columns as the queue
   // opens and the viewport rotates. Keep the same surface for the same song.
   final _artwork = GlobalKey();
-  (Object, double)? _portraitReserve;
   final _queueButtonFocus = FocusNode(debugLabel: 'Music queue');
   final _closeQueueFocus = FocusNode(debugLabel: 'Close music queue');
   final _queueScope = FocusScopeNode(debugLabel: 'Music queue overlay');
-  (Object, double)? _seekPosition;
+  late final _touchQueue =
+      MusicQueue(onSwipeDown: () => _setQueueVisible(false));
+  late final _wideQueue =
+      MusicQueue(onSwipeDown: () => _setWideQueueVisible(false));
   (int, MusicNowPlayingStyle)? _layoutMode;
   Size? _seekViewport;
   int _layoutRevision = 0;
@@ -527,6 +637,7 @@ class _MusicPlayerState extends State<MusicPlayer>
     // An old pointer can still send its final event after this surface closes.
     _draggingQueue = false;
     _queueMotion.dispose();
+    _moreActions.dispose();
     _queueButtonFocus.dispose();
     _closeQueueFocus.dispose();
     _queueScope.dispose();
@@ -559,8 +670,8 @@ class _MusicPlayerState extends State<MusicPlayer>
     final scrubber = activeProfile
         ? MusicScrubberStyle.forDatabase(database)
         : MusicScrubberStyle.gapped;
-    final player = context.read<PlayerCubit>();
-    final state = context.watch<PlayerCubit>().state;
+    final player = watchMusicTransport(context);
+    final state = player.state;
     final pending = player.openingMusicEntry;
     final entry =
         pending ?? state.currentlyPlaying ?? state.offlineCurrentlyPlaying;
@@ -581,9 +692,10 @@ class _MusicPlayerState extends State<MusicPlayer>
         ? queueId
         : null;
     final showSongShortcuts = advisoryQueueId != null;
+    final canSeek = context.select((PlayerCubit p) => p.canSeekCurrentMedia);
     final showPassageShortcut = showSongShortcuts &&
-        player.canSeekCurrentMedia &&
-        player.captureMusicPassage() != null;
+        canSeek &&
+        context.select((PlayerCubit p) => p.canCaptureMusicPassage);
     final metadataOccurrence = (
       session.profileId,
       session.sessionRevision,
@@ -592,7 +704,11 @@ class _MusicPlayerState extends State<MusicPlayer>
     );
     final music = video?.musicMetadata ?? offline?.musicMetadata;
     if (music == null) return const Center(child: MusicSelectionNotice());
-    final displayTitle = labels.savedTitle(entry) ?? music.title;
+    final rendition = video?.soundingMusicVersion;
+    final displayEntry = rendition ?? offline;
+    final displayMusic = rendition?.musicMetadata ?? music;
+    final displayTitle =
+        labels.titleOverride(displayEntry) ?? displayMusic.title;
     final locals = AppLocalizations.of(context)!;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -614,12 +730,16 @@ class _MusicPlayerState extends State<MusicPlayer>
       backgroundColor: colors.primaryContainer,
       minimumSize: const Size.square(48),
     );
+    const landscapePlaySize = 64.0;
+    const pinnedTransportHeight =
+        landscapePlaySize + 2 * kMinInteractiveDimension;
     final view = LayoutBuilder(builder: (context, constraints) {
       final wide = constraints.maxWidth >= 640 && constraints.maxHeight >= 480;
       final wideTouch = wide && !widget.television;
       final showQueue =
           wideTouch ? _wideQueueVisible : _queueVisibility == true;
       final sideQueue = wide && showQueue;
+      final nowPlayingVisible = !showQueue || sideQueue;
       final interactiveArtwork =
           wideTouch || sideQueue || (!showQueue && !_draggingQueue);
       final swipeToMinimize = !widget.television &&
@@ -630,7 +750,7 @@ class _MusicPlayerState extends State<MusicPlayer>
           !state.isClosing &&
           MinimizeDragScope.maybeOf(context) != null;
       final allowLocalVideo =
-          onDevice && advisoryQueueId != null && (!showQueue || sideQueue);
+          onDevice && advisoryQueueId != null && nowPlayingVisible;
       final allowOnlineArtwork = pending == null &&
           video != null &&
           !onDevice &&
@@ -640,7 +760,7 @@ class _MusicPlayerState extends State<MusicPlayer>
           !state.isMini &&
           !state.isHidden &&
           !state.isClosing &&
-          (!showQueue || sideQueue);
+          nowPlayingVisible;
       final shortLandscape = !wideTouch &&
           !sideQueue &&
           constraints.maxWidth >= 480 &&
@@ -655,7 +775,6 @@ class _MusicPlayerState extends State<MusicPlayer>
       if (_seekViewport != constraints.biggest || _layoutMode != mode) {
         _seekViewport = constraints.biggest;
         _layoutRevision++;
-        _seekPosition = null;
       }
       if (_layoutMode != mode) {
         _layoutMode = mode;
@@ -665,9 +784,147 @@ class _MusicPlayerState extends State<MusicPlayer>
           _queueMotion.value = _queueVisibility == true ? 1 : 0;
         }
       }
-      final compactArtwork = style == MusicNowPlayingStyle.compact;
       final largeArtwork = style == MusicNowPlayingStyle.largeArtwork;
       final horizontalPadding = largeArtwork ? 10.0 : 18.0;
+      final songShortcuts = [
+        if (showSongShortcuts && entry != null)
+          MusicPlaybackLikeButton(entry: entry, style: shortcutStyle),
+        if (showPassageShortcut && entry != null)
+          IconButton(
+            key: const ValueKey('music-player-passage-shortcut'),
+            tooltip: locals.musicPassageBookmarks,
+            style: shortcutStyle,
+            icon: const Icon(Icons.bookmark_add_outlined),
+            onPressed: () =>
+                MusicLibraryActions.showPlayingPassageBookmarks(context, entry),
+          ),
+      ];
+      final compactHeader = shortLandscape && !widget.television;
+      final landscapeHeight = constraints.maxHeight - kMinInteractiveDimension;
+      final tightLandscape = compactHeader && landscapeHeight < 280;
+      final pinTransport =
+          compactHeader && constraints.maxHeight >= pinnedTransportHeight;
+      List<Widget> metadataActions(double width, double textScale) => [
+            PlaybackInstanceButton(
+              key: const ValueKey('music-instance-quick'),
+              compact: compactHeader || width < 350 || textScale > 24,
+            ),
+            if (!shortLandscape) ...songShortcuts,
+            if (!portraitPhone && !onDevice && pending == null)
+              MusicAudioQualityButton(
+                  showLabel: !compactHeader && width >= 380 && textScale <= 24),
+            if (video != null && !onDevice)
+              MusicBookmarkButton(
+                key: ValueKey(('music-player-bookmark', video.videoId)),
+                entry: MusicLibraryEntry.song(video),
+                iconStyle: metadataButtonStyle,
+              ),
+            _songActionsButton(pending == null ? entry : null,
+                maxWidth:
+                    compactHeader ? kMinInteractiveDimension : width * 0.45),
+          ];
+      final options = _options(context, player, state,
+          occurrence: metadataOccurrence,
+          seekStep: seekStep,
+          showQueue: showQueue,
+          onDevice: onDevice,
+          hideQueueButton: !widget.television && (wide || !shortLandscape),
+          portraitPhone: portraitPhone,
+          songShortcuts: [
+            if (compactHeader)
+              ...metadataActions(constraints.maxWidth,
+                  MediaQuery.textScalerOf(context).scale(20)),
+            if (shortLandscape) ...songShortcuts,
+          ]);
+      Widget withOptions(Widget content) {
+        if (widget.television) return content;
+        return LayoutBuilder(
+            builder: (context, pane) => Column(children: [
+                  Expanded(child: content),
+                  if (pane.maxHeight >= kMinInteractiveDimension)
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                          maxWidth: shortLandscape ? double.infinity : 510),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: options,
+                      ),
+                    ),
+                ]));
+      }
+
+      final loading = player.isMusicPlaybackLoading;
+      final transport = IconButtonTheme(
+          data: portraitPhone
+              ? IconButtonThemeData(
+                  style: IconButton.styleFrom(
+                  minimumSize: const Size.square(48),
+                  shape: const CircleBorder(),
+                  foregroundColor: colors.onSurfaceVariant,
+                  backgroundColor: colors.surfaceContainerHighest,
+                ))
+              : IconButtonTheme.of(context),
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 0,
+            runSpacing: 8,
+            children: [
+              const MusicShuffleButton(
+                  controlKey: ValueKey('music-player-shuffle')),
+              _trackTransport(context, player, state,
+                  previous: true, seekStep: seekStep),
+              Stack(alignment: Alignment.center, children: [
+                IconButton.filledTonal(
+                    key: const ValueKey('music-player-play'),
+                    autofocus: widget.television,
+                    iconSize: 36,
+                    style: IconButton.styleFrom(
+                        fixedSize: Size.square(
+                            shortLandscape ? landscapePlaySize : 72),
+                        backgroundColor: colors.primaryContainer,
+                        foregroundColor: colors.onPrimaryContainer,
+                        shape: portraitPhone
+                            ? const CircleBorder()
+                            : RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(25))),
+                    tooltip:
+                        state.isPlaying ? locals.musicPause : locals.musicPlay,
+                    onPressed: pending == null ? player.togglePlaying : null,
+                    icon: Icon(state.isPlaying
+                        ? Icons.pause_rounded
+                        : player.playbackStatus == MediaState.completed
+                            ? Icons.replay_rounded
+                            : Icons.play_arrow_rounded)),
+                ValueListenableBuilder(
+                  valueListenable: player.musicSelectionFeedback,
+                  builder: (_, selection, __) {
+                    final requestedTitle =
+                        selection != null && !selection.failed
+                            ? selection.occurrence.title
+                            : null;
+                    if (!loading && requestedTitle == null) {
+                      return const SizedBox.shrink();
+                    }
+                    return IgnorePointer(
+                        child: SizedBox.square(
+                      dimension: shortLandscape ? 52 : 60,
+                      child: _MusicLoadingRing(
+                          title: requestedTitle ?? displayTitle),
+                    ));
+                  },
+                ),
+              ]),
+              _trackTransport(context, player, state,
+                  previous: false, seekStep: seekStep),
+              const MusicRepeatButton(
+                  controlKey: ValueKey('music-player-repeat')),
+            ],
+          ));
+      final scrollPadding = shortLandscape
+          ? EdgeInsets.fromLTRB(12, tightLandscape ? 0 : 8, 12, 8)
+          : EdgeInsets.fromLTRB(
+              horizontalPadding, 10, horizontalPadding, portraitPhone ? 6 : 16);
       final nowPlaying = LayoutBuilder(
           builder: (context, viewport) => MinimizeOnSwipeDown(
                 key: const ValueKey('music-now-playing-scroll'),
@@ -675,152 +932,34 @@ class _MusicPlayerState extends State<MusicPlayer>
                 scrollable: true,
                 allowShortSwipe: true,
                 onSwipeDown: player.showMiniPlayer,
-                scrollPadding: shortLandscape
-                    ? const EdgeInsets.symmetric(horizontal: 12, vertical: 8)
-                    : EdgeInsets.fromLTRB(horizontalPadding, 10,
-                        horizontalPadding, portraitPhone ? 6 : 16),
+                scrollPadding: scrollPadding,
                 child: Center(
                     child: ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 510),
                         child: LayoutBuilder(builder: (context, panel) {
                           final textScale =
                               MediaQuery.textScalerOf(context).scale(20);
-                          final metadataHeight =
-                              (textScale - 20).clamp(0.0, 45.0);
                           final failed = pending == null &&
                               player.playbackStatus == MediaState.error;
-                          final loading = player.isMusicPlaybackLoading;
                           final showBackup = player.playbackFailureReason ==
                                   PlaybackFailureReason
                                       .temporaryStreamFailure &&
                               PlayerCubit.supportsPlaybackBackup(video);
-                          final noticeBudget = failed || recovery != null
-                              ? 112 + metadataHeight
-                              : 0.0;
-                          final mountedVideo = state.currentlyPlaying;
-                          final mountedOffline = state.offlineCurrentlyPlaying;
-                          final IdedVideo? mountedEntry =
-                              mountedVideo ?? mountedOffline;
-                          final mountedMusic = mountedVideo?.musicMetadata ??
-                              mountedOffline?.musicMetadata;
-                          // Keep the artwork in place while the header previews
-                          // an incoming song whose source is still opening.
-                          final source = player.playlistReference;
-                          final mountedDeviceTrack =
-                              localMusicTrackForPlayback(state.currentQueueId);
-                          final hasSourceAction = source != null ||
-                              mountedMusic?.albumPlaylistId != null ||
-                              mountedDeviceTrack?.albumKey != null;
-                          final albumTitle = mountedMusic?.album?.trim();
-                          final hasSeparateAlbumLabel =
-                              musicQueueAlbumId(source) != null &&
-                                  mountedMusic?.albumPlaylistId == null &&
-                                  albumTitle?.isNotEmpty == true &&
-                                  albumTitle !=
-                                      (player.musicQueueTitle ??
-                                          source?.displayTitle ??
-                                          locals.musicOpenAlbum);
-                          final sourceBudget =
-                              (hasSourceAction ? 48 + metadataHeight : 0.0) +
-                                  (hasSeparateAlbumLabel
-                                      ? 22 + metadataHeight
-                                      : 0.0);
-                          final deviceCredit =
-                              portraitPhone && mountedDeviceTrack != null
-                                  ? localMusicArtistCredits(mountedDeviceTrack)
-                                      .firstOrNull
-                                  : null;
-                          final metadataReserve = portraitPhone &&
-                                  mountedMusic != null
-                              ? _portraitMetadataReserve(
-                                  context,
-                                  mountedMusic,
-                                  labels.savedTitle(mountedEntry) ??
-                                      mountedMusic.title,
-                                  titleStyle,
-                                  width: panel.maxWidth,
-                                  hasBookmark: mountedVideo != null,
-                                  additionalActions:
-                                      (showSongShortcuts ? 1 : 0) +
-                                          (showPassageShortcut ? 1 : 0),
-                                  displayArtist: labels.artistByline(
-                                      mountedEntry, mountedMusic.artist),
-                                  deviceArtist: deviceCredit == null
-                                      ? null
-                                      : labels.artistName(
-                                          mountedEntry,
-                                          MusicArtistIdentity.device(deviceCredit.key),
-                                          deviceCredit.name),
-                                  onDevice: isLocalMusicPlaybackId(mountedEntry?.videoId))
-                              : 0.0;
-                          // The added instance action may wrap in a split pane
-                          // or alongside source details. Keep that space above
-                          // transport available by sizing the cover to fit.
-                          final metadataActionReserve =
-                              sideQueue || hasSourceAction
-                                  ? kMinInteractiveDimension + 16
-                                  : 0;
-                          final controlBudget = 318 +
-                              metadataHeight * 2 +
-                              metadataReserve +
-                              metadataActionReserve +
-                              noticeBudget +
-                              sourceBudget;
-                          // The portrait viewport excludes the queue's persistent footer.
-                          // Reserve space for scaled text and controls before sizing the cover.
-                          const artworkSpacing = 12.0;
-                          final heightBudget = (portraitPhone
-                                  ? viewport.maxHeight
-                                  : constraints.maxHeight) -
-                              (portraitPhone || wide
-                                  ? controlBudget
-                                  : 356 + metadataHeight * 2 + sourceBudget) -
-                              artworkSpacing;
-                          final artworkBudget = switch (style) {
-                            MusicNowPlayingStyle.classic => heightBudget.clamp(
-                                116.0,
-                                480.0,
-                              ),
-                            MusicNowPlayingStyle.largeArtwork =>
-                              (heightBudget + (textScale <= 24 ? 64 : 24))
-                                  .clamp(
-                                116.0,
-                                510.0,
-                              ),
-                            MusicNowPlayingStyle.compact =>
-                              heightBudget.clamp(116.0, 480.0) * 0.68,
-                          };
-                          final artworkWidth =
-                              panel.maxWidth * (compactArtwork ? 0.68 : 1);
-                          final artworkSize =
-                              math.min(artworkWidth, artworkBudget);
-                          final artwork = !shortLandscape
-                              ? SizedBox(
-                                  height: artworkSize + artworkSpacing,
-                                  child: _artworkFrame(
-                                      music, video, offline, artworkSize,
-                                      allowOnlineArtwork: allowOnlineArtwork,
-                                      allowLocalVideo: allowLocalVideo,
-                                      interactive: interactiveArtwork,
-                                      showLyricsButton: !portraitPhone,
-                                      onSeekStep:
-                                          widget.television ? null : seekStep))
-                              : null;
-                          final songShortcuts = [
-                            if (showSongShortcuts && entry != null)
-                              MusicPlaybackLikeButton(
-                                  entry: entry, style: shortcutStyle),
-                            if (showPassageShortcut && entry != null)
-                              IconButton(
-                                key: const ValueKey(
-                                    'music-player-passage-shortcut'),
-                                tooltip: locals.musicPassageBookmarks,
-                                style: shortcutStyle,
-                                icon: const Icon(Icons.bookmark_add_outlined),
-                                onPressed: () => MusicLibraryActions
-                                    .showPlayingPassageBookmarks(
-                                        context, entry),
-                              ),
+                          final byline = [
+                            Semantics(
+                              header: true,
+                              child: Text(displayTitle,
+                                  key: const ValueKey('music-player-title'),
+                                  textHeightBehavior: const TextHeightBehavior(
+                                      applyHeightToLastDescent: false),
+                                  style: titleStyle),
+                            ),
+                            _artistAndAdvisory(
+                              player,
+                              advisoryQueueId,
+                              _artistByline(context, displayMusic, onDevice,
+                                  metadataOccurrence, displayEntry, labels),
+                            ),
                           ];
                           final controls = Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -837,76 +976,31 @@ class _MusicPlayerState extends State<MusicPlayer>
                                           spacing: 8,
                                           overflowSpacing: 4,
                                           children: [
-                                            Column(
-                                              mainAxisSize: MainAxisSize.min,
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.start,
-                                              children: [
-                                                Semantics(
-                                                  header: true,
-                                                  child: Text(displayTitle,
-                                                      key: const ValueKey(
-                                                          'music-player-title'),
-                                                      style: titleStyle),
-                                                ),
-                                                const SizedBox(height: 2),
-                                                _artistAndAdvisory(
-                                                  player,
-                                                  advisoryQueueId,
-                                                  _artistByline(
-                                                      context,
-                                                      music,
-                                                      onDevice,
-                                                      metadataOccurrence,
-                                                      entry,
-                                                      labels),
-                                                ),
-                                              ],
-                                            ),
-                                            Wrap(
-                                              alignment: WrapAlignment.end,
-                                              crossAxisAlignment:
-                                                  WrapCrossAlignment.center,
-                                              spacing: 4,
-                                              children: [
-                                                PlaybackInstanceButton(
-                                                  key: const ValueKey(
-                                                      'music-instance-quick'),
-                                                  compact: (shortLandscape &&
-                                                          !widget.television) ||
-                                                      panel.maxWidth < 350 ||
-                                                      textScale > 24,
-                                                ),
-                                                if (!shortLandscape)
-                                                  ...songShortcuts,
-                                                if (!portraitPhone &&
-                                                    !onDevice &&
-                                                    pending == null)
-                                                  MusicAudioQualityButton(
-                                                    showLabel:
-                                                        panel.maxWidth >= 380 &&
-                                                            textScale <= 24,
-                                                  ),
-                                                if (video != null && !onDevice)
-                                                  MusicBookmarkButton(
-                                                    key: ValueKey((
-                                                      'music-player-bookmark',
-                                                      video.videoId
-                                                    )),
-                                                    entry:
-                                                        MusicLibraryEntry.song(
-                                                            video),
-                                                    iconStyle:
-                                                        metadataButtonStyle,
-                                                  ),
-                                                _songActionsButton(
-                                                    pending == null
-                                                        ? entry
-                                                        : null,
-                                                    maxWidth:
-                                                        panel.maxWidth * 0.45),
-                                              ],
-                                            ),
+                                            if (tightLandscape)
+                                              Wrap(
+                                                spacing: 16,
+                                                runSpacing: 2,
+                                                crossAxisAlignment:
+                                                    WrapCrossAlignment.center,
+                                                children: byline,
+                                              )
+                                            else
+                                              Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                spacing: 2,
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: byline,
+                                              ),
+                                            if (!compactHeader)
+                                              Wrap(
+                                                alignment: WrapAlignment.end,
+                                                crossAxisAlignment:
+                                                    WrapCrossAlignment.center,
+                                                spacing: 4,
+                                                children: metadataActions(
+                                                    panel.maxWidth, textScale),
+                                              ),
                                           ],
                                         ),
                                         MusicPlayingSource(
@@ -917,7 +1011,7 @@ class _MusicPlayerState extends State<MusicPlayer>
                                 ),
                                 SizedBox(
                                     height: shortLandscape
-                                        ? 4
+                                        ? (tightLandscape ? 0 : 4)
                                         : portraitPhone
                                             ? 6
                                             : 16),
@@ -975,187 +1069,54 @@ class _MusicPlayerState extends State<MusicPlayer>
                                         MusicAlternateUploadButton(
                                             player: player),
                                       if (player.recordingPlaybackFailure
-                                          case final failure?) ...[
-                                        RecordingFailureDetailsButton(
-                                            failure: failure),
-                                        RecordingMediaHostButton(
-                                            failure: failure),
-                                        RecordingConnectionActionButton(
-                                            failure: failure),
-                                      ],
+                                          case final failure?)
+                                        ...recordingFailureActions(failure),
                                       if (showBackup)
                                         const MusicPlaybackBackupButton(),
                                     ],
                                   ),
                                 ],
                                 _progress(context, player, state,
+                                    visible: nowPlayingVisible,
+                                    landscape: compactHeader,
                                     style: scrubber,
                                     length: video?.lengthSeconds ??
                                         offline?.lengthSeconds,
                                     live: video?.liveNow == true),
                                 SizedBox(
                                     height: shortLandscape
-                                        ? 4
+                                        ? (tightLandscape ? 0 : 4)
                                         : portraitPhone
                                             ? 12
                                             : 16),
-                                IconButtonTheme(
-                                    data: portraitPhone
-                                        ? IconButtonThemeData(
-                                            style: IconButton.styleFrom(
-                                            minimumSize: const Size.square(48),
-                                            shape: const CircleBorder(),
-                                            foregroundColor:
-                                                colors.onSurfaceVariant,
-                                            backgroundColor:
-                                                colors.surfaceContainerHighest,
-                                          ))
-                                        : IconButtonTheme.of(context),
-                                    child: Wrap(
-                                      alignment: WrapAlignment.spaceBetween,
-                                      crossAxisAlignment:
-                                          WrapCrossAlignment.center,
-                                      spacing: 0,
-                                      runSpacing: 8,
-                                      children: [
-                                        const MusicShuffleButton(
-                                            controlKey: ValueKey(
-                                                'music-player-shuffle')),
-                                        _trackTransport(context, player, state,
-                                            previous: true, seekStep: seekStep),
-                                        Stack(
-                                            alignment: Alignment.center,
-                                            children: [
-                                              IconButton.filledTonal(
-                                                  key: const ValueKey(
-                                                      'music-player-play'),
-                                                  autofocus: widget.television,
-                                                  iconSize: 36,
-                                                  style: IconButton.styleFrom(
-                                                      fixedSize: Size.square(
-                                                          shortLandscape
-                                                              ? 64
-                                                              : 72),
-                                                      backgroundColor: colors
-                                                          .primaryContainer,
-                                                      foregroundColor: colors
-                                                          .onPrimaryContainer,
-                                                      shape: portraitPhone
-                                                          ? const CircleBorder()
-                                                          : RoundedRectangleBorder(
-                                                              borderRadius: BorderRadius.circular(
-                                                                  25))),
-                                                  tooltip: state.isPlaying
-                                                      ? locals.musicPause
-                                                      : locals.musicPlay,
-                                                  onPressed: pending == null
-                                                      ? player.togglePlaying
-                                                      : null,
-                                                  icon: Icon(state.isPlaying
-                                                      ? Icons.pause_rounded
-                                                      : player.playbackStatus ==
-                                                              MediaState.completed
-                                                          ? Icons.replay_rounded
-                                                          : Icons.play_arrow_rounded)),
-                                              ValueListenableBuilder(
-                                                valueListenable: player
-                                                    .musicSelectionFeedback,
-                                                builder: (_, selection, __) {
-                                                  final requestedTitle =
-                                                      selection != null &&
-                                                              !selection.failed
-                                                          ? selection
-                                                              .occurrence.title
-                                                          : null;
-                                                  if (!loading &&
-                                                      requestedTitle == null) {
-                                                    return const SizedBox
-                                                        .shrink();
-                                                  }
-                                                  return IgnorePointer(
-                                                      child: SizedBox.square(
-                                                    dimension: shortLandscape
-                                                        ? 52
-                                                        : 60,
-                                                    child: _MusicLoadingRing(
-                                                        title: requestedTitle ??
-                                                            displayTitle),
-                                                  ));
-                                                },
-                                              ),
-                                            ]),
-                                        _trackTransport(context, player, state,
-                                            previous: false,
-                                            seekStep: seekStep),
-                                        const MusicRepeatButton(
-                                            controlKey: ValueKey(
-                                                'music-player-repeat')),
-                                      ],
-                                    )),
-                                SizedBox(
-                                    height: shortLandscape
-                                        ? 8
-                                        : portraitPhone
-                                            ? 12
-                                            : 20),
-                                _options(context, player, state,
-                                    showQueue: showQueue,
-                                    onDevice: onDevice,
-                                    hideQueueButton: !widget.television &&
-                                        (wide || !shortLandscape),
-                                    portraitPhone: portraitPhone,
-                                    songShortcuts: shortLandscape
-                                        ? songShortcuts
-                                        : const []),
+                                if (!pinTransport) transport,
+                                if (widget.television) ...[
+                                  const SizedBox(height: 20),
+                                  options,
+                                ],
                               ]);
-                          if (!portraitPhone) {
-                            return Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  if (artwork != null) artwork,
-                                  controls
-                                ]);
-                          }
-                          // Muzza centers the cover in the space above a bottom-aligned
-                          // control group. Keep that composition scrollable on short
-                          // screens and when large text or a retry notice needs room.
-                          final artworkTop = compactArtwork
-                              ? 0.0
-                              : math.max(
-                                  0.0,
-                                  (viewport.maxHeight -
-                                          16 -
-                                          controlBudget -
-                                          artworkSize -
-                                          artworkSpacing) /
-                                      2,
-                                );
-                          return ConstrainedBox(
-                              constraints: BoxConstraints(
-                                minHeight: compactArtwork
-                                    ? 0
-                                    : math.max(0.0, viewport.maxHeight - 16),
-                              ),
-                              child: Column(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    Padding(
-                                      padding: EdgeInsets.only(top: artworkTop),
-                                      child: artwork!,
-                                    ),
-                                    controls
-                                  ]));
+                          if (shortLandscape) return controls;
+                          return MusicPlayerBody(
+                            height: viewport.maxHeight - scrollPadding.vertical,
+                            style: style,
+                            center: portraitPhone,
+                            preview: pending != null,
+                            artwork: (size) => _artworkFrame(
+                                music, video, offline, size,
+                                allowOnlineArtwork: allowOnlineArtwork,
+                                allowLocalVideo: allowLocalVideo,
+                                interactive: interactiveArtwork,
+                                showLyricsButton: !portraitPhone,
+                                onSeekStep:
+                                    widget.television ? null : seekStep),
+                            controls: controls,
+                          );
                         }))),
               ));
       if (wideTouch) {
         return MusicWidePlayerLayout(
-          nowPlaying: nowPlaying,
-          queue: showQueue
-              ? MusicQueue(onSwipeDown: () => _setWideQueueVisible(false))
-              : null,
+          nowPlaying: withOptions(nowPlaying),
+          queue: showQueue ? _wideQueue : null,
           reopenQueue: IconButton.filledTonal(
             key: const ValueKey('music-player-queue'),
             focusNode: _queueButtonFocus,
@@ -1213,12 +1174,9 @@ class _MusicPlayerState extends State<MusicPlayer>
         else
           queueHeader,
         Expanded(
-          child: MusicQueue(
-            television: widget.television,
-            onSwipeDown:
-                widget.television ? null : () => _setQueueVisible(false),
-          ),
-        ),
+            child: widget.television
+                ? const MusicQueue(television: true)
+                : _touchQueue),
       ]);
       Widget interceptBack(Widget child, {bool active = true}) =>
           PlayerModalBackHandler(
@@ -1240,7 +1198,7 @@ class _MusicPlayerState extends State<MusicPlayer>
           ),
         ]);
       }
-      final playerPanel = shortLandscape
+      final playerPanel = withOptions(shortLandscape
           ? Row(children: [
               Expanded(
                   flex: 3,
@@ -1255,16 +1213,42 @@ class _MusicPlayerState extends State<MusicPlayer>
                               MusicNowPlayingStyle.largeArtwork => 0.375,
                               MusicNowPlayingStyle.compact => 0.26,
                             }),
-                        math.max(1, constraints.maxHeight - 32),
+                        math.max(
+                            1,
+                            constraints.maxHeight -
+                                32 -
+                                (widget.television
+                                    ? 0
+                                    : kMinInteractiveDimension)),
                       ),
                       allowOnlineArtwork: allowOnlineArtwork,
                       allowLocalVideo: allowLocalVideo,
                       interactive: interactiveArtwork,
                       swipeToMinimize: swipeToMinimize,
                       onSeekStep: widget.television ? null : seekStep)),
-              Expanded(flex: 5, child: nowPlaying),
+              Expanded(
+                flex: 5,
+                child: pinTransport
+                    ? Column(children: [
+                        Expanded(child: nowPlaying),
+                        MinimizeOnSwipeDown(
+                          enabled: swipeToMinimize,
+                          allowShortSwipe: true,
+                          onSwipeDown: player.showMiniPlayer,
+                          child: Padding(
+                            padding: scrollPadding.copyWith(top: 0, bottom: 0),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 510),
+                              child: SizedBox(
+                                  width: double.infinity, child: transport),
+                            ),
+                          ),
+                        ),
+                      ])
+                    : nowPlaying,
+              ),
             ])
-          : nowPlaying;
+          : nowPlaying);
       if (swipeQueue) {
         const footerActionWidth = 52.0;
         final sleepWidth = state.hasTimer
@@ -1446,14 +1430,21 @@ class _MusicPlayerState extends State<MusicPlayer>
                   !state.isMini &&
                   !state.isHidden &&
                   !state.isClosing),
-        Column(
-          key: const ValueKey('music-player-content'),
-          children: [
-            const MusicSelectionNotice(failuresOnly: true),
-            if (!onDevice && pending == null) const SponsorSkipNoticeView(),
-            Expanded(child: view),
-          ],
-        ),
+        LayoutBuilder(builder: (context, bounds) {
+          final available = math.max(kMinInteractiveDimension,
+              bounds.maxHeight - pinnedTransportHeight);
+          return Column(
+            key: const ValueKey('music-player-content'),
+            children: [
+              ConstrainedBox(
+                  constraints: BoxConstraints(
+                      maxHeight: math.min(available, bounds.maxHeight / 2)),
+                  child: const MusicSelectionNotice(failuresOnly: true)),
+              if (!onDevice && pending == null) const SponsorSkipNoticeView(),
+              Expanded(child: view),
+            ],
+          );
+        }),
       ],
     );
   }
@@ -1465,93 +1456,6 @@ class _MusicPlayerState extends State<MusicPlayer>
               style: Theme.of(context).textTheme.labelMedium),
           textDirection: Directionality.of(context),
           textScaler: MediaQuery.textScalerOf(context));
-
-  double _portraitMetadataReserve(BuildContext context, MusicMetadata music,
-      String displayTitle, TextStyle? titleStyle,
-      {required double width,
-      required bool hasBookmark,
-      required int additionalActions,
-      required String displayArtist,
-      required String? deviceArtist,
-      required bool onDevice}) {
-    final titleDirection = Directionality.of(context);
-    final textScaler = MediaQuery.textScalerOf(context);
-    final artistStyle = Theme.of(context).textTheme.titleMedium;
-    final hasArtistButton = deviceArtist != null ||
-        !onDevice && music.artistNavigationCredits.isNotEmpty;
-    final priorArtistButton = deviceArtist != null ||
-        !onDevice && music.artistCredits.any((credit) => credit.id != null);
-    final artist = deviceArtist ??
-        (onDevice && displayArtist.isEmpty
-            ? AppLocalizations.of(context)!.onDevice
-            : displayArtist);
-    final measurement = (
-      width,
-      displayTitle,
-      artist,
-      deviceArtist != null,
-      hasArtistButton,
-      priorArtistButton,
-      hasBookmark,
-      additionalActions,
-      onDevice,
-      titleStyle,
-      artistStyle,
-      AppLocalizations.of(context)!.musicSongActions,
-      Theme.of(context).textTheme.labelMedium,
-      titleDirection,
-      textScaler,
-    );
-    if (_portraitReserve case (final previous, final height)
-        when previous == measurement) {
-      return height;
-    }
-
-    Size measure(String text, TextStyle? style, double maxWidth,
-        {int? maxLines}) {
-      final painter = TextPainter(
-          text: TextSpan(text: text, style: style),
-          textDirection: titleDirection,
-          textScaler: textScaler,
-          maxLines: maxLines)
-        ..layout(maxWidth: maxWidth);
-      final size = painter.size;
-      painter.dispose();
-      return size;
-    }
-
-    final actionLabelWidth = _songActionsLabelWidth(context) + 50;
-    final actionWidth =
-        (actionLabelWidth <= width * 0.45 ? actionLabelWidth : 48.0) +
-            (hasBookmark && !onDevice ? 52.0 : 0.0);
-    final inlineWidth = math.max(1.0, width - actionWidth - 8);
-    final availableTextWidth =
-        math.max(1.0, inlineWidth - 52.0 * additionalActions);
-    final title = measure(displayTitle, titleStyle, width);
-    final byline = measure(artist, artistStyle, width);
-    final textHeight = title.height +
-        2 +
-        math.max(byline.height, hasArtistButton ? 48.0 : 0.0);
-    final wrapsActions =
-        math.max(title.width, byline.width + (deviceArtist == null ? 0 : 26)) >
-            availableTextWidth;
-    final fit = wrapsActions ? textHeight + 52 : math.max(48.0, textHeight);
-
-    // Reserve only the height beyond the original two-line inline layout.
-    // The caller measures the mounted track so the cover cannot jump as a
-    // swipe selects the next title before its decoder opens.
-    final priorTitle =
-        measure(displayTitle, titleStyle, inlineWidth, maxLines: 2);
-    final priorByline = measure(artist, artistStyle, inlineWidth, maxLines: 1);
-    final prior = math.max(
-        48.0,
-        priorTitle.height +
-            2 +
-            math.max(priorByline.height, priorArtistButton ? 48.0 : 0.0));
-    final extra = math.max(0.0, fit - prior);
-    _portraitReserve = (measurement, extra);
-    return extra;
-  }
 
   Widget _songActionsButton(IdedVideo? entry, {required double maxWidth}) {
     return Builder(builder: (context) {
@@ -1632,55 +1536,8 @@ class _MusicPlayerState extends State<MusicPlayer>
     final theme = Theme.of(context);
     final style = theme.textTheme.titleMedium
         ?.copyWith(color: theme.colorScheme.onSurfaceVariant);
-    final credits = music.artistNavigationCredits;
+    final credits = playingArtistCredits(music, entry);
     if (credits.isEmpty) return Text(music.artist, style: style);
-
-    void openArtist(MusicArtistCredit selected) {
-      if (!context.mounted || !mounted || !TickerMode.of(context)) return;
-      final app = context.read<AppCubit>();
-      final player = context.read<PlayerCubit>();
-      if (app.isClosed || player.isClosed) return;
-      final session = app.state;
-      final state = player.state;
-      final currentEntry = player.openingMusicEntry ??
-          state.currentlyPlaying ??
-          state.offlineCurrentlyPlaying;
-      if (session.globalLoading ||
-          session.sessionRecoveryRequired ||
-          session.profileId != db.profileId ||
-          !state.isAudio ||
-          state.isHidden ||
-          state.isMini ||
-          state.isClosing ||
-          currentEntry == null ||
-          isLocalMusicPlaybackId(currentEntry.videoId) ||
-          occurrence !=
-              (
-                session.profileId,
-                session.sessionRevision,
-                player.playlistGeneration,
-                playbackQueueId(currentEntry)
-              )) {
-        return;
-      }
-      final current = switch (currentEntry) {
-        Video() => currentEntry.musicMetadata,
-        DownloadedVideo() => currentEntry.musicMetadata,
-        _ => null,
-      };
-      if (current?.artistNavigationCredits.any((credit) =>
-              credit.id == selected.id && credit.name == selected.name) !=
-          true) {
-        return;
-      }
-      if (selected.id case final id?) {
-        MusicScreen.openPlayingArtist(context, id,
-            television: widget.television, artistName: selected.name);
-      } else {
-        MusicScreen.openPlayingArtistSearch(context, selected.name,
-            television: widget.television);
-      }
-    }
 
     final buttonStyle = TextButton.styleFrom(
         padding: const EdgeInsets.symmetric(horizontal: 2),
@@ -1694,12 +1551,13 @@ class _MusicPlayerState extends State<MusicPlayer>
             key: ValueKey(
                 ('music-player-artist', credit.id ?? credit.name, index)),
             style: buttonStyle,
-            onPressed: () => openArtist(credit),
+            onPressed: () => openCurrentMusicArtist(context, credit, occurrence,
+                television: widget.television, mini: false),
             child: Text(
               switch (credit.id) {
-                final id? => labels.artistName(
-                    entry, MusicArtistIdentity.catalog(id), credit.name),
-                null => credit.name,
+                final id? => labels.artistName(entry,
+                    MusicArtistIdentity.catalog(id), credit.songArtistName),
+                null => credit.songArtistName,
               },
               style: style?.copyWith(decoration: TextDecoration.underline),
             ),
@@ -1733,14 +1591,16 @@ class _MusicPlayerState extends State<MusicPlayer>
           videoSurfaceBuilder: widget.videoSurfaceBuilder);
 
   Widget _progress(BuildContext context, PlayerCubit player, PlayerState state,
-      {required MusicScrubberStyle style,
+      {required bool visible,
+      required bool landscape,
+      required MusicScrubberStyle style,
       required int? length,
       required bool live}) {
     final locals = AppLocalizations.of(context)!;
     final app = context.read<AppCubit>();
     final session = app.state;
     final opening = player.openingMusicEntry != null;
-    final timelineLength =
+    int timelineLength() =>
         opening || (length == null && player.observedMusicDuration == null)
             ? (length ?? 0) * 1000
             : player.duration.inMilliseconds;
@@ -1765,106 +1625,115 @@ class _MusicPlayerState extends State<MusicPlayer>
         playbackGeneration == player.backendPlaybackGeneration &&
         queueId == player.state.currentQueueId &&
         layoutRevision == _layoutRevision;
-    final preparer = player.manualMusicPreparer;
+    final preparer = style == MusicScrubberStyle.wave
+        ? context.select((PlayerCubit p) => p.manualMusicPreparer)
+        : null;
     final audio = preparer is AudioPlayerCubit ? preparer : null;
 
-    Widget progress({MountedMusicWaveform? recording}) {
+    Widget progress(BuildContext context, {MountedMusicWaveform? recording}) {
       final decodedLength = recording?.duration;
       final duration =
-          math.max(0, decodedLength?.inMilliseconds ?? timelineLength);
+          math.max(0, decodedLength?.inMilliseconds ?? timelineLength());
       final canSeek = !opening &&
           !state.isClosing &&
           duration > 0 &&
           !live &&
           seekAllowed();
-      if (!canSeek) _seekPosition = null;
       final recordingOwner = (
         queueId,
         playlistGeneration,
         playbackGeneration,
+        preparer,
         session.profileId,
         session.sessionRevision,
         recording,
       );
-      final owner = (recordingOwner, layoutRevision, style);
+      final owner = (recordingOwner, layoutRevision, style, canSeek, duration);
       final maxPosition = math.max(1, duration).toDouble();
-      final elapsed = opening ? 0 : state.position.inMilliseconds;
-      final preview = _seekPosition;
-      final position = (preview?.$1 == owner ? preview!.$2 : elapsed.toDouble())
-          .clamp(0.0, maxPosition);
+      final elapsed = opening
+          ? 0
+          : context.select((PlayerCubit p) => p.state.position.inMilliseconds);
+      final position = elapsed.toDouble().clamp(0.0, maxPosition);
       bool recordingIsCurrent() =>
           isCurrent() &&
+          (decodedLength != null || timelineLength() == duration) &&
+          !player.state.isHidden &&
+          !player.state.isMini &&
           seekAllowed() &&
           (style != MusicScrubberStyle.wave ||
               MusicScrubberStyle.forDatabase(db) == style &&
-                  !player.state.isHidden &&
-                  !player.state.isMini &&
                   identical(player.manualMusicPreparer, preparer) &&
                   audio?.mountedMusicWaveform == recording);
 
+      Widget footer(double position) => SizedBox(
+          width: double.infinity,
+          child: ValueListenableBuilder(
+              valueListenable: player.musicAbRepeat,
+              builder: (context, repeat, _) {
+                final marker = !opening &&
+                        seekAllowed() &&
+                        !live &&
+                        repeat != null &&
+                        repeat.generation == player.backendPlaybackGeneration
+                    ? MusicAbRepeatControl(
+                        key: ValueKey(
+                            (repeat.generation, repeat.sourceRevision)),
+                        controls: repeat)
+                    : null;
+                final currentTime = Text(prettyDurationCustom(Duration(
+                    milliseconds: duration > 0
+                        ? position.round()
+                        : math.max(0, elapsed))));
+                final endTime = Text(duration > 0
+                    ? prettyDurationCustom(Duration(milliseconds: duration))
+                    : '--:--');
+                final separateMarker =
+                    MediaQuery.textScalerOf(context).scale(14) > 14;
+                return Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 16,
+                    children: landscape && marker != null
+                        ? [
+                            Wrap(spacing: 4, children: [
+                              currentTime,
+                              const Text('/'),
+                              endTime,
+                            ]),
+                            marker,
+                          ]
+                        : [
+                            currentTime,
+                            if (marker != null && !separateMarker) marker,
+                            endTime,
+                            if (marker != null && separateMarker)
+                              SizedBox(width: double.infinity, child: marker),
+                          ]);
+              }));
       Widget slider(List<double>? peaks) => MusicPlayerScrubber(
-            // Retire gestures that belonged to the previous track or layout.
             key: ValueKey(owner),
             style: style,
             waveformPeaks: peaks,
             semanticLabel: locals.musicPosition,
             maxPosition: maxPosition,
             position: position,
-            onChanged: !canSeek
-                ? null
-                : (value) {
-                    if (recordingIsCurrent()) {
-                      setState(() => _seekPosition = (owner, value));
-                    }
-                  },
+            isCurrent: recordingIsCurrent,
+            lyricAt: player.musicLyricAt,
+            prepareLyrics: player.prepareMusicSeekLyrics,
+            footer: footer,
             onChangeEnd: !canSeek
                 ? null
-                : (value) {
-                    if (!recordingIsCurrent()) return;
-                    player.seek(Duration(milliseconds: value.round()));
-                    setState(() => _seekPosition = null);
-                  },
+                : (value) => player.seek(Duration(milliseconds: value.round())),
           );
-      return Column(children: [
-        if (recording == null || !canSeek)
-          slider(null)
-        else
-          _WaveformScrubber(
-            key: ValueKey(recordingOwner),
-            profileId: session.profileId,
-            source: recording.source,
-            isCurrent: recordingIsCurrent,
-            builder: slider,
-          ),
-        SizedBox(
-            width: double.infinity,
-            child: ValueListenableBuilder(
-                valueListenable: player.musicAbRepeat,
-                builder: (context, repeat, _) => Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 16,
-                        children: [
-                          Text(prettyDurationCustom(Duration(
-                              milliseconds: duration > 0
-                                  ? position.round()
-                                  : math.max(0, elapsed)))),
-                          if (!opening &&
-                              seekAllowed() &&
-                              !live &&
-                              repeat != null &&
-                              repeat.generation ==
-                                  player.backendPlaybackGeneration)
-                            MusicAbRepeatControl(
-                                key: ValueKey(
-                                    (repeat.generation, repeat.sourceRevision)),
-                                controls: repeat),
-                          Text(duration > 0
-                              ? prettyDurationCustom(
-                                  Duration(milliseconds: duration))
-                              : '--:--'),
-                        ]))),
-      ]);
+      if (recording == null || !canSeek) return slider(null);
+      return _WaveformScrubber(
+        key: ValueKey(recordingOwner),
+        visible: visible,
+        profileId: session.profileId,
+        source: recording.source,
+        isCurrent: recordingIsCurrent,
+        builder: slider,
+      );
     }
 
     if (opening ||
@@ -1873,20 +1742,21 @@ class _MusicPlayerState extends State<MusicPlayer>
         state.isMini ||
         style != MusicScrubberStyle.wave ||
         audio == null) {
-      return progress();
+      return Builder(builder: progress);
     }
     return StreamBuilder<AudioPlayerState>(
       stream: audio.stream,
       builder: (context, _) => ListenableBuilder(
         listenable: LocalMusicLibrary.instance,
         builder: (context, _) => progress(
+          context,
           recording: isCurrent() ? audio.mountedMusicWaveform : null,
         ),
       ),
     );
   }
 
-  ValueChanged<bool>? _seekStep(
+  _MusicSeekStep? _seekStep(
       BuildContext context, PlayerCubit player, PlayerState state) {
     final app = context.read<AppCubit>();
     final session = app.state;
@@ -1902,13 +1772,14 @@ class _MusicPlayerState extends State<MusicPlayer>
     bool seekAllowed() =>
         !isLocalMusicPlaybackId(occurrence) || player.canSeekCurrentMedia;
     if (!seekAllowed() ||
+        state.isClosing ||
         player.openingMusicEntry != null ||
         !hasDuration ||
         length <= 0 ||
         state.currentlyPlaying?.liveNow == true) {
       return null;
     }
-    return (previous) {
+    return (previous, {accelerate = false}) {
       if (player.isClosed ||
           app.isClosed ||
           app.state.globalLoading ||
@@ -1921,6 +1792,9 @@ class _MusicPlayerState extends State<MusicPlayer>
           player.state.currentQueueId != occurrence ||
           player.state.isClosing) {
         return;
+      }
+      if (accelerate) {
+        return previous ? player.rewind() : player.fastForward();
       }
       HapticFeedback.lightImpact();
       final offset = Duration(seconds: previous ? -seconds : seconds);
@@ -1984,7 +1858,9 @@ class _MusicPlayerState extends State<MusicPlayer>
   }
 
   Widget _options(BuildContext context, PlayerCubit player, PlayerState state,
-      {required bool showQueue,
+      {required (String, int, int, String?) occurrence,
+      required _MusicSeekStep? seekStep,
+      required bool showQueue,
       required bool onDevice,
       required bool hideQueueButton,
       required bool portraitPhone,
@@ -2000,19 +1876,36 @@ class _MusicPlayerState extends State<MusicPlayer>
       iconSize: 18,
     );
     return LayoutBuilder(builder: (context, constraints) {
-      final fitMainActions = constraints.maxWidth >= 280 &&
+      final television = widget.television;
+      final showLabels = constraints.maxWidth >= (television ? 280 : 300) &&
           MediaQuery.textScalerOf(context).scale(12) <= 14;
-      final mainActionWidth = fitMainActions ? constraints.maxWidth / 3 : null;
+      final mainActionWidth = television
+          ? (showLabels ? constraints.maxWidth / 3 : null)
+          : showLabels
+              ? math.min(
+                  120.0, constraints.maxWidth / 2 - kMinInteractiveDimension)
+              : kMinInteractiveDimension;
       Widget action(
           String name, String label, IconData icon, VoidCallback? onPressed,
-          {bool active = false, FocusNode? focusNode}) {
+          {String? shortLabel, bool active = false, FocusNode? focusNode}) {
+        final key = ValueKey('music-player-$name');
+        if (!television && !showLabels) {
+          return IconButton(
+            key: key,
+            focusNode: focusNode,
+            tooltip: label,
+            isSelected: active,
+            onPressed: onPressed,
+            icon: Icon(icon),
+          );
+        }
         return SizedBox(
           width: mainActionWidth,
           child: Tooltip(
             message: label,
             excludeFromSemantics: true,
             child: TextButton.icon(
-              key: ValueKey('music-player-$name'),
+              key: key,
               focusNode: focusNode,
               style: active
                   ? actionStyle.copyWith(
@@ -2021,13 +1914,37 @@ class _MusicPlayerState extends State<MusicPlayer>
                   : actionStyle,
               onPressed: onPressed,
               icon: Icon(icon),
-              label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+              label: Text(shortLabel ?? label,
+                  semanticsLabel: label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis),
             ),
           ),
         );
       }
 
-      return SingleChildScrollView(
+      final primary = [
+        action('sound', locals.musicSound, Icons.tune,
+            () => showMusicSoundSheet(context, player)),
+        if (!opening && !onDevice)
+          ListenableBuilder(
+              listenable: player.playlistLoadingRevision,
+              builder: (context, _) {
+                final active = player.state.currentlyPlaying;
+                if (active == null ||
+                    !player.canBrowseMusicPerformances(active)) {
+                  return const SizedBox.shrink();
+                }
+                return action(
+                    'versions',
+                    locals.musicOtherPerformances,
+                    Icons.library_music_outlined,
+                    () => showMusicPerformances(context, player, active),
+                    shortLabel: television ? null : locals.musicChartVersions);
+              }),
+      ];
+      final more = SingleChildScrollView(
+        controller: _moreActions,
         key: const ValueKey('music-player-actions'),
         scrollDirection: Axis.horizontal,
         child: Row(children: [
@@ -2038,11 +1955,12 @@ class _MusicPlayerState extends State<MusicPlayer>
           ...songShortcuts,
           if (!portraitPhone)
             SizedBox(
-              width: mainActionWidth,
-              child: _sleepButton(context, player, state, style: actionStyle),
+              width: !television && state.hasTimer ? null : mainActionWidth,
+              child: _sleepButton(context, player, state,
+                  style: actionStyle,
+                  compact: !television && !showLabels && !state.hasTimer),
             ),
-          action('sound', locals.musicSound, Icons.tune,
-              () => showMusicSoundSheet(context, player)),
+          if (television) ...primary,
           if (portraitPhone && !onDevice && !opening)
             const MusicAudioQualityButton(),
           if (canUseRecoveryActions && player.canReloadCurrentVideo)
@@ -2053,12 +1971,18 @@ class _MusicPlayerState extends State<MusicPlayer>
               icon: const Icon(Icons.refresh),
             ),
           IconButton(
+              key: ValueKey((occurrence, Icons.fast_rewind)),
               tooltip: locals.musicRewind,
-              onPressed: opening ? null : player.rewind,
+              onPressed: seekStep == null
+                  ? null
+                  : () => seekStep(true, accelerate: true),
               icon: const Icon(Icons.fast_rewind)),
           IconButton(
+              key: ValueKey((occurrence, Icons.fast_forward)),
               tooltip: locals.musicForward,
-              onPressed: opening ? null : player.fastForward,
+              onPressed: seekStep == null
+                  ? null
+                  : () => seekStep(false, accelerate: true),
               icon: const Icon(Icons.fast_forward)),
           if (!onDevice && canChoosePlayerBackend(state))
             IconButton(
@@ -2069,6 +1993,17 @@ class _MusicPlayerState extends State<MusicPlayer>
                 icon: const Icon(Icons.dns_outlined)),
         ]),
       );
+      if (television) return more;
+      return Row(children: [
+        ...primary,
+        Expanded(
+            child: Scrollbar(
+          controller: _moreActions,
+          thumbVisibility: true,
+          thickness: 2,
+          child: more,
+        )),
+      ]);
     });
   }
 }
@@ -2134,6 +2069,8 @@ Widget _sleepButton(BuildContext context, PlayerCubit player, PlayerState state,
           ),
   );
 }
+
+typedef _MusicSeekStep = void Function(bool previous, {bool accelerate});
 
 enum _MusicSleepMode { timed, endOfSong, trackCount }
 
@@ -2281,12 +2218,14 @@ Future<void> _showMusicSleepTimer(
 class _WaveformScrubber extends StatefulWidget {
   const _WaveformScrubber({
     required super.key,
+    required this.visible,
     required this.profileId,
     required this.source,
     required this.isCurrent,
     required this.builder,
   });
 
+  final bool visible;
   final String profileId;
   final MusicWaveformSource source;
   final bool Function() isCurrent;
@@ -2296,22 +2235,49 @@ class _WaveformScrubber extends StatefulWidget {
   State<_WaveformScrubber> createState() => _WaveformScrubberState();
 }
 
-class _WaveformScrubberState extends State<_WaveformScrubber> {
-  late final _request =
-      MusicWaveforms.instance.load(widget.profileId, widget.source);
+class _WaveformScrubberState extends State<_WaveformScrubber>
+    with WidgetsBindingObserver {
+  MusicWaveformRequest? _request;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed &&
+        _request == null &&
+        widget.visible) {
+      setState(() {});
+    }
+  }
 
   @override
   void dispose() {
-    unawaited(_request.cancel());
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_request?.cancel());
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<List<double>?>(
-        future: _request.peaks,
-        builder: (context, snapshot) =>
-            widget.builder(widget.isCurrent() ? snapshot.data : null),
-      );
+  Widget build(BuildContext context) {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (_request == null &&
+        widget.visible &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed) &&
+        TickerMode.of(context) &&
+        ModalRoute.isCurrentOf(context) != false &&
+        widget.isCurrent()) {
+      _request = MusicWaveforms.instance.load(widget.profileId, widget.source);
+    }
+    return FutureBuilder<List<double>?>(
+      future: _request?.peaks,
+      builder: (context, snapshot) =>
+          widget.builder(widget.isCurrent() ? snapshot.data : null),
+    );
+  }
 }
 
 class _MusicAdvisoryBadge extends StatelessWidget {
@@ -2442,7 +2408,7 @@ class _MusicQueueFooterLabel extends StatelessWidget {
             ),
           _ => ('', ''),
         };
-        final title = labels.savedTitle(next) ?? catalogTitle;
+        final title = labels.titleOverride(next) ?? catalogTitle;
         final artist = labels.artistByline(next, originalArtist);
         const overflow = TextOverflow.ellipsis;
         final queue = Text(locals.musicQueue, maxLines: 1, overflow: overflow);
@@ -2534,6 +2500,7 @@ class MusicQueue extends StatefulWidget {
 
 Future<void> _showMusicRequests(BuildContext context, PlayerCubit player,
     {required bool Function() isCurrent}) {
+  final app = context.read<AppCubit>();
   var busy = false;
   var failed = false;
   return showDialog<void>(
@@ -2567,72 +2534,81 @@ Future<void> _showMusicRequests(BuildContext context, PlayerCubit player,
           }
         }
 
-        return BlocBuilder<PlayerCubit, PlayerState>(
-          bloc: player,
-          builder: (context, _) => ValueListenableBuilder<int>(
-            valueListenable: player.musicRequestRevision,
-            builder: (context, _, __) {
-              final current = isCurrent();
-              final requests = current ? player.musicRequests : <IdedVideo>[];
-              return AlertDialog(
-                scrollable: true,
-                title: Text(locals.musicRequests),
-                content: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (requests.isEmpty) Text(locals.musicRequestsEmpty),
-                    for (final request in requests)
-                      ListTile(
-                        key: ObjectKey(request),
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(musicQueueLabels(request).title),
-                        subtitle: Text(musicQueueLabels(request).artist),
-                        trailing: IconButton(
-                          tooltip: locals.musicRemoveRequest(
-                              musicQueueLabels(request).title),
-                          onPressed: busy
-                              ? null
-                              : () {
-                                  if (isCurrent()) {
-                                    player.removeMusicRequest(request);
-                                  }
-                                },
-                          icon: const Icon(Icons.close_rounded),
+        Widget requestRow(IdedVideo request) {
+          final (:title, :artist) = musicQueueLabels(request);
+          return ListTile(
+            key: ObjectKey(request),
+            contentPadding: EdgeInsets.zero,
+            title: Text(title),
+            subtitle: Text(artist),
+            trailing: IconButton(
+              tooltip: locals.musicRemoveRequest(title),
+              onPressed: busy
+                  ? null
+                  : () {
+                      if (isCurrent()) player.removeMusicRequest(request);
+                    },
+              icon: const Icon(Icons.close_rounded),
+            ),
+          );
+        }
+
+        return BlocBuilder<AppCubit, AppState>(
+          bloc: app,
+          builder: (context, _) => BlocSelector(
+            bloc: player,
+            selector: (PlayerState state) => (
+              state.isClosing,
+              player.canPlayMusicRequests,
+              player.playingMusicRequests
+            ),
+            builder: (context, _) => ValueListenableBuilder<int>(
+              valueListenable: player.musicRequestRevision,
+              builder: (context, _, __) {
+                final current = isCurrent();
+                final requests = current ? player.musicRequests : <IdedVideo>[];
+                return AlertDialog(
+                  scrollable: true,
+                  title: Text(locals.musicRequests),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (requests.isEmpty) Text(locals.musicRequestsEmpty),
+                      for (final request in requests) requestRow(request),
+                      if (failed)
+                        Semantics(
+                          liveRegion: true,
+                          child: Text(locals.musicRequestActionError),
                         ),
-                      ),
-                    if (failed)
-                      Semantics(
-                        liveRegion: true,
-                        child: Text(locals.musicRequestActionError),
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: Text(
+                          MaterialLocalizations.of(context).closeButtonLabel),
+                    ),
+                    if (current && player.playingMusicRequests)
+                      FilledButton(
+                        key: const ValueKey('music-return-to-collection'),
+                        onPressed: busy
+                            ? null
+                            : () => perform(player.returnFromMusicRequests),
+                        child: Text(locals.musicReturnToCollection),
+                      )
+                    else if (requests.isNotEmpty)
+                      FilledButton(
+                        key: const ValueKey('music-play-requests'),
+                        onPressed: busy || !player.canPlayMusicRequests
+                            ? null
+                            : () => perform(player.playMusicRequests),
+                        child: Text(locals.musicPlayRequests),
                       ),
                   ],
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: Text(
-                        MaterialLocalizations.of(context).closeButtonLabel),
-                  ),
-                  if (current && player.playingMusicRequests)
-                    FilledButton(
-                      key: const ValueKey('music-return-to-collection'),
-                      onPressed: busy
-                          ? null
-                          : () => perform(player.returnFromMusicRequests),
-                      child: Text(locals.musicReturnToCollection),
-                    )
-                  else if (requests.isNotEmpty)
-                    FilledButton(
-                      key: const ValueKey('music-play-requests'),
-                      onPressed: busy || !player.canPlayMusicRequests
-                          ? null
-                          : () => perform(player.playMusicRequests),
-                      child: Text(locals.musicPlayRequests),
-                    ),
-                ],
-              );
-            },
+                );
+              },
+            ),
           ),
         );
       }),
@@ -2685,7 +2661,7 @@ typedef _QueueOwner = ({
     IdedVideo entry, MusicPlaybackLabels labels) {
   final raw = musicQueueLabels(entry);
   return (
-    title: labels.savedTitle(entry) ?? raw.title,
+    title: labels.titleOverride(entry) ?? raw.title,
     artist: labels.artistByline(entry, raw.artist),
   );
 }
@@ -2976,7 +2952,7 @@ class _MusicQueueState extends State<MusicQueue> {
           DownloadedVideo(:final lengthSeconds) => lengthSeconds,
           _ => null,
         });
-    return musicDurationLabel(locals, lengths, complete: complete) ??
+    return mediaDurationLabel(locals, lengths, complete: complete) ??
         (complete
             ? locals.playlistTotalDuration('00:00')
             : locals.playlistDurationUnknown);
@@ -2990,8 +2966,27 @@ class _MusicQueueState extends State<MusicQueue> {
       );
 
   Widget _buildQueue(BuildContext context, MusicPlaybackLabels labels) {
+    // The queue revision covers the source lists, traversal and shuffle.
+    // Progress and buffer events only affect the surrounding transport.
+    context.select((PlayerCubit player) {
+      final state = player.state;
+      final id = state.currentQueueId;
+      return (
+        player,
+        player.playlistGeneration,
+        player.musicQueueRevision,
+        state.isPlaying ? player.playbackStatus : null,
+        id != null && player.isMusicQueueOccurrenceUnavailable(id),
+        state.currentlyPlaying,
+        state.offlineCurrentlyPlaying,
+        state.isAudio,
+        state.isClosing,
+        state.isHidden,
+        state.isMini,
+      );
+    });
     final player = context.read<PlayerCubit>();
-    final state = context.watch<PlayerCubit>().state;
+    final state = player.state;
     final videos = _entries(player);
     final hasDevice = state.offlineVideos
         .any((entry) => isLocalMusicPlaybackId(entry.videoId));
@@ -3025,8 +3020,10 @@ class _MusicQueueState extends State<MusicQueue> {
       for (final entry in videos) playbackQueueId(entry): entry
     };
     final order = rowsById.keys.toList();
-    final ids = order.toSet();
-    final upcoming = state.playQueue.where(ids.contains).toList();
+    final upcoming = state.playQueue.where(rowsById.containsKey).toList();
+    late final upcomingIds = upcoming.toSet();
+    bool showsPreparation(String id) =>
+        settings.state.musicQueuePrefetchCount > 0 && upcomingIds.contains(id);
     final active = order.indexOf(currentId ?? '');
     final text = Theme.of(context).textTheme;
     final scaler = MediaQuery.textScalerOf(context);
@@ -3059,7 +3056,8 @@ class _MusicQueueState extends State<MusicQueue> {
     // An occurrence ID can be reused after removal within the same queue.
     final selection = _selection
       ?..removeWhere((id, entry) => !identical(rowsById[id], entry));
-    final allSelected = ids.isNotEmpty && selection?.length == ids.length;
+    final allSelected =
+        rowsById.isNotEmpty && selection?.length == rowsById.length;
     final editing = !locked && selection == null;
     bool sessionCurrent() =>
         mounted &&
@@ -3085,8 +3083,18 @@ class _MusicQueueState extends State<MusicQueue> {
           priority: 5,
           child: BlocBuilder<AppCubit, AppState>(
             bloc: app,
-            builder: (context, _) => BlocBuilder<PlayerCubit, PlayerState>(
+            builder: (context, _) => BlocSelector(
               bloc: player,
+              // Only the displayed traversal or its ownership changes results.
+              // Position ticks must not relabel and search every occurrence.
+              selector: (PlayerState state) => (
+                current(),
+                _activeId(player),
+                state.videos,
+                state.offlineVideos,
+                state.playedVideos,
+                state.playQueue,
+              ),
               builder: (context, _) => BlocProvider<AppCubit>.value(
                 value: app,
                 child: _MusicQueueFindDialog(
@@ -3326,10 +3334,15 @@ class _MusicQueueState extends State<MusicQueue> {
             return;
           }
           await library.setBookmark(MusicLibraryEntry.song(song),
-              saved: action == _QueueRowAction.saveSong);
+              saved: action == _QueueRowAction.saveSong,
+              recommendationSourceKey:
+                  player.musicRecommendationSourceKeyForOccurrence(id));
         case _QueueRowAction.save:
           if (song != null) {
-            await MusicLibraryActions.save(context, [song], inPlayer: true);
+            await MusicLibraryActions.save(context, [song],
+                inPlayer: true,
+                recommendationSourceKey:
+                    player.musicRecommendationSourceKeyForOccurrence(id));
           }
         case _QueueRowAction.download:
           if (item is Video && song != null && _canDownload(player, song)) {
@@ -3400,7 +3413,8 @@ class _MusicQueueState extends State<MusicQueue> {
         final expectedUpcoming = drag?.upcoming ?? upcoming;
         final latest = _entries(player).map(playbackQueueId).toList();
         if (!listEquals(latest, expectedOrder) ||
-            !listEquals(player.state.playQueue.where(ids.contains).toList(),
+            !listEquals(
+                player.state.playQueue.where(rowsById.containsKey).toList(),
                 expectedUpcoming) ||
             from < 0 ||
             from >= expectedOrder.length ||
@@ -3594,10 +3608,7 @@ class _MusicQueueState extends State<MusicQueue> {
                 ),
               ),
               title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: !missing &&
-                      !failed &&
-                      upcoming.contains(id) &&
-                      settings.state.musicQueuePrefetchCount > 0
+              subtitle: !missing && !failed && showsPreparation(id)
                   ? ValueListenableBuilder(
                       valueListenable: player.musicQueuePreparationStatuses,
                       builder: (context, statuses, _) {
@@ -3698,9 +3709,7 @@ class _MusicQueueState extends State<MusicQueue> {
                               final instance = instanceAction();
                               return _menuItems(
                                   {
-                                    if (upcoming.contains(id) &&
-                                        settings.state.musicQueuePrefetchCount >
-                                            0 &&
+                                    if (showsPreparation(id) &&
                                         player.musicQueuePreparationStatuses
                                                 .value[id]?.canRetry ==
                                             true)
@@ -4126,7 +4135,7 @@ class _MusicQueueState extends State<MusicQueue> {
               tooltip: allSelected
                   ? locals.musicQueueDeselectAll
                   : locals.musicQueueSelectAll,
-              onPressed: ids.isEmpty
+              onPressed: rowsById.isEmpty
                   ? null
                   : () {
                       if (current()) {
@@ -4254,6 +4263,14 @@ class _MusicQueueFindDialog extends StatefulWidget {
   State<_MusicQueueFindDialog> createState() => _MusicQueueFindDialogState();
 }
 
+typedef _QueueFindRow = ({
+  int position,
+  String id,
+  String title,
+  String artist,
+  String searchable,
+});
+
 class _MusicQueueFindDialogState extends State<_MusicQueueFindDialog> {
   final _query = TextEditingController();
 
@@ -4268,24 +4285,31 @@ class _MusicQueueFindDialogState extends State<_MusicQueueFindDialog> {
       MusicPlaybackTitles(builder: _buildDialog);
 
   Widget _buildDialog(BuildContext context, MusicPlaybackLabels labels) {
-    final locals = AppLocalizations.of(context)!;
-    final material = MaterialLocalizations.of(context);
-    final terms = musicSearchTerms(_query.text);
-    final matches =
-        <({int position, String id, String title, String artist})>[];
-    for (final (index, entry) in widget.entries.indexed) {
+    final rows = widget.entries.indexed.map((item) {
+      final (index, entry) = item;
       final (:title, :artist) = _queueDisplayLabels(entry, labels);
-      if (terms.isNotEmpty &&
-          !terms.every(normalizeMusicSearchText('$title $artist').contains)) {
-        continue;
-      }
-      matches.add((
+      return (
         position: index + 1,
         id: playbackQueueId(entry),
         title: title,
         artist: artist,
-      ));
-    }
+        searchable: normalizeMusicSearchText('$title $artist'),
+      );
+    }).toList();
+    // Queue and library changes rebuild the rows. Typing only filters them.
+    return StatefulBuilder(
+        builder: (context, updateQuery) =>
+            _results(context, rows, updateQuery));
+  }
+
+  Widget _results(
+      BuildContext context, List<_QueueFindRow> rows, StateSetter updateQuery) {
+    final locals = AppLocalizations.of(context)!;
+    final material = MaterialLocalizations.of(context);
+    final terms = musicSearchTerms(_query.text);
+    final matches = terms.isEmpty
+        ? rows
+        : rows.where((row) => terms.every(row.searchable.contains)).toList();
 
     return Dialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -4297,12 +4321,12 @@ class _MusicQueueFindDialogState extends State<_MusicQueueFindDialog> {
             padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 8, 0),
             child: Row(children: [
               Expanded(
-                child: TextField(
-                  key: const ValueKey('music-queue-find-query'),
+                child: VoiceSearchField(
+                  fieldKey: const ValueKey('music-queue-find-query'),
                   controller: _query,
                   autofocus: true,
                   textInputAction: TextInputAction.search,
-                  onChanged: (_) => setState(() {}),
+                  onChanged: (_) => updateQuery(() {}),
                   decoration: InputDecoration(
                     labelText: locals.musicQueueFind,
                     suffixIcon: _query.text.isEmpty
@@ -4310,7 +4334,7 @@ class _MusicQueueFindDialogState extends State<_MusicQueueFindDialog> {
                         : IconButton(
                             tooltip: material.clearButtonTooltip,
                             icon: const Icon(Icons.clear),
-                            onPressed: () => setState(_query.clear),
+                            onPressed: () => updateQuery(_query.clear),
                           ),
                   ),
                 ),
@@ -4332,7 +4356,8 @@ class _MusicQueueFindDialogState extends State<_MusicQueueFindDialog> {
                         ScrollViewKeyboardDismissBehavior.onDrag,
                     itemCount: matches.length,
                     itemBuilder: (context, index) {
-                      final (:position, :id, :title, :artist) = matches[index];
+                      final (:position, :id, :title, :artist, searchable: _) =
+                          matches[index];
                       return ListTile(
                         key: ValueKey('music-queue-find-result-$id'),
                         leading: Text(

@@ -18,6 +18,7 @@ import 'package:clipious/player/states/player.dart';
 import 'package:clipious/player/views/components/player_modal_back_handler.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils/models/sharelink.dart';
+import 'package:clipious/utils/views/route_visibility.dart';
 import 'package:clipious/utils/views/tv/components/tv_button.dart';
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
 import 'package:logging/logging.dart';
@@ -26,6 +27,8 @@ import 'package:share_plus/share_plus.dart';
 import 'utils/models/country.dart';
 import 'videos/models/video.dart';
 import 'videos/states/hidden_videos.dart';
+
+export 'utils/media_duration.dart' show prettyDurationCustom;
 
 const phoneMax = 600;
 
@@ -50,6 +53,13 @@ const List<LogicalKeyboardKey> selectKeys = [
 ];
 const List<int> selectPhysicalKeys = [];
 
+final selectKeyShortcuts = Map<ShortcutActivator, Intent>.unmodifiable({
+  for (final key in selectKeys) SingleActivator(key): const ActivateIntent(),
+});
+
+Widget wrapPlayerDialog(Widget child) => PlayerModalBackHandler(
+    child: Shortcuts(shortcuts: selectKeyShortcuts, child: child));
+
 bool isOk(LogicalKeyboardKey key, {PhysicalKeyboardKey? physicalKeyboardKey}) {
   log.fine(
     'Received key event, Logical: ${key.debugName}, Physical ${physicalKeyboardKey?.debugName}',
@@ -58,21 +68,6 @@ bool isOk(LogicalKeyboardKey key, {PhysicalKeyboardKey? physicalKeyboardKey}) {
       selectPhysicalKeys.any(
         (element) => element == physicalKeyboardKey?.usbHidUsage,
       );
-}
-
-String prettyDurationCustom(Duration duration) {
-  var components = <String>[];
-
-  var hours = duration.inHours % 24;
-  if (hours != 0) {
-    components.add('$hours:');
-  }
-  var minutes = duration.inMinutes % 60;
-  components.add('${minutes.toString().padLeft(2, '0')}:');
-
-  var seconds = duration.inSeconds % 60;
-  components.add(seconds.toString().padLeft(2, '0'));
-  return components.join();
 }
 
 NumberFormat compactCurrency = NumberFormat.compactCurrency(
@@ -169,7 +164,9 @@ void showSharingSheet(
           }
 
           Future<void> share({required bool youtube}) async {
-            if (sharing || !currentSession(context)) return;
+            final route = ModalRoute.of(context)!;
+            bool current() => currentSession(context) && isRouteVisible(route);
+            if (sharing || !current()) return;
             final position = timestamp();
             setState(() {
               sharing = true;
@@ -177,10 +174,7 @@ void showSharingSheet(
             });
             try {
               final server = await owner.getCurrentlySelectedServer();
-              if (!currentSession(context) ||
-                  ModalRoute.of(context)?.isCurrent != true) {
-                return;
-              }
+              if (!current()) return;
               final saved = owner.getAccount(server.accountId);
               if (saved?.inUse != true ||
                   saved!.url != server.url ||
@@ -199,17 +193,12 @@ void showSharingSheet(
                                 ?.value ??
                             server.url,
                       ),
-                      position?.inSeconds,
-                    );
-              await SharePlus.instance.share(
-                ShareParams(text: link.toString()),
-              );
-              if (currentSession(context) &&
-                  ModalRoute.of(context)?.isCurrent == true) {
-                Navigator.of(context).pop();
-              }
+                      position?.inSeconds);
+              await SharePlus.instance
+                  .share(ShareParams(text: link.toString()));
+              if (current()) route.navigator!.pop();
             } catch (_) {
-              if (currentSession(context)) {
+              if (current()) {
                 setState(() => failed = true);
               }
             } finally {
@@ -269,12 +258,16 @@ DeviceType getDeviceType() {
 }
 
 Future<bool> isDeviceTv() async {
-  final forceTv = db.getSettings(forceTvUiSettingName);
-  if (forceTv?.value == 'true') return true;
+  if (db.getSettings(forceTvUiSettingName)?.value == 'true') return true;
   if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
-  DeviceInfoPlugin deviceInfo = DeviceInfoPlugin();
-  AndroidDeviceInfo androidInfo = await deviceInfo.androidInfo;
-  return androidInfo.systemFeatures.contains('android.software.leanback');
+  try {
+    final androidInfo = await DeviceInfoPlugin().androidInfo;
+    return androidInfo.systemFeatures.contains('android.software.leanback');
+  } on MissingPluginException {
+    // A headless engine cannot display the startup recovery screen.
+    log.info('Device info unavailable. Using the default mobile layout.');
+    return false;
+  }
 }
 
 int getGridCount(BuildContext context) {
@@ -402,10 +395,8 @@ Future<void> showTvDialog({
 }
 
 Country getCountryFromCode(String code) {
-  return countryCodes.firstWhere(
-    (element) => element.code == code,
-    orElse: () => Country('US', 'United States of America'),
-  );
+  return countryCodes.firstWhere((element) => element.code == code,
+      orElse: () => const Country('US', 'United States of America'));
 }
 
 KeyEventResult onTvSelect(

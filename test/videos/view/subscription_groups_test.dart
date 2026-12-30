@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -16,6 +17,7 @@ import 'package:clipious/podcasts/services/podcast_library_service.dart';
 import 'package:clipious/service.dart';
 import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/models/db/settings.dart';
+import 'package:clipious/settings/models/errors/invidious_service_error.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/subscription_management/models/subscription.dart';
 import 'package:clipious/subscription_management/models/subscription_group.dart';
@@ -29,6 +31,7 @@ import 'package:clipious/videos/views/components/video_feed_browse.dart';
 import 'package:clipious/videos/views/tv/screens/video_grid_view.dart';
 import 'package:file/local.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart' as cache;
 import 'package:flutter_test/flutter_test.dart';
@@ -61,6 +64,7 @@ class _PinnedSubscriptionFeed extends Service {
     int? maxResults,
     int? page,
     bool saveLastSeen = true,
+    bool enrichResults = true,
     Server? serverOverride,
     Future<void> Function(Server)? beforeRequest,
   }) =>
@@ -68,6 +72,7 @@ class _PinnedSubscriptionFeed extends Service {
           maxResults: maxResults,
           page: page,
           saveLastSeen: false,
+          enrichResults: enrichResults,
           serverOverride: serverOverride,
           beforeRequest: beforeRequest);
 
@@ -76,6 +81,8 @@ class _PinnedSubscriptionFeed extends Service {
     String channelId,
     String? continuation, {
     bool saveLastSeen = true,
+    bool enrichResults = true,
+    Future<void> Function()? beforeRequest,
     Server? serverOverride,
     ChannelSortBy sortBy = ChannelSortBy.newest,
   }) async =>
@@ -93,7 +100,13 @@ class _PinnedSubscriptionFeed extends Service {
 class _SubscriptionService extends Service {
   final pages = <int>[];
   List<Video>? fixtureUploads;
+  List<Video> deviceUploads = [];
+  final memberUploads = <String, List<Video>>{};
+  final memberFailures = <String>{};
+  final memberRequests = <String>[];
+  Completer<UserFeed>? delayedPage;
   bool failUploads = false;
+  InvidiousServiceError? accountFailure;
   bool noMatchingUploads = false;
   final subscriptions = [
     Subscription('Shared channel', _sharedId),
@@ -107,14 +120,25 @@ class _SubscriptionService extends Service {
   Future<List<Subscription>> getSubscriptions() async => subscriptions;
 
   @override
+  Future<({List<Subscription> follows, int rawCount})> getAccountFollows({
+    required Server server,
+    required Future<void> Function() beforeRequest,
+    void Function(bool Function(), Duration?)? onCachePolicy,
+  }) async =>
+      (follows: subscriptions, rawCount: subscriptions.length);
+
+  @override
   Future<UserFeed> getUserFeed(
       {int? maxResults,
       int? page,
       bool saveLastSeen = true,
+      bool enrichResults = true,
       Server? serverOverride,
       Future<void> Function(Server)? beforeRequest}) async {
     final requested = page ?? 1;
     pages.add(requested);
+    if (delayedPage case final pending?) return pending.future;
+    if (accountFailure case final error?) throw error;
     if (failUploads) throw StateError('Account feed unavailable');
     if (fixtureUploads case final uploads?) return UserFeed([], uploads);
     return UserFeed([], [
@@ -145,10 +169,18 @@ class _SubscriptionService extends Service {
     String channelId,
     String? continuation, {
     bool saveLastSeen = true,
+    bool enrichResults = true,
+    Future<void> Function()? beforeRequest,
     Server? serverOverride,
     ChannelSortBy sortBy = ChannelSortBy.newest,
-  }) async =>
-      VideosWithContinuation([], null);
+  }) async {
+    memberRequests.add(channelId);
+    if (memberFailures.contains(channelId)) {
+      throw StateError('Member unavailable');
+    }
+    return VideosWithContinuation(
+        memberUploads[channelId] ?? deviceUploads, null);
+  }
 }
 
 void main() {
@@ -286,11 +318,148 @@ void main() {
     await tester.runAsync(() => settings.setRouteRssByMediaType(true));
     await tester.pumpAndSettle();
     expect(find.text('RSS video'), findsOneWidget);
-    expect(fake.pages, [1]);
+    expect(fake.pages, [1, 1, 1]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  Future<void> waitForRefreshRequest(WidgetTester tester) async {
+    for (var i = 0; i < 10 && fake.pages.length < 2; i++) {
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(fake.pages, [1, 1]);
+  }
+
+  testWidgets(
+      'subscription refresh retains cards through an outage and accepts an empty retry',
+      (tester) async {
+    fake.fixtureUploads = const [
+      Video(videoId: 'existing', title: 'Existing upload')
+    ];
+    await pumpSubscriptions(tester);
+    expect(find.text('Existing upload'), findsOneWidget);
+    final response = fake.delayedPage = Completer<UserFeed>();
+    await tester.drag(find.byType(GridView), const Offset(0, 480));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await waitForRefreshRequest(tester);
+    expect(find.text('Existing upload'), findsOneWidget);
+    response.completeError(StateError('Temporarily offline'));
+    await tester.pumpAndSettle();
+    expect(find.text('Existing upload'), findsOneWidget);
+    expect(find.text('No videos'), findsNothing);
+    fake.delayedPage = null;
+    fake.fixtureUploads = [];
+    await tester.tap(find.text('Retry'));
+    await tester.pumpAndSettle();
+    expect(find.text('Existing upload'), findsNothing);
+    expect(find.text('No videos'), findsOneWidget);
+    expect(find.text('Refresh'), findsOneWidget);
+    expect(fake.pages, [1, 1, 1]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+      'a partial subscription refresh keeps accepted cards until the replacement arrives',
+      (tester) async {
+    fake.fixtureUploads = const [
+      Video(videoId: 'existing', title: 'Existing upload')
+    ];
+    await pumpSubscriptions(tester);
+    final response = fake.delayedPage = Completer<UserFeed>();
+    fake.deviceUploads = const [
+      Video(videoId: 'new-local', title: 'New device upload')
+    ];
+    final refresh = tester
+        .widget<RefreshIndicator>(find.byType(RefreshIndicator))
+        .onRefresh();
+    await waitForRefreshRequest(tester);
+    expect(find.text('Existing upload'), findsOneWidget);
+    response.complete(UserFeed(
+        [], const [Video(videoId: 'new-remote', title: 'New account upload')]));
+    await refresh;
+    await tester.pumpAndSettle();
+    expect(find.text('Existing upload'), findsNothing);
+    expect(find.text('New device upload'), findsOneWidget);
+    expect(find.text('New account upload'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('TV grid retains remote focus when a page moves its footer',
+      (tester) async {
+    final previousTv = app_main.isTv;
+    app_main.isTv = true;
+    addTearDown(() => app_main.isTv = previousTv);
+    fake.failUploads = true;
+    final feed = PodcastFeed(
+      id: 'a' * 64,
+      title: 'Local fixture',
+      feedUrl: 'https://publisher.example/rss',
+      episodes: [
+        for (var i = 0; i < 51; i++)
+          PodcastEpisode(
+              id: i.toRadixString(16).padLeft(64, '0'),
+              title: 'Episode $i',
+              mediaUrl: 'https://publisher.example/$i.mp4',
+              mimeType: 'video/mp4'),
+      ],
+    );
+    await tester.runAsync(() => database.saveSetting(SettingsValue(
+        podcastLibrarySettingName,
+        jsonEncode({
+          'version': 1,
+          'feeds': [feed.toJson()]
+        }))));
+    await pumpSubscriptions(tester, televisionGrid: true);
+    final scroll = tester.widget<GridView>(find.byType(GridView)).controller!;
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    final more = find.text('Load more');
+    final focus = Focus.of(tester.element(more));
+    focus.requestFocus();
+    await tester.pump();
+    expect(focus.hasPrimaryFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(more, findsNothing);
+    final retry = find.text('Retry');
+    expect(retry, findsOneWidget);
+    expect(Focus.of(tester.element(retry)), same(focus));
+    expect(focus.hasPrimaryFocus, isTrue);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
   for (final tvLayout in ['phone', 'TV strip', 'TV grid']) {
+    testWidgets(
+        'subscriptions explains denied access and retries page one on $tvLayout',
+        (tester) async {
+      fake.accountFailure = InvidiousServiceError('Denied', statusCode: 403);
+      fake.fixtureUploads = const [
+        Video(videoId: 'recovered01', title: 'Recovered upload'),
+      ];
+      final previousTv = app_main.isTv;
+      app_main.isTv = tvLayout != 'phone';
+      addTearDown(() => app_main.isTv = previousTv);
+      await pumpSubscriptions(tester, televisionGrid: tvLayout == 'TV grid');
+      expect(
+          find.text(
+              'This instance denied access to Subscriptions. Check access in server settings.'),
+          findsOneWidget);
+      fake.accountFailure = null;
+      if (app_main.isTv) {
+        Focus.of(tester.element(find.text('Retry'))).requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      } else {
+        await tester.tap(find.text('Retry'));
+      }
+      await tester.pumpAndSettle();
+      expect(fake.pages, [1, 1]);
+      expect(find.text('Recovered upload'), findsOneWidget);
+      expect(find.text('Retry'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets(
         'RSS video remains available with an unavailable account feed on $tvLayout',
         (tester) async {
@@ -464,6 +633,7 @@ void main() {
     expect(fake.pages, [1]);
     expect(find.text('All'), findsOneWidget);
     expect(find.text('Ungrouped'), findsOneWidget);
+    expect(find.text('Create group'), findsOneWidget);
 
     Finder groupMenu() => find.byTooltip('Manage channel groups');
     Finder chip(String name) =>
@@ -494,8 +664,8 @@ void main() {
       expect(chip(name), findsOneWidget);
     }
 
-    Future<void> loadMore() async {
-      final action = find.text('Load more');
+    Future<void> loadMore([String label = 'Load older videos']) async {
+      final action = find.text(label);
       await tester.ensureVisible(action);
       await tester.tap(action);
       await tester.pumpAndSettle();
@@ -506,17 +676,24 @@ void main() {
     await tester.tap(chip('Learning'));
     await tester.pumpAndSettle();
     expect(find.text('Other upload 1/0'), findsNothing);
+    expect(find.text('Learning · 1 channel'), findsOneWidget);
+    await loadMore('Check for videos in Learning');
     expect(find.text('First shared upload'), findsOneWidget);
-    expect(fake.pages, [1, 2]);
+    expect(fake.pages, [1, 1, 2]);
 
     await tester.tap(chip('Favorites'));
     await tester.pumpAndSettle();
+    expect(find.text('Favorites · 1 channel'), findsOneWidget);
+    expect(find.text('Edit group'), findsOneWidget);
+    await loadMore('Check for videos in Favorites');
     expect(find.text('First shared upload'), findsOneWidget);
-    expect(fake.pages, [1, 2]);
+    await loadMore();
+    expect(find.text('No new videos found.'), findsOneWidget);
+    expect(find.text('Load older videos'), findsOneWidget);
     await loadMore();
     expect(find.text('First shared upload'), findsOneWidget);
     expect(find.text('Later shared upload'), findsOneWidget);
-    expect(fake.pages, [1, 2, 3, 4]);
+    expect(fake.pages, [1, 1, 2, 1, 2, 3, 4]);
 
     await tester.tap(groupMenu());
     await tester.pumpAndSettle();
@@ -533,13 +710,13 @@ void main() {
     expect(subscriptions.single.channelId, _sharedId);
     expect(
         fake.subscriptions.map((sub) => sub.authorId), [_sharedId, _otherId]);
-    expect(fake.pages, [1, 2, 3, 4]);
+    expect(fake.pages, [1, 1, 2, 1, 2, 3, 4, 1]);
 
     await tester.tap(chip('Ungrouped'));
     await tester.pumpAndSettle();
     expect(find.text('Other upload 1/0'), findsOneWidget);
     expect(find.text('First shared upload'), findsNothing);
-    expect(fake.pages, [1, 2, 3, 4]);
+    expect(fake.pages, [1, 1, 2, 1, 2, 3, 4, 1]);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -561,6 +738,15 @@ void main() {
       await tester.tap(group);
       await tester.pumpAndSettle();
       expect(ungroupedVideo, findsNothing);
+      if (televisionGrid) {
+        Focus.of(tester.element(find.text('Check for videos in Learning')))
+            .requestFocus();
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      } else {
+        await tester.tap(find.text('Check for videos in Learning'));
+      }
+      await tester.pumpAndSettle();
       expect(find.text('First shared upload'), findsOneWidget);
 
       await tester.tap(edit);
@@ -598,14 +784,95 @@ void main() {
     expect(fake.pages, [1]);
     await tester.tap(find.widgetWithText(ChoiceChip, 'No uploads'));
     await tester.pumpAndSettle();
-    expect(fake.pages, [1, 2, 3, 4]);
+    expect(fake.pages, [1, 1]);
     expect(find.text('Other upload 1/0'), findsNothing);
-    expect(find.text('Load more'), findsOneWidget);
+    expect(find.text('Check for videos in No uploads'), findsOneWidget);
 
     await tester.tap(find.widgetWithText(ChoiceChip, 'All'));
     await tester.pumpAndSettle();
     expect(find.text('Other upload 1/0'), findsOneWidget);
-    expect(fake.pages, [1, 2, 3, 4]);
+    expect(fake.pages, [1, 1, 1]);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('short account feed exposes older member uploads and exhaustion',
+      (tester) async {
+    fake.fixtureUploads = const [
+      Video(
+          videoId: 'latest-other',
+          title: 'Latest upload',
+          authorId: _otherId,
+          published: 200)
+    ];
+    fake.memberUploads[_otherId] = const [
+      Video(
+          videoId: 'latest-other',
+          title: 'Latest upload',
+          authorId: _otherId,
+          published: 200),
+      Video(
+          videoId: 'older-other',
+          title: 'Older upload',
+          authorId: _otherId,
+          published: 100),
+    ];
+    await tester.runAsync(() => database.saveSubscriptionGroup(
+        SubscriptionGroup(
+            id: 'science', name: 'Science', channelIds: {_otherId})));
+    await pumpSubscriptions(tester);
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Science'));
+    await tester.pumpAndSettle();
+    expect(find.text('Science · 1 channel'), findsOneWidget);
+    expect(find.text('Latest upload'), findsOneWidget);
+    expect(fake.memberRequests.where((id) => id == _otherId), isEmpty);
+    final load = find.text('Load older videos');
+    await tester.ensureVisible(load);
+    await tester.tap(load);
+    await tester.pumpAndSettle();
+    expect(find.text('Latest upload'), findsOneWidget);
+    expect(find.text('Older upload'), findsOneWidget);
+    final caughtUp =
+        find.text('You’re caught up with Science.', skipOffstage: false);
+    await tester.ensureVisible(caughtUp);
+    await tester.pumpAndSettle();
+    expect(caughtUp, findsOneWidget);
+    expect(fake.memberRequests.where((id) => id == _otherId), [_otherId]);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'named group keeps local uploads and retries a denied account feed',
+      (tester) async {
+    fake.accountFailure = InvidiousServiceError('Denied', statusCode: 403);
+    fake.deviceUploads = const [
+      Video(videoId: 'device', title: 'Device upload', authorId: _sharedId),
+    ];
+    fake.fixtureUploads = const [
+      Video(
+          videoId: 'account',
+          title: 'Recovered account upload',
+          authorId: _sharedId),
+    ];
+    await tester.runAsync(() => database.saveSubscriptionGroup(
+        SubscriptionGroup(
+            id: 'local', name: 'Local', channelIds: {_sharedId})));
+    await pumpSubscriptions(tester);
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Local'));
+    await tester.pumpAndSettle();
+    expect(find.text('Device upload'), findsOneWidget);
+    expect(find.text('Couldn’t load the subscription account feed.'),
+        findsOneWidget);
+    final memberRequests = List<String>.of(fake.memberRequests);
+    fake.accountFailure = null;
+    final retry = find.text('Retry');
+    await tester.ensureVisible(retry);
+    await tester.tap(retry);
+    await tester.pumpAndSettle();
+    expect(find.text('Device upload'), findsOneWidget);
+    expect(find.text('Recovered account upload'), findsOneWidget);
+    expect(find.text('Retry'), findsNothing);
+    expect(fake.pages, [1, 1, 1]);
+    expect(fake.memberRequests, memberRequests);
     await tester.pumpWidget(const SizedBox());
   });
 }

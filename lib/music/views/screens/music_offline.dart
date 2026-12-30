@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -174,8 +173,18 @@ class _VerifiedDownloads extends StatefulWidget {
   State<_VerifiedDownloads> createState() => _VerifiedDownloadsState();
 }
 
+class _DownloadRow {
+  _DownloadRow(this.file);
+
+  final MusicFileProbe file;
+  DownloadedVideo get download => file.download;
+  late final id = musicDownloadFileFingerprint(download, file.identity)!;
+  late final entry = OnDeviceMusicEntry.download(download, file.identity,
+      sizeBytes: file.byteLength);
+}
+
 class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
-  late Future<List<MusicFileProbe>> _files;
+  late Future<List<_DownloadRow>> _files;
   final _selection = MusicSongSelection<String>();
   bool _openingSelection = false;
 
@@ -188,18 +197,23 @@ class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
   @override
   void didUpdateWidget(_VerifiedDownloads oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!listEquals(widget.downloads, oldWidget.downloads)) {
+    if (!sameDownloadRecords(widget.downloads, oldWidget.downloads)) {
       _files = _probe(widget.downloads);
     }
   }
 
-  Future<List<MusicFileProbe>> _probe(List<DownloadedVideo> downloads) =>
-      widget.manager.storage.probeMusicFiles(widget.profileId, downloads);
+  Future<List<_DownloadRow>> _probe(List<DownloadedVideo> downloads) async {
+    final files = await widget.manager.storage
+        .probeMusicFiles(widget.profileId, downloads);
+    return files.map(_DownloadRow.new).toList();
+  }
 
-  String _fileId(MusicFileProbe file) =>
-      musicDownloadFileFingerprint(file.download, file.identity)!;
+  bool Function(_DownloadRow) _presentIn(DownloadManagerCubit manager) {
+    final present = manager.state.videos.toSet();
+    return (row) => present.contains(row.download);
+  }
 
-  bool Function() _captureOwner() {
+  bool Function() _captureOwner({bool Function()? submittedAfterPop}) {
     final app = context.read<AppCubit>();
     final state = app.state;
     final manager = widget.manager;
@@ -207,10 +221,10 @@ class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
     final profileId = widget.profileId;
     return () {
       final current = app.state;
-      return mounted &&
+      return (submittedAfterPop?.call() == true ||
+              mounted && identical(widget.manager, manager)) &&
           !app.isClosed &&
           !manager.isClosed &&
-          identical(widget.manager, manager) &&
           identical(db, database) &&
           database.profileId == profileId &&
           current.profileId == profileId &&
@@ -221,74 +235,76 @@ class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
     };
   }
 
-  Future<void> _open(MusicFileProbe selected,
-      {List<MusicFileProbe>? selection,
+  Future<void> _open(_DownloadRow selected,
+      {List<_DownloadRow>? selection,
       bool Function()? selectionCurrent}) async {
     if (_openingSelection) return;
-    final ownerCurrent = _captureOwner();
     final player = context.read<PlayerCubit?>();
     final manager = widget.manager;
     final route = ModalRoute.of(context);
+    bool submittedAfterPop() =>
+        selection == null &&
+        selectionCurrent != null &&
+        route?.isActive == false &&
+        player != null &&
+        !player.isClosed &&
+        player.ownsAudioDecoder;
+    final ownerCurrent = _captureOwner(submittedAfterPop: submittedAfterPop);
     final messenger = ScaffoldMessenger.maybeOf(context);
     final locals = AppLocalizations.of(context)!;
     var openingTvPlayer = false;
     bool current() =>
         ownerCurrent() &&
         (selectionCurrent?.call() ?? true) &&
-        (openingTvPlayer
-            ? route?.isActive != false
-            : route?.isCurrent != false);
+        (submittedAfterPop() ||
+            (openingTvPlayer
+                ? route?.isActive != false
+                : route?.isCurrent != false));
 
     if (player == null || player.isClosed || !current()) return;
     if (selection != null) setState(() => _openingSelection = true);
     try {
       final downloads = manager.state.videos;
       final checked = await _probe(downloads);
-      if (!mounted || !current() || player.isClosed) return;
+      if (!current() || player.isClosed) return;
 
-      final present = manager.state.videos.toSet();
-      final ready = [
-        for (final file in checked)
-          if (present.contains(file.download)) file,
-      ];
-      if (listEquals(downloads, manager.state.videos)) {
+      final ready = checked.where(_presentIn(manager)).toList();
+      if (mounted && sameDownloadRecords(downloads, manager.state.videos)) {
         setState(() {
           _files = Future.value(ready);
         });
       }
-      final byId = {for (final file in ready) _fileId(file): file};
-      final queue = selection == null
-          ? ready
-          : [
-              for (final file in selection)
-                if (byId[_fileId(file)] case final verified?) verified,
-            ];
-      if (selection != null && queue.length != selection.length) {
-        throw StateError('A selected download has changed.');
+      var queue = ready;
+      if (selection != null) {
+        final byId = {for (final file in ready) file.id: file};
+        queue = [
+          for (final file in selection)
+            byId[file.id] ??
+                (throw StateError('A selected download has changed.')),
+        ];
       }
-      final index =
-          queue.indexWhere((file) => _fileId(file) == _fileId(selected));
+      final index = queue.indexWhere((file) =>
+          file.download.videoId == selected.download.videoId &&
+          file.id == selected.id);
       if (index < 0) throw StateError('Selected download is unavailable');
-      openingTvPlayer = isTv;
-      await MusicScreen.playOnDeviceTracks(
-        context,
-        [
-          for (final file in queue)
-            OnDeviceMusicEntry.download(
-              file.download,
-              file.identity,
-              sizeBytes: file.byteLength,
-            ),
-        ],
-        startIndex: index,
-        queueTitle: locals.downloads,
-        isCurrent: () =>
-            current() &&
-            (selection == null
-                ? manager.state.videos.contains(selected.download)
-                : queue.every(
-                    (file) => manager.state.videos.contains(file.download))),
-      );
+      final tracks = [for (final file in queue) file.entry];
+      bool available() =>
+          current() &&
+          (selection == null
+              ? manager.state.videos.contains(selected.download)
+              : queue.every(_presentIn(manager)));
+      if (submittedAfterPop()) {
+        await player.playOnDeviceMusic(tracks,
+            startIndex: index,
+            queueTitle: locals.downloads,
+            isCurrent: available);
+      } else if (mounted) {
+        openingTvPlayer = isTv;
+        await MusicScreen.playOnDeviceTracks(context, tracks,
+            startIndex: index,
+            queueTitle: locals.downloads,
+            isCurrent: available);
+      }
     } catch (_) {
       if (selectionCurrent != null) rethrow;
       if (current() && messenger?.mounted == true) {
@@ -296,35 +312,27 @@ class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
             .showSnackBar(SnackBar(content: Text(locals.musicPlaybackError)));
       }
     } finally {
-      if (selection != null && mounted)
+      if (selection != null && mounted) {
         setState(() => _openingSelection = false);
+      }
     }
   }
 
-  Widget _selectionBar(List<MusicFileProbe> files, AppLocalizations locals) {
+  Widget _selectionBar(List<_DownloadRow> files) {
     final ownerCurrent = _captureOwner();
-    final selected = _selection.selectedRows(files, _fileId);
-    final byId = {for (final file in selected) _fileId(file): file};
+    final selected = _selection.selectedRows(files, (file) => file.id);
+    final byId = {for (final file in selected) file.id: file};
     final manager = widget.manager;
-    final ids = files.map(_fileId);
+    final ids = files.map((file) => file.id);
     bool current() =>
         ownerCurrent() &&
         _selection.active &&
-        selected.every((file) =>
-            _selection.contains(_fileId(file)) &&
-            manager.state.videos.contains(file.download));
+        selected.every((file) => _selection.contains(file.id)) &&
+        selected.every(_presentIn(manager));
     void close() => setState(_selection.clear);
 
-    List<OnDeviceMusicEntry>? resolveOnDevice() => current()
-        ? [
-            for (final file in selected)
-              OnDeviceMusicEntry.download(
-                file.download,
-                file.identity,
-                sizeBytes: file.byteLength,
-              ),
-          ]
-        : null;
+    List<OnDeviceMusicEntry>? resolveOnDevice() =>
+        current() ? [for (final file in selected) file.entry] : null;
 
     Future<void> remove() async {
       final removed = await confirmMusicDownloadRemoval(
@@ -335,14 +343,13 @@ class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
         revalidate: (downloads) async {
           final checked = await _probe(downloads);
           return checked.length == downloads.length &&
-              checked.every((file) => byId.containsKey(_fileId(file)));
+              checked.every((file) => byId.containsKey(file.id));
         },
       );
       if (removed != null &&
           removed > 0 &&
           ownerCurrent() &&
-          !selected
-              .any((file) => manager.state.videos.contains(file.download))) {
+          !selected.any(_presentIn(manager))) {
         close();
       }
     }
@@ -350,8 +357,7 @@ class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
     return MusicSongSelectionBar(
       selected: [
         for (final file in selected)
-          musicDownloadSelectionEntry(file.download,
-              fingerprint: _fileId(file)),
+          musicDownloadSelectionEntry(file.download, fingerprint: file.id),
       ],
       allSelected: _selection.allSelected(ids),
       onToggleAll: files.isEmpty
@@ -384,11 +390,13 @@ class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
           if (snapshot.connectionState != ConnectionState.done) {
             return const Center(child: CircularProgressIndicator());
           }
-          final files = snapshot.data ?? const <MusicFileProbe>[];
-          _selection.retain(files.map(_fileId));
+          final files = snapshot.data ?? const <_DownloadRow>[];
+          if (_selection.active) {
+            _selection.retain(files.map((file) => file.id));
+          }
           return Column(
             children: [
-              if (_selection.active) _selectionBar(files, locals),
+              if (_selection.active) _selectionBar(files),
               Expanded(
                 child: files.isEmpty
                     ? Center(child: Text(locals.musicEmptyCollection))
@@ -396,7 +404,7 @@ class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
                         itemCount: files.length,
                         itemBuilder: (context, index) {
                           final file = files[index];
-                          final id = _fileId(file);
+                          final id = file.id;
                           final song = file.download.musicMetadata!;
                           final occurrence = MusicSelectionOccurrence(
                               source: 'offline-downloads',
@@ -417,11 +425,7 @@ class _VerifiedDownloadsState extends State<_VerifiedDownloads> {
                               isCurrent: _captureOwner());
                           void openSongMenu() {
                             final ownerCurrent = _captureOwner();
-                            showOnDeviceSongMenu(
-                                context,
-                                OnDeviceMusicEntry.download(
-                                    file.download, file.identity,
-                                    sizeBytes: file.byteLength),
+                            showOnDeviceSongMenu(context, file.entry,
                                 library: LocalMusicLibrary.instance,
                                 isCurrent: () =>
                                     ownerCurrent() &&

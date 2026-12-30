@@ -7,6 +7,7 @@ import 'dart:math';
 import 'package:clipious/downloads/models/download_formats.dart';
 import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
+import 'package:clipious/music/models/music_artist.dart';
 import 'package:clipious/music/models/music_listening_event.dart';
 import 'package:clipious/offline_subscriptions/models/offline_subscription.dart';
 import 'package:clipious/search/models/db/search_history_item.dart';
@@ -22,7 +23,6 @@ import 'package:clipious/videos/models/db/history_video_cache.dart';
 import 'package:clipious/videos/models/db/progress.dart';
 import 'package:clipious/videos/models/music_metadata.dart';
 import 'package:clipious/videos/models/video_chapter.dart';
-import 'package:logging/logging.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sembast/sembast_memory.dart';
@@ -32,7 +32,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart' as sqflite_ffi;
 import 'package:sqlite3/open.dart' as sqlite3_open;
 import 'package:uuid/uuid.dart';
 
-import '../settings/states/settings.dart';
+import '../playback_sync/playback_sync.dart';
 import '../music/models/deleted_music_playlist.dart';
 import '../music/models/music_layout.dart';
 import '../music/services/music_playlist_covers.dart';
@@ -66,7 +66,6 @@ class SembastSqfDb extends IDbClient {
   static const _playlistOnlyField = 'playlistOnly';
   static const _authoredMusicLyrics = 'authoredMusicLyrics';
 
-  final log = Logger('SembastSqfLDB');
   final Database _database;
   sqflite.Database? _workerConnection;
   final String? _fixedProfileId;
@@ -97,6 +96,8 @@ class SembastSqfDb extends IDbClient {
   StoreRef<String, Map<String, Object?>> get searchHistoryStore =>
       stringMapStoreFactory.store(_storeName('searchHistory'));
   final appLogsStore = stringMapStoreFactory.store('appLogs');
+  // All profile views of one database share its log store and cleanup.
+  static final _logCleanup = Expando<Timer>();
   StoreRef<String, Map<String, Object?>> get serversStore =>
       stringMapStoreFactory.store(_storeName('serviers'));
   StoreRef<String, Map<String, Object?>> get _companionDecisions =>
@@ -214,7 +215,10 @@ class SembastSqfDb extends IDbClient {
           if (stored is! String) continue;
           final List<Playlist> raw;
           try {
-            raw = _decodeLocalPlaylists(stored);
+            final rows =
+                (jsonDecode(stored) as List).cast<Map<String, dynamic>>();
+            if (rows.every(storedPlaylistEntriesHaveIds)) continue;
+            raw = rows.map(decodeStoredLocalPlaylist).toList();
           } on FormatException {
             continue;
           } on TypeError {
@@ -384,10 +388,17 @@ class SembastSqfDb extends IDbClient {
         ]) {
           await stringMapStoreFactory.store('$name:$id').delete(txn);
         }
+        final playbackSync = PlaybackSync.storeFor(id);
+        final removePlaybackSecrets =
+            await playbackSync.record('profile').exists(txn);
+        await playbackSync.delete(txn);
         await _profilesStore.record(id).delete(txn);
         // Native validates the whole profile edit before changing any reader.
-        // A refusal rolls the database transaction back with all grants intact.
+        // Preserve pairing credentials if the native reader refuses the edit.
         await setNativeMediaCompanionAccounts(revocations);
+        if (removePlaybackSecrets) {
+          await PlaybackSync.removeSecrets(id);
+        }
       });
 
   // The sqlite3 package looks for the unversioned libsqlite3.so, which only
@@ -485,16 +496,8 @@ class SembastSqfDb extends IDbClient {
   }
 
   @override
-  Future<void> addToSearchHistory(SearchHistoryItem searchHistoryItem) async {
-    if (_fixedProfileId == null) {
-      return forProfile(profileId).addToSearchHistory(searchHistoryItem);
-    }
-    searchHistoryItem.time = DateTime.now().millisecondsSinceEpoch;
-    await _writeProfile((owner, txn) => owner.searchHistoryStore
-        .record(searchHistoryItem.search)
-        .put(txn, searchHistoryItem.toJson()));
-    await clearExcessSearchHistory();
-  }
+  Future<void> addToSearchHistory(SearchHistoryItem item) =>
+      _updateSearchHistory(item);
 
   @override
   Future<void> deleteFromSearchHistory(String search) async {
@@ -503,36 +506,46 @@ class SembastSqfDb extends IDbClient {
   }
 
   @override
-  Future<void> cleanOldLogs() async {
-    final count = appLogsStore.countSync(db);
-    final excess = count - maxLogs;
-    if (excess <= 0) return;
-    await appLogsStore.delete(db,
-        finder: Finder(sortOrders: [SortOrder("time")], limit: excess));
-    log.fine("clearing $excess logs out of $count");
-  }
+  Future<void> cleanOldLogs() => _database.transaction((txn) async {
+        final excess = appLogsStore.countSync(txn) - maxLogs;
+        if (excess > 0) {
+          await appLogsStore.delete(txn,
+              finder: Finder(sortOrders: [SortOrder('time')], limit: excess));
+        }
+      });
 
   @override
-  Future<void> clearExcessSearchHistory() async {
-    if (_fixedProfileId == null) {
-      return forProfile(profileId).clearExcessSearchHistory();
-    }
-    final limit = int.parse(getSettings(searchHistoryLimitSettingName)?.value ??
-        searchHistoryDefaultLength);
+  Future<void> clearExcessSearchHistory() => _updateSearchHistory();
 
-    log.fine('History limit ? $limit');
-
-    var count = searchHistoryStore.countSync(db);
-    log.fine('search history clear $count/$limit');
-    if (count > limit) {
-      await _writeProfile((owner, txn) => owner.searchHistoryStore.delete(txn,
-          finder: Finder(
-              sortOrders: [SortOrder("time")],
-              offset: 0,
-              limit: count - limit)));
-      log.fine('clearing ${count - limit} history itens');
-    }
-  }
+  // Measure and prune the same snapshot, even when submissions overlap.
+  Future<void> _updateSearchHistory([SearchHistoryItem? item]) =>
+      _writeProfile((owner, txn) async {
+        final setting = await owner.settingsStore
+            .record(searchHistoryLimitSettingName)
+            .get(txn);
+        final limit = parseSearchHistoryLimit(setting?['value'] as String?);
+        // Leave existing searches intact and don't record new ones while
+        // the retention preference is unreadable.
+        if (limit == null) return;
+        final history = owner.searchHistoryStore;
+        if (limit <= 0) {
+          await history.delete(txn);
+          return;
+        }
+        final rows = owner._recentSearches(txn);
+        if (item != null) {
+          // Equal millisecond timestamps would otherwise sort by query text.
+          item.time = max(DateTime.now().millisecondsSinceEpoch,
+              (rows.firstOrNull?.time ?? 0) + 1);
+          await history.record(item.search).put(txn, item.toJson());
+        }
+        final expired = rows
+            .map((row) => row.search)
+            .where((key) => key != item?.search)
+            .skip(item == null ? limit : limit - 1)
+            .toList();
+        if (expired.isNotEmpty) await history.records(expired).delete(txn);
+      });
 
   @override
   Future<void> clearSearchHistory() async {
@@ -542,6 +555,8 @@ class SembastSqfDb extends IDbClient {
   @override
   close() async {
     if (_fixedProfileId != null) return;
+    _logCleanup[_database]?.cancel();
+    _logCleanup[_database] = null;
     for (final pending in _pendingHistory.toList()) {
       pending.cancel();
     }
@@ -571,11 +586,32 @@ class SembastSqfDb extends IDbClient {
   }
 
   @override
-  deleteServerById(Server server) async {
+  Future<void> deleteServerById(Server server) =>
+      _deleteServer(server, keepSelectedAccount: false);
+
+  @override
+  Future<void> deleteServer(Server server) =>
+      _deleteServer(server, keepSelectedAccount: true);
+
+  Future<void> _deleteServer(Server server,
+      {required bool keepSelectedAccount}) async {
     _checkServerOwner(server);
     await _writeProfile((owner, txn) async {
       final record = owner.serversStore.record(server.accountId);
       final row = await record.get(txn);
+      if (keepSelectedAccount) {
+        if (row == null) return;
+        final survivors = owner
+            ._savedServers(txn)
+            .where((saved) => saved.accountId != server.accountId)
+            .toList();
+        if (survivors.isEmpty) return;
+        if (!survivors.any((saved) => saved.inUse)) {
+          await owner.serversStore
+              .record(survivors.first.accountId)
+              .update(txn, {'inUse': true});
+        }
+      }
       final account = _mediaAccount(row);
       if (account != null) await _revokeMediaCompanions(account);
       await record.delete(txn);
@@ -716,21 +752,33 @@ class SembastSqfDb extends IDbClient {
 
   @override
   List<SettingsValue> getAllSettings() {
-    final personal = settingsStore
-        .findSync(db)
-        .map((e) => SettingsValue.fromJson(e.value))
-        // Watch notes have a direct lookup and are private library data.
-        .where((setting) =>
-            !_deviceSettings.contains(setting.name) &&
-            setting.name != musicDiscoverCacheSettingName &&
-            !setting.name.startsWith(watchNotesSettingPrefix));
-    final device = _globalSettingsStore
-        .findSync(db)
-        .map((e) => SettingsValue.fromJson(e.value))
-        .where((setting) =>
-            _deviceSettings.contains(setting.name) &&
-            setting.name != musicPublicDiscoverCacheSettingName);
-    return [...personal, ...device];
+    final personal = <SettingsValue>[];
+    final device = <SettingsValue>[];
+    void collect(StoreRef<String, Map<String, Object?>> store,
+        {required bool readPersonal, required bool readDevice}) {
+      for (final row in store.findSync(db)) {
+        // Legacy rows can have a key different from their stored setting name.
+        final name = row.value['name'] as String;
+        final value = row.value['value'] as String;
+        if (_deviceSettings.contains(name)) {
+          if (readDevice && name != musicPublicDiscoverCacheSettingName) {
+            device.add(SettingsValue(name, value));
+          }
+        } else if (readPersonal &&
+            name != musicDiscoverCacheSettingName &&
+            name != videoForYouCacheSettingName &&
+            !name.startsWith(watchNotesSettingPrefix)) {
+          personal.add(SettingsValue(name, value));
+        }
+      }
+    }
+
+    final shared = profileId == PersonProfile.defaultId;
+    collect(settingsStore, readPersonal: true, readDevice: shared);
+    if (!shared) {
+      collect(_globalSettingsStore, readPersonal: false, readDevice: true);
+    }
+    return personal..addAll(device);
   }
 
   StoreRef<String, Map<String, Object?>> _settingsFor(String name) =>
@@ -742,12 +790,13 @@ class SembastSqfDb extends IDbClient {
     }
   }
 
-  List<Server> _savedServers() {
+  List<Server> _savedServers([DatabaseClient? client]) {
+    final reader = client ?? db;
     return serversStore
-        .findSync(db)
+        .findSync(reader)
         .map((record) => Server.fromJson(record.value))
         .where((server) => server.profileId == profileId)
-        .map((server) => _withInstanceDecision(server, db))
+        .map((server) => _withInstanceDecision(server, reader))
         .toList();
   }
 
@@ -773,6 +822,10 @@ class SembastSqfDb extends IDbClient {
   }
 
   @override
+  Stream<void> downloadChanges(String videoId) =>
+      downloadedVideosStore.record(videoId).onSnapshot(db).map((_) {});
+
+  @override
   HistoryVideoCache? getHistoryVideoByVideoId(String videoId) {
     final entries = [
       if (historyVideoCacheStore.record(videoId).getSync(db) case final row?)
@@ -793,15 +846,16 @@ class SembastSqfDb extends IDbClient {
     }
   }
 
+  List<SearchHistoryItem> _recentSearches(DatabaseClient client) =>
+      searchHistoryStore
+          .findSync(client)
+          .map((row) => SearchHistoryItem.fromJson(row.value))
+          .toList()
+        ..sort((a, b) => b.time.compareTo(a.time));
+
   @override
-  List<String> getSearchHistory() {
-    var list = searchHistoryStore
-        .findSync(db)
-        .map((e) => SearchHistoryItem.fromJson(e.value))
-        .toList();
-    list.sort((a, b) => b.time.compareTo(a.time));
-    return list.map((e) => e.search).toList();
-  }
+  List<String> getSearchHistory() =>
+      _recentSearches(db).map((row) => row.search).toList();
 
   @override
   Server? getServer(String key) {
@@ -829,15 +883,6 @@ class SembastSqfDb extends IDbClient {
   Future<Server> getCurrentlySelectedServer() => _fixedProfileId == null
       ? forProfile(profileId).getCurrentlySelectedServer()
       : super.getCurrentlySelectedServer();
-
-  @override
-  Future<void> deleteServer(Server server) async {
-    if (_fixedProfileId == null) {
-      return forProfile(profileId).deleteServer(server);
-    }
-    _checkServerOwner(server);
-    await super.deleteServer(server);
-  }
 
   @override
   SettingsValue? getSettings(String name) {
@@ -909,13 +954,16 @@ class SembastSqfDb extends IDbClient {
     if (origin != PlaybackHistoryOrigin.music) {
       return _historyByDate([playbackHistoryStore(origin)]);
     }
-    final ids = <String>{};
-    return [
-      for (final event in getMusicListeningEvents())
-        if (event.source != MusicListeningSource.device &&
-            ids.add(event.trackId))
-          event.entry,
-    ];
+    final recent = <String, HistoryVideoCache>{};
+    for (final event in getMusicListeningEvents()) {
+      if (event.source == MusicListeningSource.device) continue;
+      final newest = recent.putIfAbsent(event.trackId, () => event.entry);
+      if (musicUploaderChannelId(newest.authorId, null) == null) {
+        final uploader = musicUploaderChannelId(event.entry.authorId, null);
+        if (uploader != null) newest.authorId = uploader;
+      }
+    }
+    return recent.values.toList();
   }
 
   List<HistoryVideoCache> _historyByDate(
@@ -987,7 +1035,7 @@ class SembastSqfDb extends IDbClient {
             : (elapsed, current) async {
                 final stored = await owner._writeProfile((owner, txn) =>
                     writeListeningTime(owner, txn, elapsed, current));
-                if (stored) playbackHistoryRevision.value++;
+                if (stored) playbackHistoryRevision.listeningTimeChanged();
               },
         onFinish: _pendingHistory.remove);
     _pendingHistory.add(pending);
@@ -1017,6 +1065,7 @@ class SembastSqfDb extends IDbClient {
     if (paused) {
       profile._cancelPendingHistory(origin: PlaybackHistoryOrigin.music);
     }
+    musicHistoryPrivacyRevision.value++;
     playbackHistoryRevision.value++;
   }
 
@@ -1062,6 +1111,22 @@ class SembastSqfDb extends IDbClient {
           await record.update(txn, {'elapsedMicroseconds': microseconds});
           return true;
         });
+  }
+
+  @override
+  List<MusicListeningEvent> recentCatalogListens(int limit) {
+    if (limit <= 0) return const [];
+    final finder = Finder(
+        filter: Filter.and([
+          Filter.equals('source', MusicListeningSource.catalog.name),
+          Filter.notEquals('isLegacy', true),
+        ]),
+        sortOrders: [SortOrder('playedAt', false), SortOrder(Field.key, false)],
+        limit: limit);
+    return [
+      for (final row in _musicListeningStore.findSync(db, finder: finder))
+        MusicListeningEvent.fromJson(row.value)
+    ];
   }
 
   @override
@@ -1260,6 +1325,7 @@ class SembastSqfDb extends IDbClient {
     _cancelPendingHistory(origin: origin);
     return _writeProfile((owner, txn) async {
       await owner.playbackHistoryStore(origin).delete(txn);
+      await owner.settingsStore.record(videoForYouCacheSettingName).delete(txn);
       await owner._clearWatchCommentPages(txn);
     });
   }
@@ -1280,6 +1346,7 @@ class SembastSqfDb extends IDbClient {
       await _musicListeningStore.delete(txn,
           finder: Finder(filter: Filter.equals('trackId', videoId)));
       await progressStore.record(videoId).delete(txn);
+      await PlaybackSync.forDatabase(this)?.resetWatch(txn, videoId: videoId);
       await stringMapStoreFactory
           .store('watchState:$profileId')
           .record(videoId)
@@ -1306,12 +1373,14 @@ class SembastSqfDb extends IDbClient {
     Future<void> remove(Transaction txn) async {
       await ensureProfileExists(txn);
       await historyVideoCacheStore.delete(txn);
+      await settingsStore.record(videoForYouCacheSettingName).delete(txn);
       await _clearWatchCommentPages(txn);
       for (final origin in PlaybackHistoryOrigin.values) {
         await playbackHistoryStore(origin).delete(txn);
       }
       await _musicListeningStore.delete(txn);
       await progressStore.delete(txn);
+      await PlaybackSync.forDatabase(this)?.resetWatch(txn);
       for (final name in ['watchState', 'watchMembership', 'watchOutbox']) {
         await stringMapStoreFactory.store('$name:$profileId').delete(txn);
       }
@@ -1354,7 +1423,12 @@ class SembastSqfDb extends IDbClient {
   ];
   static const _fullBackupDeviceSettings = {musicLibraryGridViewSettingName};
   static const _nonportableProfileSettings = {
+    appUpdateChecksSettingName,
+    appUpdateStatusSettingName,
     musicDiscoverCacheSettingName,
+    videoForYouCacheSettingName,
+    preloadPausedMusicSettingName,
+    preloadPausedVideoSettingName,
     playbackSessionSetting,
     suspendedMusicSessionSetting,
     'podcast-downloads-v1',
@@ -1572,7 +1646,7 @@ class SembastSqfDb extends IDbClient {
       throw const FormatException('Invalid full backup setting.');
     }
     final setting = SettingsValue(name, stored);
-    // These preferences are read with strict numeric parsers by startup UI.
+    // Keep full backup imports within the same numeric bounds as preferences.
     const numericPreferences = {
       playerRepeat,
       searchHistoryLimitSettingName,
@@ -1930,10 +2004,15 @@ class SembastSqfDb extends IDbClient {
             _decodeLocalPlaylists(jsonEncode(backup.sections['playlists']));
         for (final playlist in incoming) {
           final existing = lists[playlist.playlistId];
-          lists[playlist.playlistId] = existing == null
+          final merged = existing == null
               ? playlist
               : mergeLocalPlaylistEntries(existing, playlist,
                   backup.unidentifiedPlaylistEntries(playlist.playlistId));
+          if (merged.videos.length > UserBackup.maxLocalPlaylistVideos) {
+            throw const FormatException(
+                'Merging would put more than 10,000 videos in a local playlist.');
+          }
+          lists[playlist.playlistId] = merged;
         }
         await playlistRecord.put(
             txn, _encodedLocalPlaylists(lists.values).toJson());
@@ -2006,9 +2085,14 @@ class SembastSqfDb extends IDbClient {
 
   @override
   Future<void> insertLogs(AppLog log) async {
-    log.uuid = const Uuid().v4();
-    await appLogsStore.add(db, log.toJson());
-    super.insertLogs(log);
+    log.uuid = await appLogsStore.add(db, log.toJson());
+    if (_logCleanup[_database] == null &&
+        appLogsStore.countSync(_database) > maxLogs) {
+      _logCleanup[_database] = Timer(const Duration(seconds: 5), () {
+        _logCleanup[_database] = null;
+        unawaited(cleanOldLogs());
+      });
+    }
   }
 
   @override
@@ -2060,6 +2144,40 @@ class SembastSqfDb extends IDbClient {
   Future<void> upsertDeArrowCache(DeArrowCache cache) async {
     await deArrowCacheStore.record(cache.videoId).put(db, cache.toJson());
   }
+
+  @override
+  Future<DownloadedVideo?> bindQueuedDownloadAccount(
+          DownloadedVideo job, String accountId) =>
+      _writeProfile((owner, txn) async {
+        final record = owner.downloadedVideosStore.record(job.videoId);
+        final saved = await record.get(txn);
+        if (saved == null || job.profileId != owner.profileId) return null;
+        final current = owner._readDownload(job.videoId, saved);
+        if (current.accountId != null ||
+            current.notificationTicket != job.notificationTicket ||
+            current.downloadComplete ||
+            current.downloadFailed ||
+            current.authenticationRequired) {
+          return null;
+        }
+        await record.update(txn, {'accountId': accountId});
+        return current.copyWith(accountId: accountId);
+      });
+
+  @override
+  Future<void> markDownloadFileMissing(DownloadedVideo expected) =>
+      _writeProfile((owner, txn) async {
+        if (expected.profileId != owner.profileId) return;
+        final record = owner.downloadedVideosStore.record(expected.videoId);
+        final row = await record.get(txn);
+        if (row == null ||
+            expected.reconcileSavedChapters(
+                    owner._readDownload(expected.videoId, row)) ==
+                null) {
+          return;
+        }
+        await record.update(txn, expected.missingFileUpdate);
+      });
 
   @override
   Future<void> upsertDownload(DownloadedVideo vid) async {

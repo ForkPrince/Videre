@@ -3,10 +3,14 @@ import 'dart:io';
 
 import 'package:auto_route/auto_route.dart';
 import 'package:clipious/app/states/app.dart';
+import 'package:clipious/comments/models/comment.dart';
+import 'package:clipious/comments/views/components/comment.dart';
+import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 import 'package:clipious/main.dart' as app_globals;
+import 'package:clipious/music/models/music_alternate_upload.dart';
 import 'package:clipious/music/models/music_layout.dart';
 import 'package:clipious/music/views/screens/music.dart';
 import 'package:clipious/network/content_link.dart';
@@ -58,11 +62,31 @@ class _LinkPlayer implements PlayerCubit {
   @override
   final PlayerState state;
   Duration? sought;
+  List<Video>? started;
+  Duration? startPosition;
 
   _LinkPlayer(this.state);
 
   @override
+  Stream<PlayerState> get stream => const Stream.empty();
+
+  @override
   void seek(Duration duration) => sought = duration;
+
+  @override
+  Future<void> playVideo(List<Video> videos,
+      {bool? audio,
+      Duration? startAt,
+      bool? playing,
+      int? startIndex,
+      String? queueTitle,
+      PlaylistReference? recommendationSource,
+      bool fromMusic = false,
+      bool songTap = false,
+      bool collectionDetail = false}) async {
+    started = videos;
+    startPosition = startAt;
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => throw UnimplementedError();
@@ -256,6 +280,24 @@ void main() {
           ContentLink.parseAddress('https://youtu.be/dQw4w9WgXcQ$query')!
               .startAt,
           expected);
+    }
+  });
+
+  test('incoming video links keep a fragment timestamp alongside other fields',
+      () async {
+    const id = 'urlfixture1';
+    for (final (suffix, expected) in [
+      ('?si=tag#t=1m15s&ref=share', const Duration(seconds: 75)),
+      ('#ref=share&t=0', Duration.zero),
+      ('?start=12#ref=share&t=75', const Duration(seconds: 12)),
+      ('#ref=share%26t%3D75', null),
+      ('#ref=share&t=bad', null),
+    ]) {
+      final address = 'https://youtu.be/$id$suffix';
+      await app.openAppLink(address, true);
+      final args = appRouter.current.argsAs<TvVideoRouteArgs>();
+      expect(args.videoId, id);
+      expect(args.startAt, expected, reason: suffix);
     }
   });
 
@@ -788,6 +830,8 @@ void main() {
           appRouter.current.argsAs<TvVideoRouteArgs>().videoId, 'dQw4w9WgXcQ');
       expect(appRouter.current.argsAs<TvVideoRouteArgs>().startAt,
           ContentLink.parseAddress(link)!.startAt);
+      expect(appRouter.current.argsAs<TvVideoRouteArgs>().selection?.isShort,
+          link.contains('/shorts/') ? isTrue : isNull);
     });
   }
 
@@ -1632,6 +1676,44 @@ void main() {
     expect(appRouter.stack.map((page) => page.name), [TvHomeRoute.name]);
   });
 
+  testWidgets('chapter timestamps in prose seek the entire displayed clock',
+      (tester) async {
+    const video = Video(videoId: 'lecture');
+    final player = _LinkPlayer(PlayerState.init([video])
+        .copyWith(isPlaying: true, currentlyPlaying: video));
+    const text = '【60:00】 １：０２：０３. ١٢:٣٤ - ۱:۲۳ (1:2:03)';
+    final widget = TextLinkified(text: text, player: player, video: video);
+    await tester.pumpWidget(MaterialApp(home: widget));
+    final context = tester.element(find.byType(TextLinkified));
+    final parts = const TimestampLinkifier()
+        .parse([TextElement(text)], textLinkifyOptions);
+    expect(parts.map((part) => part.text).join(), text);
+    final positions = <int?>[];
+    for (final stamp in parts.whereType<TimestampElement>()) {
+      widget.openLink(context, stamp);
+      positions.add(player.sought?.inSeconds);
+    }
+    expect(positions, [3600, 3723, 754, 83, 3723]);
+  });
+
+  test('malformed clocks in prose never link smaller trailing clocks', () {
+    const text = '1:63:12 1:23:45:06 1:234 9999999999:00:01 1:00: Title';
+    final url = UrlElement('https://example.org/0:42');
+    final parts = const TimestampLinkifier()
+        .parse([TextElement(text), url], textLinkifyOptions);
+    expect(parts.last, same(url));
+    expect(parts.whereType<TimestampElement>().map((p) => p.text), ['1:00']);
+  });
+
+  test('a dense timestamp index preserves each link and all surrounding text',
+      () {
+    final text = List.filled(2000, '2:31').join(' · ');
+    final parts = const TimestampLinkifier()
+        .parse([TextElement(text)], textLinkifyOptions);
+    expect(parts.whereType<TimestampElement>(), hasLength(2000));
+    expect(parts.map((part) => part.text).join(), text);
+  });
+
   testWidgets('description music links use Music and timestamps still seek',
       (tester) async {
     appRouter.dispose();
@@ -1657,6 +1739,84 @@ void main() {
 
     linkified.openLink(context, TimestampElement('1:23'));
     expect(player.sought, const Duration(minutes: 1, seconds: 23));
+  });
+
+  for (final offline in [false, true]) {
+    testWidgets(
+        'a comment timestamp seeks the paused ${offline ? "offline" : "online"} recording without replacing the queue',
+        (tester) async {
+      const current = Video(videoId: 'current', queueEntryId: 'occurrence-2');
+      const next = Video(videoId: 'next');
+      const saved = DownloadedVideo(
+          videoId: 'current',
+          title: 'Current',
+          lengthSeconds: 120,
+          quality: '720p');
+      final state = PlayerState.init(offline ? [] : [current, next]).copyWith(
+          isHidden: false,
+          currentlyPlaying: offline ? null : current,
+          offlineCurrentlyPlaying: offline ? saved : null,
+          offlineVideos:
+              offline ? [saved, saved.copyWith(videoId: 'next')] : []);
+      final player = _LinkPlayer(state);
+      await tester.pumpWidget(BlocProvider<PlayerCubit>.value(
+        value: player,
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+              body: SingleCommentView(
+                  video: const Video(videoId: 'current'),
+                  comment: Comment('Author', [], 'channel', '', false, '0:42',
+                      'today', 0, 'comment', false, null, null))),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      final links =
+          tester.widget<SelectableLinkify>(find.byType(SelectableLinkify));
+      links.onOpen!(TimestampElement('0:42'));
+      expect(player.sought, const Duration(seconds: 42));
+      expect(player.started, isNull);
+
+      final other = TextLinkified(text: '1:10', video: next, player: player);
+      other.openLink(tester.element(find.byType(SingleCommentView)),
+          TimestampElement('1:10'));
+      expect(player.started, [next]);
+      expect(player.startPosition, const Duration(seconds: 70));
+    });
+  }
+
+  testWidgets(
+      'timestamps use the alternate recording and skip a physically cut timeline',
+      (tester) async {
+    const original = Video(videoId: 'original');
+    const alternate = Video(videoId: 'alternate');
+    final player = _LinkPlayer(PlayerState.init(null).copyWith(
+        currentlyPlaying:
+            const MusicAlternateUpload(alternate).playbackFor(original),
+        isHidden: false));
+    await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+    final context = tester.element(find.byType(SizedBox).first);
+    final timestamp = TimestampElement('0:42');
+    TextLinkified(text: '', video: alternate, player: player)
+        .openLink(context, timestamp);
+    expect(player.sought, const Duration(seconds: 42));
+    expect(player.started, isNull);
+    TextLinkified(text: '', video: original, player: player)
+        .openLink(context, timestamp);
+    expect(player.started, [original]);
+
+    final edited = _LinkPlayer(PlayerState.init(null).copyWith(
+        offlineCurrentlyPlaying: const DownloadedVideo(
+            videoId: 'original',
+            title: 'Original',
+            sponsorEditSignature: 'cut',
+            lengthSeconds: 120,
+            quality: 'audio')));
+    TextLinkified(text: '', video: original, player: edited)
+        .openLink(context, timestamp);
+    expect(edited.sought, isNull);
+    expect(edited.started, isNull);
   });
 
   testWidgets('unsupported description links show the existing blocked notice',

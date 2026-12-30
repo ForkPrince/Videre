@@ -28,7 +28,8 @@ typedef _Selection = ({List<LocalMusicRoot> roots, String? id});
 typedef OpenedMusicFile = ({
   Uri uri,
   String title,
-  LocalMusicTrack? indexedTrack
+  LocalMusicTrack? indexedTrack,
+  bool seekable
 });
 
 class _LocalMusicScan {
@@ -620,6 +621,7 @@ class LocalMusicLibrary extends ChangeNotifier with WidgetsBindingObserver {
       }
       final title = (result['title'] as String).trim();
       if (title.isEmpty) return null;
+      final seekable = result['seekable'] == true;
       if (result['indexedUri'] case final String indexedUri) {
         if (!catalogAvailable) return null;
         LocalMusicTrack? indexed() => _representativeByUri[indexedUri];
@@ -634,9 +636,9 @@ class LocalMusicLibrary extends ChangeNotifier with WidgetsBindingObserver {
             visibleTrackById(row.playbackId)?.uri != indexedUri) {
           return null;
         }
-        return (uri: uri, title: title, indexedTrack: row);
+        return (uri: uri, title: title, indexedTrack: row, seekable: seekable);
       }
-      return (uri: uri, title: title, indexedTrack: null);
+      return (uri: uri, title: title, indexedTrack: null, seekable: seekable);
     } on PlatformException {
       return null;
     } on MissingPluginException {
@@ -1468,17 +1470,29 @@ class LocalMusicLibrary extends ChangeNotifier with WidgetsBindingObserver {
     bool active() => currentRoot() && _coverPolicyRevision == coverRevision;
     final scanId = scan.rootScanId = ++_nextScanId;
     var published = false;
+    final pending = <String, LocalMusicTrack>{};
+    Timer? batchTimer;
+    void publishBatch() {
+      batchTimer = null;
+      if (!active() || scan.cancelled || pending.isEmpty) return;
+      _tracksByRoot[root.uri] = {...?_tracksByRoot[root.uri], ...pending};
+      pending.clear();
+      _publish();
+      _notify();
+    }
+
     _channel.setMethodCallHandler(_handleNativeCall);
     _batchCallbacks[scanId] = (documents) {
       // Provider listings can report a partial directory before an outage.
       // Publish the new membership only when the listing completes.
       if (!active() || scan.cancelled || root.isDocumentProvider) return;
-      final merged =
-          Map<String, LocalMusicTrack>.of(_tracksByRoot[root.uri] ?? const {});
-      _collectTracks(documents, root, merged);
-      _tracksByRoot[root.uri] = merged;
-      _publish();
-      _notify();
+      _collectTracks(documents, root, pending);
+      // Show the first rows immediately, then group bursts of native updates.
+      if (identical(_tracksByRoot[root.uri], previous)) {
+        publishBatch();
+      } else {
+        batchTimer ??= Timer(const Duration(milliseconds: 64), publishBatch);
+      }
     };
     try {
       final result = await _channel.invokeMethod<dynamic>('listTracks', {
@@ -1494,10 +1508,10 @@ class LocalMusicLibrary extends ChangeNotifier with WidgetsBindingObserver {
       final tracks = <String, LocalMusicTrack>{};
       _collectTracks(documents, root, tracks);
       final partial = result is Map && result['partial'] == true;
+      List<LocalMusicIndexedPlaylist>? playlists;
       if (root.isSystem && !partial) {
-        final playlists = await _readIndexedPlaylists(root);
+        playlists = await _readIndexedPlaylists(root);
         if (!active() || scan.cancelled) return null;
-        _indexedPlaylists = playlists;
       }
       if (!partial && !root.isDocumentProvider) {
         final repairs = await _readMovedFileRepairs(root);
@@ -1510,6 +1524,7 @@ class LocalMusicLibrary extends ChangeNotifier with WidgetsBindingObserver {
               LocalMusicRepairSnapshot.fromChannel(repairs, tracks.containsKey);
         }
       }
+      if (playlists != null) _indexedPlaylists = playlists;
       _tracksByRoot[root.uri] = tracks;
       _loadedRoots.add(root.uri);
       if (partial) _error ??= 'SCAN_PARTIAL';
@@ -1519,7 +1534,7 @@ class LocalMusicLibrary extends ChangeNotifier with WidgetsBindingObserver {
       _notify();
       return (
         report: LocalMusicRootScanReport.fromResult(root, result),
-        partial: result is Map && result['partial'] == true,
+        partial: partial,
       );
     } catch (e) {
       if (!active()) return null;
@@ -1535,6 +1550,7 @@ class LocalMusicLibrary extends ChangeNotifier with WidgetsBindingObserver {
       }
       return null;
     } finally {
+      batchTimer?.cancel();
       _batchCallbacks.remove(scanId);
       scan.rootScanId = null;
       if (currentRoot() &&
@@ -1590,18 +1606,22 @@ class LocalMusicLibrary extends ChangeNotifier with WidgetsBindingObserver {
     final tracks = <String, LocalMusicTrack>{};
     for (final root in _localRootsFirst) {
       // Prefer a device copy when both picker modes expose the same document.
-      for (final track
-          in _tracksByRoot[root.uri]?.values ?? const <LocalMusicTrack>[]) {
-        tracks.putIfAbsent(track.playbackId, () => track);
-      }
+      _tracksByRoot[root.uri]?.forEach((id, track) => tracks[id] ??= track);
     }
     final displayed = <LocalMusicTrack>[];
     final byUri = <String, LocalMusicTrack>{};
+    final byVisibilityKey = <String, LocalMusicTrack>{};
     final documents = <(String, String), List<LocalMusicTrack>>{};
     for (final track in tracks.values) {
+      if (track.visibilityKey case final String key) {
+        byVisibilityKey[key] = track;
+      }
       if (track.isCueTrack) {
         displayed.add(track);
         continue;
+      }
+      if (track.documentVisibilityKey case final String key) {
+        byVisibilityKey[key] = track;
       }
       final identity = track.documentIdentity;
       if (identity == null) {
@@ -1620,13 +1640,7 @@ class LocalMusicLibrary extends ChangeNotifier with WidgetsBindingObserver {
     _tracks = List.unmodifiable(displayed);
     _documents = documents;
     _representativeByUri = byUri;
-    _byVisibilityKey = {
-      for (final track in tracks.values) ...{
-        if (track.visibilityKey case final String key) key: track,
-        if (!track.isCueTrack)
-          if (track.documentVisibilityKey case final String key) key: track,
-      },
-    };
+    _byVisibilityKey = byVisibilityKey;
   }
 
   Map<String, Object?>? trackShareArguments(LocalMusicTrack track) {

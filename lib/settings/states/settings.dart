@@ -3,8 +3,6 @@ import 'dart:convert';
 import 'dart:typed_data' show Float32List;
 
 import 'package:awesome_notifications/awesome_notifications.dart';
-import 'package:bloc/bloc.dart';
-import 'package:easy_debounce/easy_debounce.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -34,6 +32,7 @@ import '../../music/models/music_song_row_swipe_action.dart';
 import '../../music/models/music_song_tap_queue_scope.dart';
 import '../../music/models/song_transition.dart';
 import '../../music/services/music_library_service.dart';
+import '../../network/network_proxy.dart';
 import '../../network/gateway_session_bridge.dart';
 import '../../player/models/music_audio_quality.dart';
 import '../../player/models/playback_pitch.dart';
@@ -53,15 +52,13 @@ import '../models/db/settings.dart';
 import '../models/music_unavailable_song_action.dart';
 import '../models/theme_palette.dart';
 import '../models/video_left_hold.dart';
+import '../services/app_updates.dart';
 import '../views/components/full_backup_dialogs.dart';
 
 part 'settings.freezed.dart';
 
-const String subtitleDefaultSize = '14';
-const String searchHistoryDefaultLength = '12';
 const skipSteps = [5, 10, 15, 20, 30, 60];
 const defaultStep = 10;
-const _backgroundRestartDebounce = 'restarting-background-service';
 
 enum MusicPreviousTrackPolicy { previousTrack, restartCurrentAfterThreshold }
 
@@ -73,9 +70,12 @@ enum EnableBackGroundNotificationResponse {
 }
 
 class SettingsCubit extends Cubit<SettingsState> {
+  // All settings controllers schedule the same periodic background task.
+  static Timer? _backgroundRestart;
   final AppCubit appCubit;
   bool _backupBusy = false;
   final _pendingSettingWrites = <String, Future<void>>{};
+  ({Object scope, Future<bool> result})? _checkingUpdate;
 
   SettingsCubit(super.initialState, this.appCubit) {
     onReady();
@@ -83,54 +83,50 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> reloadForProfile() async {
     if (isClosed) return;
-    EasyDebounce.cancel(_backgroundRestartDebounce);
+    _backgroundRestart?.cancel();
     emit(SettingsState.init().copyWith(packageInfo: state.packageInfo));
-    await _getSubscriptionNotification();
-    if (isClosed) return;
+    if (!await _getSubscriptionNotification()) return;
     // Periodic work follows the selected person's notification preference.
     // Reuse the saved permission decision; switching never prompts for access.
     await configureBackgroundService(this);
     await setupTasks(this);
   }
 
-  onReady() async {
+  void onReady() async {
     await getPackageInfo();
     await _getSubscriptionNotification();
   }
 
-  toggleForceLandscapeFullScreen(bool value) async {
-    await setForceLandscapeFullScreen(value);
-  }
+  Future<void> toggleForceLandscapeFullScreen(bool value) =>
+      setForceLandscapeFullScreen(value);
 
   Future<void> setThemePalette(ThemePalette value) =>
       _saveSettingInOrder(themePaletteSettingName, () => value.name);
 
-  toggleDash(bool value) async {
-    await setUseDash(value);
-  }
+  Future<void> toggleDash(bool value) => setUseDash(value);
 
-  toggleAutoplayOnLoad(bool value) async {
-    await setAutoplayVideoOnLoad(value);
-  }
+  Future<void> toggleAutoplayOnLoad(bool value) =>
+      setAutoplayVideoOnLoad(value);
 
   Future<void> toggleReturnYoutubeDislike(bool value) =>
       setUseReturnYoutubeDislike(value);
 
   Future<void> toggleSearchHistory(bool value) async {
-    final owner = db.forProfile(db.profileId);
+    final database = db;
+    final profile = database.profileId;
+    final owner = database.forProfile(profile);
+    final recommendations = RecommendationService.forProfile(database, profile);
     await setUseSearchHistory(value);
     if (!value) {
+      await recommendations.clearMusicSearchEvidence();
       await owner.clearSearchHistory();
     }
   }
 
-  toggleRememberPlaybackSpeed(bool value) async {
-    await setRememberPlayBackSpeed(value);
-  }
+  Future<void> toggleRememberPlaybackSpeed(bool value) =>
+      setRememberPlayBackSpeed(value);
 
-  selectOnOpen(int index) async {
-    await setOnOpen(index);
-  }
+  Future<void> selectOnOpen(int index) => _set(onOpenSettingName, index);
 
   Future<void> selectCountry(String selected) async {
     await setCountry(
@@ -141,59 +137,120 @@ class SettingsCubit extends Cubit<SettingsState> {
     );
   }
 
-  toggleSslVerification(bool value) async {
-    await setSkipSslVerification(value);
-  }
+  Future<void> toggleSslVerification(bool value) =>
+      _set(skipSslVerificationSettingName, value);
 
-  getPackageInfo() async {
+  Future<void> getPackageInfo() async {
     emit(state.copyWith(packageInfo: packageInfo!));
   }
 
-  toggleBlackBackground(bool value) async {
-    await setBlackBackground(value);
+  Future<void> setAppUpdateChecks(bool enabled) =>
+      _saveSettingInOrder(appUpdateChecksSettingName, enabled.toString);
+
+  @protected
+  Future<String?> fetchAppUpdate(String installed) =>
+      latestAppUpdate(installed);
+
+  Future<bool> checkForAppUpdate({bool automatic = false}) {
+    final owner = db;
+    final profile = owner.profileId;
+    final session = appCubit.state.sessionRevision;
+    final version = state.packageInfo.version;
+    final proxy = NetworkProxy.instance;
+    final revision = proxy.revision;
+    final scope = (owner, profile, session, version, revision);
+    bool current() =>
+        identical(owner, db) &&
+        _isInteractiveSession(profile, session) &&
+        !proxy.isChanging &&
+        proxy.revision == revision &&
+        version == state.packageInfo.version &&
+        (!automatic || state.appUpdateChecks);
+    if (!current() || version.isEmpty) return Future.value(false);
+    final pending = _checkingUpdate;
+    if (pending != null && pending.scope == scope) return pending.result;
+    final previous = state.appUpdateStatus;
+    if (automatic && previous?.due(DateTime.now()) == false) {
+      return Future.value(true);
+    }
+
+    Future<bool> check() async {
+      String? available;
+      var failed = false;
+      try {
+        available = await fetchAppUpdate(version);
+      } on Object {
+        // An offline check cannot retract an already announced release.
+        available = previous?.available;
+        failed = true;
+      }
+      if (!current()) return false;
+      final status = AppUpdateStatus(version, DateTime.now(),
+          available: available, failed: failed);
+      try {
+        await saveSetting(
+            SettingsValue(appUpdateStatusSettingName, status.encode()));
+        return !failed;
+      } on Object {
+        return false;
+      }
+    }
+
+    final result = check().whenComplete(() {
+      if (_checkingUpdate?.scope == scope) _checkingUpdate = null;
+    });
+    _checkingUpdate = (scope: scope, result: result);
+    return result;
+  }
+
+  Future<void> toggleBlackBackground(bool value) async {
+    await _set(blackBackgroundSettingName, value);
     appCubit.rebuildApp();
   }
 
-  changeSkipStep({required bool increase}) async {
-    int index = skipSteps.indexOf(state.skipStep);
-    if (increase) {
-      if (index < skipSteps.length - 1) {
-        await setSkipStep(skipSteps[index + 1]);
-      }
-    } else {
-      if (index > 0) {
-        await setSkipStep(skipSteps[index - 1]);
-      }
-    }
-  }
+  Future<void> changeSkipStep({required bool increase}) =>
+      _saveSettingInOrder(skipStepSettingName, () {
+        final current = state.skipStep;
+        final steps = increase ? skipSteps : skipSteps.reversed;
+        for (final step in steps) {
+          if (increase ? step > current : step < current) {
+            return step.toString();
+          }
+        }
+        return null;
+      });
 
   Future<void> changeSubtitleSize({required bool increase}) =>
-      _updateSubtitleSize(
-        (current) =>
-            increase ? current + 1 : (current - 1).clamp(1.0, double.infinity),
-      );
+      _updateSubtitleSize((current) => current + (increase ? 1 : -1));
 
   Future<void> setSubtitleSize(int value) =>
-      _updateSubtitleSize((_) => value < 1 ? 1 : value.toDouble());
+      _updateSubtitleSize((_) => value.toDouble());
 
-  toggleRememberSubtitles(bool value) async {
-    await setRememberSubtitles(value);
-  }
+  Future<void> toggleRememberSubtitles(bool value) =>
+      setRememberSubtitles(value);
 
   Future<void> changeSearchHistoryLimit({required bool increase}) =>
-      setHistoryLimit(state.searchHistoryLimit + (increase ? 1 : -1));
+      _updateHistoryLimit((current) => current + (increase ? 1 : -1));
 
-  Future<void> setHistoryLimit(int value) async {
-    if (value > 30) return;
-    final limit = value < 1 ? 1 : value;
-    final previousLimit = state.searchHistoryLimit;
-    if (limit == previousLimit) return;
-    final owner = db.forProfile(db.profileId);
-    await setSearchHistoryLimit(limit);
+  Future<void> setHistoryLimit(int value) => _updateHistoryLimit((_) => value);
 
-    if (limit < previousLimit) {
-      await owner.clearExcessSearchHistory();
-    }
+  Future<void> _updateHistoryLimit(int Function(int) update) {
+    var reducing = false;
+    return _saveSettingInOrder(searchHistoryLimitSettingName, () {
+      final current = state._storedHistoryLimit;
+      final next = update(current ?? searchHistoryDefaultLength);
+      final limit = next < 1 ? 1 : next;
+      // Older backups can exceed 30. Still allow one step down at a time.
+      if (limit == current ||
+          (limit > maxSearchHistoryLimit && limit > (current ?? 0))) {
+        return null;
+      }
+      reducing = current == null || limit < current;
+      return limit.toString();
+    }, persist: (owner, setting) async {
+      await owner.saveSetting(setting);
+      if (reducing) await owner.clearExcessSearchHistory();
+    });
   }
 
   String getThemeLabel(AppLocalizations locals, ThemeMode theme) {
@@ -207,11 +264,11 @@ class SettingsCubit extends Cubit<SettingsState> {
     }
   }
 
-  setThemeMode(ThemeMode? theme) async {
+  Future<void> setThemeMode(ThemeMode? theme) async {
     if (theme != null) {
-      await _setThemeMode(theme);
+      await _set(themeModeSettingName, theme.name);
     }
-    updateApp();
+    appCubit.rebuildApp();
   }
 
   Future<void> setLocale(Locale? locale) async {
@@ -219,10 +276,6 @@ class SettingsCubit extends Cubit<SettingsState> {
     final background = fileDb.forProfile(db.profileId);
     await _set(localeSettingName, key);
     await background.setLocale(key);
-    updateApp();
-  }
-
-  updateApp() {
     appCubit.rebuildApp();
   }
 
@@ -231,10 +284,6 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> setRepeatMode(PlayerRepeat repeat) =>
       _saveSettingInOrder(playerRepeat, () => repeat.index.toString());
-
-  toggleShuffle() {
-    setShuffle(!state.playerShuffleMode);
-  }
 
   Future<void> setNextRepeatMode() => _saveSettingInOrder(playerRepeat, () {
         final next =
@@ -277,7 +326,7 @@ class SettingsCubit extends Cubit<SettingsState> {
         return EnableBackGroundNotificationResponse.notificationsNotAllowed;
       }
     } else {
-      EasyDebounce.cancel(_backgroundRestartDebounce);
+      _backgroundRestart?.cancel();
     }
 
     await _set(backgroundNotificationsSettingName, enabled);
@@ -300,18 +349,16 @@ class SettingsCubit extends Cubit<SettingsState> {
     final session = appCubit.state.sessionRevision;
     bool current() => _isInteractiveSession(profile, session);
     if (!current()) return;
-    await setBackgroundNotificationFrequency(hours);
+    await _set(backgroundCheckFrequency, hours);
     if (!current() || !state.backgroundNotifications) return;
-    EasyDebounce.debounce(
-      _backgroundRestartDebounce,
-      const Duration(seconds: 2),
-      () {
-        if (current() && state.backgroundNotifications) setupTasks(this);
-      },
-    );
+    _backgroundRestart?.cancel();
+    _backgroundRestart = Timer(const Duration(seconds: 2), () {
+      _backgroundRestart = null;
+      if (current() && state.backgroundNotifications) setupTasks(this);
+    });
   }
 
-  copySettingsAsJson(BuildContext context) {
+  void copySettingsAsJson(BuildContext context) {
     var encoder = const JsonEncoder.withIndent('    ');
     String json = encoder.convert(state.settings);
     Clipboard.setData(ClipboardData(text: json));
@@ -536,16 +583,16 @@ class SettingsCubit extends Cubit<SettingsState> {
         return imported.activeProfileId;
       },
     );
-    if (restored && messenger.mounted) {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(
-            signInIncomplete
-                ? locals.fullBackupSignInIncomplete
-                : locals.fullBackupRestored,
-          ),
-        ),
-      );
+    if (restored != ProfileRestoreResult.cancelled && messenger.mounted) {
+      messenger.showSnackBar(SnackBar(
+        content: Text([
+          signInIncomplete
+              ? locals.fullBackupSignInIncomplete
+              : locals.fullBackupRestored,
+          if (restored == ProfileRestoreResult.importedOnly)
+            locals.fullBackupOpenLater,
+        ].join(' ')),
+      ));
     }
   }
 
@@ -585,13 +632,10 @@ class SettingsCubit extends Cubit<SettingsState> {
     if (_isCurrentSession(profile, session)) _publishSettings([setting]);
   }
 
-  setOnOpen(int i) async => await _set(onOpenSettingName, i);
+  Future<void> setRememberSubtitles(bool b) => _set(rememberLastSubtitle, b);
 
-  setBlackBackground(bool b) async => await _set(blackBackgroundSettingName, b);
-
-  setRememberSubtitles(bool b) async => await _set(rememberLastSubtitle, b);
-
-  setRememberPlayBackSpeed(bool b) async => await _set(remeberPlaybackSpeed, b);
+  Future<void> setRememberPlayBackSpeed(bool b) =>
+      _set(remeberPlaybackSpeed, b);
 
   Future<void> setRememberVideoQuality(bool value) =>
       _set(rememberVideoQualitySettingName, value);
@@ -606,7 +650,7 @@ class SettingsCubit extends Cubit<SettingsState> {
         SettingsValue(videoDisplayModeSettingName, mode.name),
       );
 
-  setForceTvUi(bool b) async => await _set(forceTvUiSettingName, b);
+  Future<void> setForceTvUi(bool b) => _set(forceTvUiSettingName, b);
 
   Future<void> setHideDesktopTitleBar(bool hide) async {
     await _set(hideDesktopTitleBarSettingName, hide);
@@ -661,8 +705,8 @@ class SettingsCubit extends Cubit<SettingsState> {
     });
   }
 
-  setPlayRecommendedNext(bool b) async =>
-      await _set(playRecommendedNextSettingName, b);
+  Future<void> setPlayRecommendedNext(bool b) =>
+      _set(playRecommendedNextSettingName, b);
 
   Future<void> setCountry(Country c) async {
     String code = countryCodes
@@ -674,9 +718,9 @@ class SettingsCubit extends Cubit<SettingsState> {
     await _set(browsingCountry, code);
   }
 
-  setUseDash(bool b) async => await _set(useDashSettingName, b);
+  Future<void> setUseDash(bool b) => _set(useDashSettingName, b);
 
-  setAutoplayVideoOnLoad(bool b) async => await _set(playerAutoplayOnLoad, b);
+  Future<void> setAutoplayVideoOnLoad(bool b) => _set(playerAutoplayOnLoad, b);
 
   Future<void> setAutoplayQueue(bool value) => _set(playerAutoplayQueue, value);
 
@@ -688,22 +732,22 @@ class SettingsCubit extends Cubit<SettingsState> {
 
   Future<void> _updateSubtitleSize(double Function(double) update) =>
       _saveSettingInOrder(
-        subtitleSizeSettingName,
-        () => update(state.subtitleSize).toString(),
-      );
+          subtitleSizeSettingName,
+          () => update(state.subtitleSize)
+              .clamp(1.0, maxSubtitleSize.toDouble())
+              .toString());
 
-  Future<void> _saveSettingInOrder(
-    String name,
-    String Function() nextValue, {
-    Future<void> Function(IDbClient, SettingsValue)? persist,
-  }) {
+  Future<void> _saveSettingInOrder(String name, String? Function() nextValue,
+      {Future<void> Function(IDbClient, SettingsValue)? persist}) {
     final profile = db.profileId;
     final session = appCubit.state.sessionRevision;
     final owner = db.forProfile(profile);
 
     Future<void> save() async {
       if (!_isCurrentSession(profile, session)) return;
-      final setting = SettingsValue(name, nextValue());
+      final value = nextValue();
+      if (value == null) return;
+      final setting = SettingsValue(name, value);
       if (persist == null) {
         await owner.saveSetting(setting);
       } else {
@@ -716,28 +760,31 @@ class SettingsCubit extends Cubit<SettingsState> {
   }
 
   Future<void> _queueSettingWrite(String name, Future<void> Function() save) {
-    // Each adjustment sees the result of the previous write to this setting.
-    final previous = _pendingSettingWrites[name] ?? Future<void>.value();
-    final saving = previous.then((_) => save());
-    _pendingSettingWrites[name] = saving.catchError((Object _) {});
+    // Start idle writes before the caller can close Settings. A queued step
+    // still reads the value committed by its predecessor.
+    final previous = _pendingSettingWrites[name];
+    late final Future<void> tail;
+    final saving = (previous == null ? save() : previous.then((_) => save()))
+        .whenComplete(() {
+      if (identical(_pendingSettingWrites[name], tail)) {
+        _pendingSettingWrites.remove(name);
+      }
+    });
+    tail = saving.catchError((Object _) {});
+    _pendingSettingWrites[name] = tail;
     return saving;
   }
 
-  setSkipSslVerification(bool b) async =>
-      await _set(skipSslVerificationSettingName, b);
+  Future<void> setForceLandscapeFullScreen(bool b) =>
+      _set(lockOrientationFullScreen, b);
 
-  setForceLandscapeFullScreen(bool b) async =>
-      await _set(lockOrientationFullScreen, b);
-
-  _setThemeMode(ThemeMode t) async => await _set(themeModeSettingName, t.name);
-
-  Future<void> setMotionPreference(MotionPreference value) async =>
+  Future<void> setMotionPreference(MotionPreference value) =>
       _set(motionPreferenceSettingName, value.name);
 
-  setUseSearchHistory(bool b) async =>
-      await _set(useSearchHistorySettingName, b);
+  Future<void> setUseSearchHistory(bool b) =>
+      _set(useSearchHistorySettingName, b);
 
-  setAppLayout(List<HomeDataSource> layout) async {
+  Future<void> setAppLayout(List<HomeDataSource> layout) async {
     var layoutToString = layout.map((e) => e.name).join(",");
     await _set(
       isTv ? tvAppLayoutSettingName : appLayoutSettingName,
@@ -785,6 +832,24 @@ class SettingsCubit extends Cubit<SettingsState> {
         preserveAlbumTransitionsSettingName,
         enabled.toString,
       );
+
+  Future<void> setPreloadMusicWhileBrowsing(bool enabled) =>
+      _saveSettingInOrder(
+          preloadMusicWhileBrowsingSettingName, enabled.toString);
+
+  Future<void> setPreloadMusicOpeningsWhileBrowsing(bool enabled) =>
+      _saveSettingInOrder(
+          preloadMusicOpeningsWhileBrowsingSettingName, enabled.toString);
+
+  Future<void> setPreloadMusicCompanionOpeningsWhileBrowsing(bool enabled) =>
+      _saveSettingInOrder(preloadMusicCompanionOpeningsWhileBrowsingSettingName,
+          enabled.toString);
+
+  Future<void> setPreloadPausedMusic(bool enabled) =>
+      _saveSettingInOrder(preloadPausedMusicSettingName, enabled.toString);
+
+  Future<void> setPreloadPausedVideo(bool enabled) =>
+      _saveSettingInOrder(preloadPausedVideoSettingName, enabled.toString);
 
   Future<void> setMusicStreamingQuality(MusicStreamingQuality quality) =>
       _saveSettingInOrder(musicStreamingQualitySettingName, () => quality.name);
@@ -848,6 +913,20 @@ class SettingsCubit extends Cubit<SettingsState> {
       songTransitionSecondsSettingName,
       seconds.toString,
     );
+  }
+
+  Future<void> setManualReadyCrossfadeSeconds(int seconds) =>
+      _setManualCrossfadeSeconds(
+          manualReadyCrossfadeSecondsSettingName, seconds);
+
+  Future<void> setManualLoadingCrossfadeSeconds(int seconds) =>
+      _setManualCrossfadeSeconds(
+          manualLoadingCrossfadeSecondsSettingName, seconds);
+
+  Future<void> _setManualCrossfadeSeconds(String name, int seconds) {
+    RangeError.checkValueInInterval(seconds, manualCrossfadeOffSeconds,
+        maxSongTransitionSeconds, 'seconds');
+    return _saveSettingInOrder(name, seconds.toString);
   }
 
   Future<void> setMusicLayout(MusicLayout layout) =>
@@ -990,13 +1069,15 @@ class SettingsCubit extends Cubit<SettingsState> {
   Future<void> setHomeContentMode(HomeContentMode mode) =>
       _set(homeContentModeSettingName, mode.name);
 
-  setNavigationBarLabelBehavior(
-    NavigationDestinationLabelBehavior behavior,
-  ) async =>
-      await _set(navigationBarLabelBehaviorSettingName, behavior.name);
+  Future<void> setNavigationBarLabelBehavior(
+          NavigationDestinationLabelBehavior behavior) =>
+      _set(navigationBarLabelBehaviorSettingName, behavior.name);
 
-  setDistractionFreeMode(bool b) async =>
-      await _set(distractionFreeModeSettingName, b);
+  Future<void> setDistractionFreeMode(bool b) =>
+      _set(distractionFreeModeSettingName, b);
+
+  Future<void> setHideSuggestedVideos(bool value) =>
+      _saveSettingInOrder(hideSuggestedVideosSettingName, value.toString);
 
   Future<void> setHideCommentsByDefault(bool value) =>
       _saveSettingInOrder(hideCommentsByDefaultSettingName, value.toString);
@@ -1009,15 +1090,15 @@ class SettingsCubit extends Cubit<SettingsState> {
   Future<void> setShowSubscriptionGroups(bool visible) =>
       _saveSettingInOrder(showSubscriptionGroupsSettingName, visible.toString);
 
-  setBackgroundNotificationFrequency(int i) async =>
-      await _set(backgroundCheckFrequency, i);
+  Future<void> setSubtitlesBackground(bool b) => _set(subtitleBackground, b);
 
-  setSubtitlesBackground(bool b) async => await _set(subtitleBackground, b);
+  Future<void> setDearrow(bool b) => _set(dearrowSettingName, b);
 
-  setDearrow(bool b) async => await _set(dearrowSettingName, b);
+  Future<void> setDearrowThumbnails(bool b) =>
+      _set(dearrowThumbnailsSettingName, b);
 
-  setDearrowThumbnails(bool b) async =>
-      await _set(dearrowThumbnailsSettingName, b);
+  Future<void> setSkipStep(int s) =>
+      _saveSettingInOrder(skipStepSettingName, s.toString);
 
   setDearrowTitles(bool b) async => await _set(dearrowTitlesSettingName, b);
 
@@ -1027,15 +1108,13 @@ class SettingsCubit extends Cubit<SettingsState> {
   setDearrowNormalizeTitles(bool b) async =>
       await _set(dearrowNormalizeTitlesSettingName, b);
 
-  setSkipStep(int s) async => await _set(skipStepSettingName, s);
+  Future<void> setSkipExponentially(bool b) =>
+      _set(skipExponentialSettingName, b);
 
-  setSkipExponentially(bool b) async =>
-      await _set(skipExponentialSettingName, b);
+  Future<void> setFullscreenOnRotate(bool b) =>
+      _set(fullScreenOnLandscapeSettingName, b);
 
-  setFullscreenOnRotate(bool b) async =>
-      await _set(fullScreenOnLandscapeSettingName, b);
-
-  setScreenControls(bool b) async => await _set(screenControlsSettingName, b);
+  Future<void> setScreenControls(bool b) => _set(screenControlsSettingName, b);
 
   Future<void> setRefreshOnActiveTabTap(bool enabled) =>
       _set(refreshOnActiveTabTapSettingName, enabled);
@@ -1046,8 +1125,8 @@ class SettingsCubit extends Cubit<SettingsState> {
   Future<void> setVideoRewindAudio(bool enabled) =>
       _saveSettingInOrder(videoRewindAudioSettingName, enabled.toString);
 
-  setReturnYoutubeDislikeUrl(String url) async =>
-      await _set(returnYoutubeDislikeUrlSettingName, url);
+  Future<void> setReturnYoutubeDislikeUrl(String url) =>
+      _set(returnYoutubeDislikeUrlSettingName, url);
 
   Future<void> _set<T>(String name, T value) async {
     if (value == null) {
@@ -1063,14 +1142,24 @@ class SettingsCubit extends Cubit<SettingsState> {
     }
   }
 
-  setSubscriptionsNotifications(bool value) async {
-    await fileDb.setSubscriptionNotifications(value);
-    await _getSubscriptionNotification();
+  Future<void> setSubscriptionsNotifications(bool value) async {
+    final profile = db.profileId;
+    final session = appCubit.state.sessionRevision;
+    if (!_isInteractiveSession(profile, session)) return;
+    await fileDb.forProfile(profile).setSubscriptionNotifications(value);
+    if (_isCurrentSession(profile, session)) {
+      emit(state.copyWith(subscriptionNotifications: value));
+    }
   }
 
-  _getSubscriptionNotification() async {
-    final enabled = await fileDb.getSubscriptionNotifications();
-    if (!isClosed) emit(state.copyWith(subscriptionNotifications: enabled));
+  Future<bool> _getSubscriptionNotification() async {
+    final profile = db.profileId;
+    final session = appCubit.state.sessionRevision;
+    final enabled =
+        await fileDb.forProfile(profile).getSubscriptionNotifications();
+    if (!_isCurrentSession(profile, session)) return false;
+    emit(state.copyWith(subscriptionNotifications: enabled));
+    return true;
   }
 }
 
@@ -1097,6 +1186,11 @@ sealed class SettingsState with _$SettingsState {
 
   int get onOpen => parseStartupIndex(_get(onOpenSettingName)?.value);
 
+  bool get appUpdateChecks => _get(appUpdateChecksSettingName)?.value == 'true';
+
+  AppUpdateStatus? get appUpdateStatus => AppUpdateStatus.read(
+      _get(appUpdateStatusSettingName)?.value, this.packageInfo.version);
+
   bool get blackBackground => _get(blackBackgroundSettingName)?.value == 'true';
 
   bool get rememberSubtitles => _get(rememberLastSubtitle)?.value == 'true';
@@ -1120,10 +1214,11 @@ sealed class SettingsState with _$SettingsState {
 
   String? get locale => _get(localeSettingName)?.value;
 
-  int get searchHistoryLimit => int.parse(
-        _get(searchHistoryLimitSettingName)?.value ??
-            searchHistoryDefaultLength,
-      );
+  int? get _storedHistoryLimit =>
+      parseSearchHistoryLimit(_get(searchHistoryLimitSettingName)?.value);
+
+  int get searchHistoryLimit =>
+      _storedHistoryLimit ?? searchHistoryDefaultLength;
 
   double get lastSpeed => playbackSpeed(music: false);
 
@@ -1155,8 +1250,8 @@ sealed class SettingsState with _$SettingsState {
   bool get musicQueueLocked =>
       _get(musicQueueLockedSettingName)?.value == 'true';
 
-  PlayerRepeat get playerRepeatMode =>
-      PlayerRepeat.values[int.parse(_get(playerRepeat)?.value ?? '0')];
+  PlayerRepeat get playerRepeatMode => PlayerRepeat.values[
+      _readInt(playerRepeat, 0, min: 0, max: PlayerRepeat.values.length - 1)];
 
   String get lastSubtitles => _get(lastSubtitle)?.value ?? '';
 
@@ -1179,7 +1274,8 @@ sealed class SettingsState with _$SettingsState {
 
   bool get hasDashPreference => _get(useDashSettingName) != null;
 
-  bool get autoplayVideoOnLoad => _get(playerAutoplayOnLoad)?.value == 'true';
+  bool get autoplayVideoOnLoad =>
+      (_get(playerAutoplayOnLoad)?.value ?? 'true') == 'true';
 
   bool get autoplayQueue => _get(playerAutoplayQueue)?.value != 'false';
 
@@ -1194,8 +1290,10 @@ sealed class SettingsState with _$SettingsState {
   String get returnYoutubeDislikeUrl =>
       _get(returnYoutubeDislikeUrlSettingName)?.value ?? '';
 
-  double get subtitleSize =>
-      double.parse(_get(subtitleSizeSettingName)?.value ?? subtitleDefaultSize);
+  double get subtitleSize {
+    final size = double.tryParse(_get(subtitleSizeSettingName)?.value ?? '');
+    return size != null && size > 0 && size <= maxSubtitleSize ? size : 14;
+  }
 
   bool get skipSslVerification =>
       _get(skipSslVerificationSettingName)?.value == 'true';
@@ -1204,7 +1302,7 @@ sealed class SettingsState with _$SettingsState {
       _get(lockOrientationFullScreen)?.value == 'true';
 
   int get skipStep =>
-      int.parse(_get(skipStepSettingName)?.value ?? defaultStep.toString());
+      _readInt(skipStepSettingName, defaultStep, max: maxSkipStep);
 
   bool get skipExponentially =>
       (_get(skipExponentialSettingName)?.value ?? 'true') == 'true';
@@ -1241,37 +1339,24 @@ sealed class SettingsState with _$SettingsState {
   bool get hideDesktopTitleBar =>
       (_get(hideDesktopTitleBarSettingName)?.value ?? 'false') == 'true';
 
+  static final _sources = HomeDataSource.values.asNameMap();
+
   List<HomeDataSource> get appLayout {
-    var savedLayout = _get(appLayoutSettingName)?.value;
-    var defaultLayout = HomeDataSource.defaultSettings();
-    if (isTv) {
-      final tvLayout = _get(tvAppLayoutSettingName)?.value;
-      final names = (tvLayout ??
-              savedLayout ??
-              defaultLayout.map((e) => e.name).join(','))
-          .split(',');
-      final layout = [
-        for (final name in names)
-          for (final source in HomeDataSource.values)
-            if (source.name == name &&
-                source.showOn != HomeDataSourceAppearance.phone)
-              source,
-      ].toSet().toList();
-      // Older TV layouts predate History. A TV-specific save makes later
-      // opt-outs explicit without changing the phone/tablet layout.
-      if (tvLayout == null && !layout.contains(HomeDataSource.history)) {
-        layout.add(HomeDataSource.history);
-      }
-      return layout;
+    final tvLayout = isTv ? _get(tvAppLayoutSettingName)?.value : null;
+    final saved = tvLayout ?? _get(appLayoutSettingName)?.value;
+    if (saved == null) return HomeDataSource.defaultSettings();
+    final layout = <HomeDataSource>{
+      for (final name in saved.split(','))
+        if (_sources[name] case final source?
+            when !isTv || source.showOn != HomeDataSourceAppearance.phone)
+          source,
+      // Older TV layouts predate History. Respect explicit TV opt-outs.
+      if (isTv && tvLayout == null) HomeDataSource.history,
+    };
+    if (!isTv && saved.isNotEmpty && layout.isEmpty) {
+      return HomeDataSource.defaultSettings();
     }
-    return (savedLayout ?? defaultLayout.map((e) => e.name).join(","))
-        .split(',')
-        .where((element) => element.isNotEmpty)
-        .map(
-          (e) =>
-              HomeDataSource.values.firstWhere((element) => element.name == e),
-        )
-        .toList();
+    return layout.toList();
   }
 
   PhoneNavigation? get savedPhoneNavigation =>
@@ -1291,6 +1376,31 @@ sealed class SettingsState with _$SettingsState {
 
   bool get preserveAlbumTransitions =>
       _get(preserveAlbumTransitionsSettingName)?.value == 'true';
+
+  bool get preloadMusicWhileBrowsing =>
+      _get(preloadMusicWhileBrowsingSettingName)?.value == 'true';
+
+  bool get preloadMusicOpeningsWhileBrowsing =>
+      _get(preloadMusicOpeningsWhileBrowsingSettingName)?.value == 'true';
+
+  bool get canPreloadMusicOpeningsWhileBrowsing =>
+      preloadMusicOpeningsWhileBrowsing &&
+      preloadMusicWhileBrowsing &&
+      musicQueuePrefetchCount > 0;
+
+  bool get preloadMusicCompanionOpeningsWhileBrowsing =>
+      _get(preloadMusicCompanionOpeningsWhileBrowsingSettingName)?.value ==
+      'true';
+
+  bool get canPreloadMusicCompanionOpeningsWhileBrowsing =>
+      canPreloadMusicOpeningsWhileBrowsing &&
+      preloadMusicCompanionOpeningsWhileBrowsing;
+
+  bool get preloadPausedMusic =>
+      _get(preloadPausedMusicSettingName)?.value == 'true';
+
+  bool get preloadPausedVideo =>
+      _get(preloadPausedVideoSettingName)?.value == 'true';
 
   int get musicQueuePrefetchCount =>
       parseMusicQueuePrefetchCount(
@@ -1349,6 +1459,21 @@ sealed class SettingsState with _$SettingsState {
             saved <= maxSongTransitionSeconds
         ? saved
         : defaultSongTransitionSeconds;
+  }
+
+  int get manualReadyCrossfadeSeconds =>
+      _manualCrossfadeSeconds(manualReadyCrossfadeSecondsSettingName);
+
+  int get manualLoadingCrossfadeSeconds =>
+      _manualCrossfadeSeconds(manualLoadingCrossfadeSecondsSettingName);
+
+  int _manualCrossfadeSeconds(String name) {
+    final saved = int.tryParse(_get(name)?.value ?? '');
+    return saved != null &&
+            saved >= minSongTransitionSeconds &&
+            saved <= maxSongTransitionSeconds
+        ? saved
+        : manualCrossfadeOffSeconds;
   }
 
   MusicLayout get musicLayout =>
@@ -1456,6 +1581,11 @@ sealed class SettingsState with _$SettingsState {
   bool get distractionFreeMode =>
       _get(distractionFreeModeSettingName)?.value == "true";
 
+  bool get hideSuggestedVideos =>
+      _get(hideSuggestedVideosSettingName)?.value == 'true';
+
+  bool get showSuggestedVideos => !distractionFreeMode && !hideSuggestedVideos;
+
   bool get hideCommentsByDefault =>
       _get(hideCommentsByDefaultSettingName)?.value == 'true';
 
@@ -1469,7 +1599,7 @@ sealed class SettingsState with _$SettingsState {
       _get(backgroundNotificationsSettingName)?.value == 'true';
 
   int get backgroundNotificationFrequency =>
-      int.parse(_get(backgroundCheckFrequency)?.value ?? "1");
+      _readInt(backgroundCheckFrequency, 1);
 
   bool get subtitlesBackground => _get(subtitleBackground)?.value == 'true';
 
@@ -1489,6 +1619,15 @@ sealed class SettingsState with _$SettingsState {
 
   bool get fullscreenOnRotate =>
       (_get(fullScreenOnLandscapeSettingName)?.value ?? "true") == "true";
+
+  int _readInt(String name, int fallback, {int min = 1, int? max}) {
+    final stored = _get(name)?.value;
+    if (stored == null) return fallback;
+    final number = int.tryParse(stored);
+    return number != null && number >= min && (max == null || number <= max)
+        ? number
+        : fallback;
+  }
 
   SettingsValue? _get(String settingName) => settings[settingName];
 

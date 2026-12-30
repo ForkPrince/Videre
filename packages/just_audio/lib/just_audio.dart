@@ -16,6 +16,23 @@ import 'package:synchronized/synchronized.dart';
 import 'package:uuid/uuid.dart';
 
 const _uuid = Uuid();
+final _androidFocusLock = Lock();
+
+/// Serializes Android playback focus requests and releases. The Android
+/// audio_session implementation retains its request even on denial. Clear
+/// that request before another decoder can mistake it for held focus.
+Future<bool> setPlaybackAudioSessionActive(AudioSession session, bool active,
+    {bool Function()? canRequest}) async {
+  if (!_isAndroid()) {
+    return canRequest?.call() != false && await session.setActive(active);
+  }
+  return _androidFocusLock.synchronized(() async {
+    if (canRequest?.call() == false) return false;
+    final granted = await session.setActive(active);
+    if (active && !granted) await session.setActive(false);
+    return granted;
+  });
+}
 
 class _VidereInitRequest extends InitRequest {
   _VidereInitRequest({
@@ -27,14 +44,38 @@ class _VidereInitRequest extends InitRequest {
     super.androidAudioOffloadPreferences,
     super.useLazyPreparation,
     this.androidMusicGain,
+    this.warmMusicDecoders = false,
+    this.androidMusicPlayerOptions,
   });
 
   final double? androidMusicGain;
+  final bool warmMusicDecoders;
+  final Map<String, Object>? androidMusicPlayerOptions;
 
   @override
   Map<dynamic, dynamic> toMap() => {
         ...super.toMap(),
         if (androidMusicGain != null) 'androidMusicGain': androidMusicGain,
+        if (warmMusicDecoders) 'warmMusicDecoders': true,
+        if (androidMusicPlayerOptions != null)
+          'androidMusicPlayerOptions': androidMusicPlayerOptions,
+      };
+}
+
+class _VidereLoadRequest extends LoadRequest {
+  _VidereLoadRequest({
+    required super.audioSourceMessage,
+    super.initialPosition,
+    super.initialIndex,
+    required this.loadRevision,
+  });
+
+  final int loadRevision;
+
+  @override
+  Map<dynamic, dynamic> toMap() => {
+        ...super.toMap(),
+        'videreLoadRevision': loadRevision,
       };
 }
 
@@ -147,6 +188,12 @@ class AudioPlayer {
   // Source requests invalidate optional effects in flight; ordinary playback
   // events and successful load completion must not look like a new source.
   int _sourceLoadRevision = 0;
+  final bool androidMusicStartup;
+
+  bool get _useAndroidMusicStartup =>
+      androidMusicStartup &&
+      !kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.android;
   final AudioPipeline _audioPipeline;
 
   Future<Duration?>? _loadFuture;
@@ -276,6 +323,7 @@ class AudioPlayer {
     AudioPipeline? audioPipeline,
     AndroidAudioOffloadPreferences? androidAudioOffloadPreferences,
     this.androidMusicGainEnabled = false,
+    this.androidMusicStartup = false,
     @Deprecated('Use androidAudioOffloadPreferences instead')
     bool androidOffloadSchedulingEnabled = false,
     bool useProxyForRequestHeaders = true,
@@ -378,11 +426,15 @@ class AudioPlayer {
               message: event.errorMessage,
               index: event.currentIndex,
               backendRetryable: event.backendRetryable,
+              manifestHttpStatus: event.manifestHttpStatus,
+              networkTransportFailure: event.networkTransportFailure,
               mediaOriginBlocked: event.mediaOriginBlocked,
               nadekoMediaRefused: event.nadekoMediaRefused,
+              mediaAccessRefused: event.mediaAccessRefused,
               uploadUnavailable: event.uploadUnavailable,
               renditionUnplayable: event.renditionUnplayable,
               hasInstanceCooldown: event.hasInstanceCooldown,
+              androidMediaFailure: event.androidMediaFailure,
             ))
         .distinct()
         .where((error) => error.code != null)
@@ -391,11 +443,15 @@ class AudioPlayer {
               error.message,
               error.index,
               backendRetryable: error.backendRetryable,
+              manifestHttpStatus: error.manifestHttpStatus,
+              networkTransportFailure: error.networkTransportFailure,
               mediaOriginBlocked: error.mediaOriginBlocked,
               nadekoMediaRefused: error.nadekoMediaRefused,
+              mediaAccessRefused: error.mediaAccessRefused,
               uploadUnavailable: error.uploadUnavailable,
               renditionUnplayable: error.renditionUnplayable,
               hasInstanceCooldown: error.hasInstanceCooldown,
+              androidMediaFailure: error.androidMediaFailure,
             )));
     _playerStateSubject.addStream(playerEventStream
         .map((event) =>
@@ -406,16 +462,26 @@ class AudioPlayer {
     // Respond to changes to AndroidAudioAttributes configuration.
     if (androidApplyAudioAttributes && _isAndroid()) {
       AudioSession.instance.then((audioSession) {
+        if (_disposed) return;
         _androidAudioAttributesSubscription = audioSession.configurationStream
             .map((conf) => conf.androidAudioAttributes)
             .where((attributes) => attributes != null)
             .cast<AndroidAudioAttributes>()
             .distinct()
-            .listen(setAndroidAudioAttributes);
+            .listen((attributes) async {
+          try {
+            await setAndroidAudioAttributes(attributes);
+          } on PlayerInterruptedException {
+            // The next platform applies the latest attributes during setup.
+          } on PlatformException {
+            // Audio session reconfiguration can race with platform teardown.
+          }
+        });
       });
     }
     if (handleInterruptions) {
       AudioSession.instance.then((session) {
+        if (_disposed) return;
         _becomingNoisyEventSubscription =
             session.becomingNoisyEventStream.listen((_) {
           pause();
@@ -434,7 +500,7 @@ class AudioPlayer {
                 break;
               case AudioInterruptionType.pause:
               case AudioInterruptionType.unknown:
-                if (playing) {
+                if (playing || _pendingPreparedPlay != null) {
                   pause();
                   // Although pause is async and sets _playInterrupted = false,
                   // this is done in the sync portion.
@@ -510,6 +576,9 @@ class AudioPlayer {
 
   /// The first [AudioSource] in the playlist, if any.
   AudioSource? get audioSource => _playlist.children.firstOrNull;
+
+  /// Monotonic generation of the source mounted in this player.
+  int get sourceLoadRevision => _sourceLoadRevision;
 
   /// The latest [PlayerEvent].
   PlayerEvent get playerEvent => _playerEventSubject.nvalue!;
@@ -753,6 +822,21 @@ class AudioPlayer {
     }
   }
 
+  /// Starts this unused Android player without loading a source or playing.
+  /// The caller owns this player and should dispose it if setup fails.
+  Future<bool> initializeAndroidPlayer() async {
+    if (kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.android ||
+        _disposed ||
+        _active ||
+        playing ||
+        _playlist.children.isNotEmpty) {
+      return false;
+    }
+    await _setPlatformActive(true, initializeOnly: true);
+    return !_disposed && _active;
+  }
+
   /// Prefers offload for the current Android Music source. A subsequent load
   /// starts with the decoder's original preferences. Keep this optional on
   /// platforms that do not provide Videre's Android extension.
@@ -814,6 +898,76 @@ class AudioPlayer {
           .invokeMethod<int>(
               'getCurrentFileAdvisory', {'audioSourceId': source._id});
       return current() && (value == 1 || value == 2) ? value : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Time since the last network activity on this particular pending Android
+  /// open. A missing observation or superseded load provides no stall evidence.
+  Future<Duration?> getNetworkOpeningIdle(
+          ProgressiveAudioSource source) async =>
+      (await getNetworkOpeningProgress(source))?.idle;
+
+  /// Network activity for this pending Android open. `zeroByteFor` measures
+  /// the current request only when no payload has arrived in this native load.
+  Future<({Duration idle, Duration? zeroByteFor})?> getNetworkOpeningProgress(
+      ProgressiveAudioSource source) async {
+    final progress = await _networkOpeningProgress(source);
+    final idle = progress?['idleMillis'];
+    if (idle is! int || idle < 0) return null;
+    final zeroByte = progress?['zeroByteMillis'];
+    return (
+      idle: Duration(milliseconds: idle),
+      zeroByteFor: zeroByte is int && zeroByte >= idle
+          ? Duration(milliseconds: zeroByte)
+          : null,
+    );
+  }
+
+  /// Network bytes from the current, nonfailed transfer of a pending Android
+  /// open. The request revision changes across range reads and HTTP retries.
+  Future<({int revision, int bytes})?> getNetworkOpeningTransfer(
+      ProgressiveAudioSource source) async {
+    final progress = await _networkOpeningProgress(source);
+    final revision = progress?['requestRevision'];
+    final bytes = progress?['networkBytes'];
+    return revision is int && bytes is int && bytes >= 0
+        ? (revision: revision, bytes: bytes)
+        : null;
+  }
+
+  Future<Map<String, Object?>?> _networkOpeningProgress(
+      ProgressiveAudioSource source) async {
+    final id = _id;
+    final native = _nativePlatform;
+    final revision = _sourceLoadRevision;
+    final request = _pluginLoadRequest;
+    if (kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.android ||
+        id == null ||
+        native == null ||
+        request == null) {
+      return null;
+    }
+    bool current() =>
+        !_disposed &&
+        _active &&
+        _id == id &&
+        identical(_nativePlatform, native) &&
+        identical(_pluginLoadRequest, request) &&
+        revision == _sourceLoadRevision &&
+        identical(audioSource, source);
+    try {
+      await native;
+      if (!current()) return null;
+      final progress =
+          await MethodChannel('com.ryanheise.just_audio.methods.$id')
+              .invokeMapMethod<String, Object?>(
+                  'getNetworkOpeningProgress', {'audioSourceId': source._id});
+      return current() ? progress : null;
     } on MissingPluginException {
       return null;
     } on PlatformException {
@@ -1155,6 +1309,7 @@ class AudioPlayer {
   }) async {
     _pluginLoadRequest?.interrupted = true;
     if (_disposed) return null;
+    final cancelPreparedPlay = _pendingPreparedPlay != null ? pause() : null;
     _sourceLoadRevision++;
     final loadRequest = _pluginLoadRequest = _PluginLoadRequest(
       audioSources: audioSources,
@@ -1163,6 +1318,8 @@ class AudioPlayer {
       initialPosition: initialPosition,
       shuffleOrder: shuffleOrder ?? DefaultShuffleOrder(),
     );
+    if (cancelPreparedPlay != null) await cancelPreparedPlay;
+    loadRequest.checkInterruption();
     await _playlist._init(audioSources, loadRequest.shuffleOrder);
     loadRequest.checkInterruption();
     Duration? duration;
@@ -1203,6 +1360,143 @@ class AudioPlayer {
   /// Adds [audioSource] to the end of the playlist.
   Future<void> addAudioSource(AudioSource audioSource) =>
       _playlist.add(audioSource);
+
+  /// Reads the selected Android audio format and the last automatic boundary.
+  Future<Map<String, dynamic>?> getAndroidPlaylistItem() async {
+    final id = _id;
+    if (kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.android ||
+        _disposed ||
+        !_active ||
+        id == null) {
+      return null;
+    }
+    final revision = _sourceLoadRevision;
+    final value = await MethodChannel('com.ryanheise.just_audio.methods.$id')
+        .invokeMapMethod<String, dynamic>('getPlaylistItem');
+    return !_disposed && _active && _id == id && revision == _sourceLoadRevision
+        ? value
+        : null;
+  }
+
+  /// Reads the native-selected DASH adaptation group for the current source.
+  /// Returns null when no audio group has been selected, the player is inactive,
+  /// or the source is replaced before the result arrives.
+  Future<String?> getSelectedAudioAdaptationSetId() async {
+    final id = _id;
+    if (kIsWeb ||
+        defaultTargetPlatform != TargetPlatform.android ||
+        _disposed ||
+        !_active ||
+        id == null) {
+      return null;
+    }
+    final revision = _sourceLoadRevision;
+    final index = currentIndex;
+    try {
+      final value = await MethodChannel('com.ryanheise.just_audio.methods.$id')
+          .invokeMethod<String>('getSelectedAudioAdaptationSetId');
+      return !_disposed &&
+              _active &&
+              _id == id &&
+              revision == _sourceLoadRevision &&
+              index == currentIndex
+          ? value
+          : null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  /// Captures an exact cache-only rendition in bounded native memory.
+  Future<bool> prepareAndroidCachedAlbumSuccessor(ProgressiveAudioSource source,
+      {required int nativeRevision}) async {
+    final id = _id;
+    final revision = _sourceLoadRevision;
+    if (id == null ||
+        !_active ||
+        _disposed ||
+        source.uri.scheme != 'videre-cache' ||
+        source.playbackCache?['cachedMusic'] == null) {
+      return false;
+    }
+    final prepared = await MethodChannel('com.ryanheise.just_audio.methods.$id')
+        .invokeMethod<bool>('prepareCachedAlbumSuccessor', {
+      'nativeRevision': nativeRevision,
+      'source': source._toMessage().toMap(),
+    });
+    return prepared == true &&
+        !_disposed &&
+        _active &&
+        _id == id &&
+        revision == _sourceLoadRevision;
+  }
+
+  /// Appends a preflighted local item before EOF. An ended native player can
+  /// restart when its playlist changes, so the native side must arbitrate.
+  Future<bool> appendAndroidLocalSuccessor(ProgressiveAudioSource source,
+      {required int nativeRevision}) {
+    final revision = _sourceLoadRevision;
+    return _playlist._lock.synchronized(() async {
+      final id = _id;
+      if (kIsWeb ||
+          defaultTargetPlatform != TargetPlatform.android ||
+          _disposed ||
+          !_active ||
+          id == null ||
+          revision != _sourceLoadRevision ||
+          _playlist.children.length != 1) {
+        return false;
+      }
+      source._onAttach(this);
+      await source._onLoad();
+      if (_disposed ||
+          !_active ||
+          _id != id ||
+          revision != _sourceLoadRevision) {
+        return false;
+      }
+      final added = await MethodChannel('com.ryanheise.just_audio.methods.$id')
+          .invokeMethod<bool>('appendLocalSuccessor', {
+        'nativeRevision': nativeRevision,
+        'source': source._toMessage().toMap(),
+      });
+      if (added != true) return false;
+      _playlist.children.add(source);
+      _playlist._shuffleOrder.insert(1, 1);
+      await _broadcastSequence();
+      return !_disposed && _active && revision == _sourceLoadRevision;
+    });
+  }
+
+  /// Removes the inactive side of the two-item Android Music playlist.
+  Future<bool> trimAndroidLocalSuccessor(ProgressiveAudioSource successor,
+      {required int nativeRevision, required bool removePrevious}) {
+    final revision = _sourceLoadRevision;
+    return _playlist._lock.synchronized(() async {
+      final id = _id;
+      if (id == null ||
+          _disposed ||
+          !_active ||
+          revision != _sourceLoadRevision ||
+          _playlist.children.length != 2 ||
+          !identical(_playlist.children[1], successor)) {
+        return false;
+      }
+      final index = removePrevious ? 0 : 1;
+      final removed =
+          await MethodChannel('com.ryanheise.just_audio.methods.$id')
+              .invokeMethod<bool>('trimLocalSuccessor', {
+        'nativeRevision': nativeRevision,
+        'index': index,
+      });
+      if (removed != true) return false;
+      _playlist.children.removeAt(index);
+      _playlist._shuffleOrder.removeRange(index, index + 1);
+      await _broadcastSequence();
+      return true;
+    });
+  }
 
   /// Inserts [audioSource] into the playlist at [index].
   Future<void> insertAudioSource(int index, AudioSource audioSource) =>
@@ -1284,7 +1578,8 @@ class AudioPlayer {
       await _broadcastSequence();
       checkInterruption();
       _loadFuture = platform
-          .load(LoadRequest(
+          .load(_VidereLoadRequest(
+            loadRevision: _sourceLoadRevision,
             audioSourceMessage: source._toMessage(),
             initialPosition: initialSeekValues?.position,
             initialIndex: initialSeekValues?.index,
@@ -1357,20 +1652,12 @@ class AudioPlayer {
   Future<void> play() async {
     if (_disposed) return;
     if (playing) return;
-    _playInterrupted = false;
     // Broadcast to clients immediately, but revert to false if we fail to
     // activate the audio session. This allows setAudioSource to be aware of a
     // prior play request.
-    _playerEventSubject.add(PlayerEvent(
-      playing: true,
-      playbackEvent: playbackEvent.copyWith(
-        updatePosition: position,
-        updateTime: DateTime.now(),
-      ),
-    ));
+    _announcePlaying();
     final playCompleter = Completer<dynamic>();
-    final audioSession = await AudioSession.instance;
-    if (!_handleAudioSessionActivation || await audioSession.setActive(true)) {
+    if (await _activateAudioSession()) {
       if (!playing) return;
       // TODO: rewrite this to more cleanly handle simultaneous load/play
       // requests which each may result in platform play requests.
@@ -1396,12 +1683,113 @@ class AudioPlayer {
     await playCompleter.future;
   }
 
+  int _playIntent = 0;
+  int? _pendingPreparedPlay;
+
+  Future<bool> _activateAudioSession([bool Function()? canRequest]) async {
+    if (!_handleAudioSessionActivation) return canRequest?.call() != false;
+    final session = await AudioSession.instance;
+    return setPlaybackAudioSessionActive(session, true, canRequest: canRequest);
+  }
+
+  void _announcePlaying() {
+    _playIntent++;
+    _playInterrupted = false;
+    _playerEventSubject.add(PlayerEvent(
+      playing: true,
+      playbackEvent: playbackEvent.copyWith(
+        updatePosition: position,
+        updateTime: DateTime.now(),
+      ),
+    ));
+  }
+
+  /// For an already prepared source, return once native Play is dispatched.
+  /// Recheck admission after audio focus without carrying Play into another
+  /// load. Android Music dispatch errors reach [onError]. Errors from later
+  /// decoding still appear on [errorStream].
+  Future<bool> playReady({
+    required bool Function() canPlay,
+    required void Function(Object) onError,
+    bool preferAndroidMusicOffload = false,
+  }) async {
+    final platform = _platformValue;
+    final revision = _sourceLoadRevision;
+    if (_disposed ||
+        !_active ||
+        playing ||
+        platform == null ||
+        _playlist.children.isEmpty ||
+        !canPlay()) {
+      return false;
+    }
+    if (_pendingPreparedPlay != null) await pause();
+    final intent = ++_playIntent;
+    bool current() =>
+        !_disposed &&
+        _active &&
+        intent == _playIntent &&
+        revision == _sourceLoadRevision &&
+        identical(platform, _platformValue);
+    bool canDispatch() =>
+        current() &&
+        processingState != ProcessingState.idle &&
+        processingState != ProcessingState.completed &&
+        canPlay();
+    if (!canDispatch() ||
+        !await _activateAudioSession(canDispatch) ||
+        !canDispatch()) {
+      return false;
+    }
+    if (_useAndroidMusicStartup) {
+      // Dispatch against the exact load before notifying Dart state observers.
+      // The native command can apply offload and Play in one main-loop turn.
+      _pendingPreparedPlay = intent;
+      try {
+        final accepted =
+            await MethodChannel('com.ryanheise.just_audio.methods.$_id')
+                .invokeMethod<bool>('playReady', {
+          'videreLoadRevision': revision,
+          'preferMusicOffload': preferAndroidMusicOffload,
+        });
+        if (accepted != true || !current()) return false;
+        if (!canPlay()) {
+          await pause();
+          return false;
+        }
+        _announcePlaying();
+        return true;
+      } catch (error) {
+        if (current()) {
+          onError(error is PlatformException && int.tryParse(error.code) != null
+              ? _convertException(error)
+              : error);
+        }
+        return false;
+      } finally {
+        if (_pendingPreparedPlay == intent) _pendingPreparedPlay = null;
+      }
+    }
+    _announcePlaying();
+    final completion = Completer<void>();
+    unawaited(completion.future.catchError(onError));
+    _sendPlayRequest(platform, completion);
+    return true;
+  }
+
   /// Pauses the currently playing media. This method does nothing if
   /// ![playing].
   Future<void> pause() async {
     if (_disposed) return;
+    _playIntent++;
     _playInterrupted = false;
-    if (!playing) return;
+    if (!playing) {
+      if (_pendingPreparedPlay != null) {
+        _pendingPreparedPlay = null;
+        await (await _platform).pause(PauseRequest());
+      }
+      return;
+    }
     final stopwatch = Stopwatch();
     stopwatch.start();
     // Update local state immediately so that queries aren't surprised.
@@ -1425,6 +1813,11 @@ class AudioPlayer {
       if (!playing) return; // defensive
       await platform.play(PlayRequest());
       playCompleter?.complete();
+    } on PlatformException catch (error, stackTrace) {
+      // Numeric native playback errors carry the same rendition flags as load.
+      playCompleter?.completeError(
+          int.tryParse(error.code) == null ? error : _convertException(error),
+          stackTrace);
     } catch (e, stackTrace) {
       playCompleter?.completeError(e, stackTrace);
     }
@@ -1440,6 +1833,8 @@ class AudioPlayer {
   /// decoders alive so that the app can quickly resume audio playback.
   Future<void> stop() async {
     if (_disposed) return;
+    _playIntent++;
+    _pendingPreparedPlay = null;
     final future =
         _setPlatformActive(false)?.catchError((dynamic e) async => null);
 
@@ -1689,7 +2084,12 @@ class AudioPlayer {
       await stop();
       _disposed = true;
       if (_nativePlatform != null) {
-        await _disposePlatform(await _nativePlatform!);
+        // An unsuccessful initialization has no platform to dispose. Still
+        // close the Dart streams and subscriptions owned by this player.
+        final native = await _nativePlatform!.then<AudioPlayerPlatform?>(
+            (platform) => platform,
+            onError: (Object _) => null);
+        if (native != null) await _disposePlatform(native);
         _nativePlatform = null;
       }
       if (_idlePlatform != null) {
@@ -1749,10 +2149,12 @@ class AudioPlayer {
   /// The platform will not switch if [active] == [_active] unless [force] is
   /// `true`.
   Future<Duration?>? _setPlatformActive(bool active,
-      {Completer<void>? playCompleter, bool force = false}) {
+      {Completer<void>? playCompleter,
+      bool force = false,
+      bool initializeOnly = false}) {
     if (_disposed) return null;
     if (!force && (active == _active)) return _loadFuture;
-    _platformLoading = active;
+    _platformLoading = active && !initializeOnly;
 
     // Warning! Tricky async code lies ahead.
     // (This should definitely be made less tricky)
@@ -1868,11 +2270,16 @@ class AudioPlayer {
           errorCode: message.errorCode,
           errorMessage: message.errorMessage,
           backendRetryable: matchingError?.backendRetryable ?? false,
+          manifestHttpStatus: matchingError?.manifestHttpStatus,
+          networkTransportFailure:
+              matchingError?.networkTransportFailure ?? false,
           mediaOriginBlocked: matchingError?.mediaOriginBlocked ?? false,
           nadekoMediaRefused: matchingError?.nadekoMediaRefused ?? false,
+          mediaAccessRefused: matchingError?.mediaAccessRefused ?? false,
           uploadUnavailable: matchingError?.uploadUnavailable ?? false,
           renditionUnplayable: matchingError?.renditionUnplayable ?? false,
           hasInstanceCooldown: matchingError?.hasInstanceCooldown ?? false,
+          androidMediaFailure: matchingError?.androidMediaFailure,
         );
         _loadFuture = Future.value(newPlaybackEvent.duration);
         if (newPlaybackEvent == playbackEvent) {
@@ -1908,6 +2315,8 @@ class AudioPlayer {
         return platform;
       }
 
+      Map<String, Object>? musicOptions;
+      AndroidAudioAttributes? initialMusicAttributes;
       final platform = await _lock.synchronized(() async {
         final oldPlatform = _platformValue;
         // Strangely, this throws "Cannot complete a future with itself" when
@@ -1925,6 +2334,28 @@ class AudioPlayer {
           if (oldPlatform != null && oldPlatform is! _IdleAudioPlayer) {
             await _disposePlatform(oldPlatform);
           }
+        }
+        if (active && !_disposed && _useAndroidMusicStartup) {
+          if (_androidApplyAudioAttributes) {
+            final session = await AudioSession.instance;
+            _androidAudioAttributes ??=
+                session.configuration?.androidAudioAttributes;
+          }
+          checkInterruption();
+          final attributes = initialMusicAttributes = _androidAudioAttributes;
+          musicOptions = {
+            'volume': volume,
+            'speed': speed,
+            'pitch': pitch,
+            'skipSilence': skipSilenceEnabled,
+            'loopMode': loopMode.index,
+            'shuffleModeEnabled': shuffleModeEnabled,
+            if (attributes != null) ...{
+              'contentType': attributes.contentType.index,
+              'flags': attributes.flags.value,
+              'usage': attributes.usage.value,
+            },
+          };
         }
         // During initialisation, we must only use this platform reference in case
         // _platform is updated again during initialisation.
@@ -1947,6 +2378,8 @@ class AudioPlayer {
                 androidAudioOffloadPreferences:
                     _androidAudioOffloadPreferences?._toMessage(),
                 useLazyPreparation: _playlist.useLazyPreparation,
+                warmMusicDecoders: initializeOnly || _useAndroidMusicStartup,
+                androidMusicPlayerOptions: musicOptions,
                 androidMusicGain: androidMusicGainEnabled &&
                         !kIsWeb &&
                         defaultTargetPlatform == TargetPlatform.android
@@ -1981,13 +2414,15 @@ class AudioPlayer {
         // To avoid a glitch in ExoPlayer, ensure that any requested audio
         // attributes are set before loading the audio source.
         if (_isAndroid() || _isUnitTest()) {
-          if (_androidApplyAudioAttributes) {
+          if (musicOptions == null && _androidApplyAudioAttributes) {
             final audioSession = await AudioSession.instance;
             if (checkInterruption()) return inactiveResult(platform);
             _androidAudioAttributes ??=
                 audioSession.configuration?.androidAudioAttributes;
           }
-          if (_androidAudioAttributes != null) {
+          if (_androidAudioAttributes != null &&
+              (musicOptions == null ||
+                  _androidAudioAttributes != initialMusicAttributes)) {
             await _internalSetAndroidAudioAttributes(
                 platform, _androidAudioAttributes!);
             if (checkInterruption()) return inactiveResult(platform);
@@ -2000,31 +2435,58 @@ class AudioPlayer {
                   enabled: automaticallyWaitsToMinimizeStalling));
           if (checkInterruption()) return inactiveResult(platform);
         }
-        await platform.setVolume(SetVolumeRequest(volume: volume));
-        if (checkInterruption()) return inactiveResult(platform);
-        await platform.setSpeed(SetSpeedRequest(speed: speed));
-        if (checkInterruption()) return inactiveResult(platform);
-        try {
-          await platform.setPitch(SetPitchRequest(pitch: pitch));
-        } catch (e) {
-          // setPitch not supported on this platform.
+        final bundledMusicOptions = musicOptions;
+        if (bundledMusicOptions == null ||
+            bundledMusicOptions['volume'] != volume) {
+          await platform.setVolume(SetVolumeRequest(volume: volume));
+          if (checkInterruption()) return inactiveResult(platform);
         }
-        if (checkInterruption()) return inactiveResult(platform);
-        try {
-          await platform.setSkipSilence(
-              SetSkipSilenceRequest(enabled: skipSilenceEnabled));
-        } catch (e) {
-          // setSkipSilence not supported on this platform.
+        // Initializing an empty Android player creates a fresh ExoPlayer.
+        // Volume above ensures it is constructed even without attributes.
+        // Avoid five channel round trips for settings it already has.
+        if (bundledMusicOptions == null
+            ? !initializeOnly || speed != 1.0
+            : bundledMusicOptions['speed'] != speed) {
+          await platform.setSpeed(SetSpeedRequest(speed: speed));
+          if (checkInterruption()) return inactiveResult(platform);
         }
-        if (checkInterruption()) return inactiveResult(platform);
-        await platform.setLoopMode(SetLoopModeRequest(
-            loopMode: LoopModeMessage.values[loopMode.index]));
-        if (checkInterruption()) return inactiveResult(platform);
-        await platform.setShuffleMode(SetShuffleModeRequest(
-            shuffleMode: shuffleModeEnabled
-                ? ShuffleModeMessage.all
-                : ShuffleModeMessage.none));
-        if (checkInterruption()) return inactiveResult(platform);
+        if (bundledMusicOptions == null
+            ? !initializeOnly || pitch != 1.0
+            : bundledMusicOptions['pitch'] != pitch) {
+          try {
+            await platform.setPitch(SetPitchRequest(pitch: pitch));
+          } catch (e) {
+            // setPitch not supported on this platform.
+          }
+          if (checkInterruption()) return inactiveResult(platform);
+        }
+        if (bundledMusicOptions == null
+            ? !initializeOnly || skipSilenceEnabled
+            : bundledMusicOptions['skipSilence'] != skipSilenceEnabled) {
+          try {
+            await platform.setSkipSilence(
+                SetSkipSilenceRequest(enabled: skipSilenceEnabled));
+          } catch (e) {
+            // setSkipSilence not supported on this platform.
+          }
+          if (checkInterruption()) return inactiveResult(platform);
+        }
+        if (bundledMusicOptions == null
+            ? !initializeOnly || loopMode != LoopMode.off
+            : bundledMusicOptions['loopMode'] != loopMode.index) {
+          await platform.setLoopMode(SetLoopModeRequest(
+              loopMode: LoopModeMessage.values[loopMode.index]));
+          if (checkInterruption()) return inactiveResult(platform);
+        }
+        if (bundledMusicOptions == null
+            ? !initializeOnly || shuffleModeEnabled
+            : bundledMusicOptions['shuffleModeEnabled'] != shuffleModeEnabled) {
+          await platform.setShuffleMode(SetShuffleModeRequest(
+              shuffleMode: shuffleModeEnabled
+                  ? ShuffleModeMessage.all
+                  : ShuffleModeMessage.none));
+          if (checkInterruption()) return inactiveResult(platform);
+        }
         if (kIsWeb) {
           if (_webCrossOrigin != null) {
             await platform.setWebCrossOrigin(SetWebCrossOriginRequest(
@@ -2043,13 +2505,17 @@ class AudioPlayer {
           await audioEffect._activate(platform);
           if (checkInterruption()) return inactiveResult(platform);
         }
-        if (playing) {
+        if (playing && !initializeOnly) {
           _sendPlayRequest(platform, playCompleter);
         }
       }
 
       subscribeToEvents(platform);
 
+      if (initializeOnly) {
+        durationCompleter.complete(null);
+        return platform;
+      }
       try {
         final initialSeekValues = pluginLoadRequest?.initialSeekValues ??
             (index: currentIndex, position: position);
@@ -2100,9 +2566,10 @@ class AudioPlayer {
   Exception _convertException(PlatformException e) {
     const kUnknownErrorCode = 9999999;
     const kInterruptedErrorCode = 10000000;
-    final details =
-        (e.details as Map<dynamic, dynamic>?)?.cast<String, dynamic>();
-    final index = details?['index'] as int? ?? currentIndex;
+    final payload = e.details;
+    final details = payload is Map ? payload : null;
+    final nativeIndex = details?['index'];
+    final index = nativeIndex is int ? nativeIndex : currentIndex;
     final code = int.tryParse(e.code);
     if (code == null) {
       if (e.code == 'abort') {
@@ -2119,14 +2586,29 @@ class AudioPlayer {
               ? Duration(milliseconds: retryAfterMillis)
               : null,
           backendRetryable: details?['backendRetryable'] == true,
+          manifestHttpStatus: switch (details?['manifestHttpStatus']) {
+            int code when code >= 502 && code <= 504 => code,
+            _ => null,
+          },
+          networkTransportFailure: details?['networkTransportFailure'] == true,
           mediaOriginBlocked: details?['mediaOriginBlocked'] == true,
           nadekoMediaRefused: details?['nadekoMediaRefused'] == true,
+          mediaAccessRefused: details?['mediaAccessRefused'] == true,
           uploadUnavailable: details?['uploadUnavailable'] == true,
           renditionUnplayable: details?['renditionUnplayable'] == true,
-          hasInstanceCooldown: details?['hasInstanceCooldown'] == true);
+          hasInstanceCooldown: details?['hasInstanceCooldown'] == true,
+          androidMediaFailure: switch (details?['androidMediaFailure']) {
+            'decoder' => AndroidMediaFailure.decoder,
+            'invalidProgressiveMedia' =>
+              AndroidMediaFailure.invalidProgressiveMedia,
+            _ => null,
+          });
     }
   }
 }
+
+/// Native Android classification independent of the legacy ExoPlayer type.
+enum AndroidMediaFailure { decoder, invalidProgressiveMedia }
 
 /// Captures the details of any error accessing, loading or playing an audio
 /// source, including an invalid or inaccessible URL, or an audio encoding that
@@ -2148,11 +2630,20 @@ class PlayerException implements Exception {
   /// transport or gateway failure. Other errors default to false.
   final bool backendRetryable;
 
+  /// A transient HTTP status from the requested DASH manifest itself.
+  final int? manifestHttpStatus;
+
+  /// A socket, DNS or connection timeout, independent of any HTTP response.
+  final bool networkTransportFailure;
+
   /// True when the instance's media request crossed its allowed origin.
   final bool mediaOriginBlocked;
 
   /// The native media response identified Nadeko's disabled endpoint.
   final bool nadekoMediaRefused;
+
+  /// The progressive media endpoint returned a plain, non-authentication 403.
+  final bool mediaAccessRefused;
 
   /// Server cooldown reported when an Android audio source fails to load.
   final Duration? retryAfter;
@@ -2167,13 +2658,19 @@ class PlayerException implements Exception {
   /// The server rate-limited playback or supplied a Retry-After header.
   final bool hasInstanceCooldown;
 
+  final AndroidMediaFailure? androidMediaFailure;
+
   PlayerException(this.code, this.message, this.index,
       {this.backendRetryable = false,
+      this.manifestHttpStatus,
+      this.networkTransportFailure = false,
       this.mediaOriginBlocked = false,
       this.nadekoMediaRefused = false,
+      this.mediaAccessRefused = false,
       this.uploadUnavailable = false,
       this.renditionUnplayable = false,
       this.hasInstanceCooldown = false,
+      this.androidMediaFailure,
       this.retryAfter});
 
   @override
@@ -2347,14 +2844,20 @@ class PlaybackEvent {
 
   /// Whether this error was identified as a transient backend failure.
   final bool backendRetryable;
+  final int? manifestHttpStatus;
+
+  /// A socket, DNS or connection timeout, independent of any HTTP response.
+  final bool networkTransportFailure;
 
   /// Whether the native transport blocked a different media origin.
   final bool mediaOriginBlocked;
 
   final bool nadekoMediaRefused;
+  final bool mediaAccessRefused;
   final bool uploadUnavailable;
   final bool renditionUnplayable;
   final bool hasInstanceCooldown;
+  final AndroidMediaFailure? androidMediaFailure;
 
   PlaybackEvent({
     this.processingState = ProcessingState.idle,
@@ -2368,11 +2871,15 @@ class PlaybackEvent {
     this.errorCode,
     this.errorMessage,
     this.backendRetryable = false,
+    this.manifestHttpStatus,
+    this.networkTransportFailure = false,
     this.mediaOriginBlocked = false,
     this.nadekoMediaRefused = false,
+    this.mediaAccessRefused = false,
     this.uploadUnavailable = false,
     this.renditionUnplayable = false,
     this.hasInstanceCooldown = false,
+    this.androidMediaFailure,
   }) : updateTime = updateTime ?? DateTime.now();
 
   /// Returns a copy of this event with given properties replaced.
@@ -2388,11 +2895,15 @@ class PlaybackEvent {
     int? errorCode,
     String? errorMessage,
     bool? backendRetryable,
+    int? manifestHttpStatus,
+    bool? networkTransportFailure,
     bool? mediaOriginBlocked,
     bool? nadekoMediaRefused,
+    bool? mediaAccessRefused,
     bool? uploadUnavailable,
     bool? renditionUnplayable,
     bool? hasInstanceCooldown,
+    AndroidMediaFailure? androidMediaFailure,
   }) =>
       PlaybackEvent(
         processingState: processingState ?? this.processingState,
@@ -2407,11 +2918,16 @@ class PlaybackEvent {
         errorCode: errorCode ?? this.errorCode,
         errorMessage: errorMessage ?? this.errorMessage,
         backendRetryable: backendRetryable ?? this.backendRetryable,
+        manifestHttpStatus: manifestHttpStatus ?? this.manifestHttpStatus,
+        networkTransportFailure:
+            networkTransportFailure ?? this.networkTransportFailure,
         mediaOriginBlocked: mediaOriginBlocked ?? this.mediaOriginBlocked,
         nadekoMediaRefused: nadekoMediaRefused ?? this.nadekoMediaRefused,
+        mediaAccessRefused: mediaAccessRefused ?? this.mediaAccessRefused,
         uploadUnavailable: uploadUnavailable ?? this.uploadUnavailable,
         renditionUnplayable: renditionUnplayable ?? this.renditionUnplayable,
         hasInstanceCooldown: hasInstanceCooldown ?? this.hasInstanceCooldown,
+        androidMediaFailure: androidMediaFailure ?? this.androidMediaFailure,
       );
 
   @override
@@ -2427,11 +2943,15 @@ class PlaybackEvent {
         errorCode,
         errorMessage,
         backendRetryable,
+        manifestHttpStatus,
+        networkTransportFailure,
         mediaOriginBlocked,
         nadekoMediaRefused,
+        mediaAccessRefused,
         uploadUnavailable,
         renditionUnplayable,
         hasInstanceCooldown,
+        androidMediaFailure,
       );
 
   @override
@@ -2449,11 +2969,15 @@ class PlaybackEvent {
       errorCode == other.errorCode &&
       errorMessage == other.errorMessage &&
       backendRetryable == other.backendRetryable &&
+      manifestHttpStatus == other.manifestHttpStatus &&
+      networkTransportFailure == other.networkTransportFailure &&
       mediaOriginBlocked == other.mediaOriginBlocked &&
       nadekoMediaRefused == other.nadekoMediaRefused &&
+      mediaAccessRefused == other.mediaAccessRefused &&
       uploadUnavailable == other.uploadUnavailable &&
       renditionUnplayable == other.renditionUnplayable &&
-      hasInstanceCooldown == other.hasInstanceCooldown;
+      hasInstanceCooldown == other.hasInstanceCooldown &&
+      androidMediaFailure == other.androidMediaFailure;
 
   @override
   String toString() =>
@@ -3109,6 +3633,33 @@ abstract class AudioSource {
     }
   }
 
+  /// Creates a network source preserving the signed query supplied by the
+  /// caller. Dart's [Uri] normalizes the case of percent escapes and decodes
+  /// escaped unreserved characters even when the query is never edited.
+  static UriAudioSource network(String url,
+      {Map<String, String>? headers,
+      Map<String, Object?>? playbackCache,
+      Map<String, Object?>? mediaCompanions,
+      bool progressiveOnly = false}) {
+    final parsed = Uri.parse(url);
+    if (!(parsed.isScheme('https') || parsed.isScheme('http')) ||
+        parsed.host.isEmpty ||
+        parsed.userInfo.isNotEmpty) {
+      throw const FormatException('Expected a network media URI');
+    }
+    final source = progressiveOnly
+        ? ProgressiveAudioSource(parsed,
+            headers: headers,
+            playbackCache: playbackCache,
+            mediaCompanions: mediaCompanions)
+        : uri(parsed,
+            headers: headers,
+            playbackCache: playbackCache,
+            mediaCompanions: mediaCompanions);
+    source._preserveNetworkUrl(url);
+    return source;
+  }
+
   /// Convenience method to create an audio source for a file.
   ///
   /// This is equivalent to:
@@ -3199,6 +3750,29 @@ abstract class UriAudioSource extends IndexedAudioSource {
   /// Per-source Android media origins. Passed only to the native transport.
   final Map<String, Object?>? mediaCompanions;
   Uri? _overrideUri;
+  String? _networkUrl;
+
+  void _preserveNetworkUrl(String url) {
+    if (!(uri.isScheme('https') || uri.isScheme('http')) ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
+      throw const FormatException('Expected a network media URI');
+    }
+    if (uri.hasQuery && !RegExp(r'[^\x21-\x7e]').hasMatch(url)) {
+      final normalized = uri.toString();
+      final fragment = normalized.indexOf('#');
+      final rawFragment = url.indexOf('#');
+      _networkUrl = normalized.substring(0, normalized.indexOf('?')) +
+          url.substring(
+              url.indexOf('?'), rawFragment < 0 ? url.length : rawFragment) +
+          (fragment < 0 ? '' : normalized.substring(fragment));
+    }
+  }
+
+  /// Original source address, before a local asset or header-proxy override.
+  String get sourceUrl => _networkUrl ?? uri.toString();
+
+  String get _effectiveUrl => _overrideUri?.toString() ?? sourceUrl;
 
   UriAudioSource(this.uri,
       {this.headers, this.mediaCompanions, dynamic tag, Duration? duration})
@@ -3314,7 +3888,7 @@ class ProgressiveAudioSource extends UriAudioSource {
   @override
   AudioSourceMessage _toMessage() => _CachedProgressiveAudioSourceMessage(
         id: _id,
-        uri: _effectiveUri.toString(),
+        uri: _effectiveUrl,
         headers: _mergedHeaders,
         tag: tag,
         options: options?._toMessage(),
@@ -3381,39 +3955,91 @@ class _PodcastAudioSourceMessage extends ProgressiveAudioSourceMessage {
 /// your device to forward HTTP requests with headers included.
 class DashAudioSource extends UriAudioSource {
   final Map<String, Object?>? playbackCache;
+
+  /// A static MPD already resolved by the app. Android parses it against the
+  /// original source URI and loads its segments through the normal transport.
+  final String? inlineDashManifest;
+  final String? preferredAudioLanguage;
+  final String? preferredAudioLabel;
+  final String? preferredAudioAdaptationSetId;
+
   DashAudioSource(super.uri,
       {super.headers,
       super.tag,
       super.duration,
       super.mediaCompanions,
-      this.playbackCache});
+      this.playbackCache,
+      this.inlineDashManifest,
+      this.preferredAudioLanguage,
+      this.preferredAudioLabel,
+      this.preferredAudioAdaptationSetId});
+
+  factory DashAudioSource.network(String url,
+      {Map<String, String>? headers,
+      dynamic tag,
+      Map<String, Object?>? playbackCache,
+      Map<String, Object?>? mediaCompanions,
+      String? inlineDashManifest,
+      String? preferredAudioLanguage,
+      String? preferredAudioLabel,
+      String? preferredAudioAdaptationSetId}) {
+    return DashAudioSource(Uri.parse(url),
+        headers: headers,
+        tag: tag,
+        playbackCache: playbackCache,
+        mediaCompanions: mediaCompanions,
+        inlineDashManifest: inlineDashManifest,
+        preferredAudioLanguage: preferredAudioLanguage,
+        preferredAudioLabel: preferredAudioLabel,
+        preferredAudioAdaptationSetId: preferredAudioAdaptationSetId)
+      .._preserveNetworkUrl(url);
+  }
 
   @override
   AudioSourceMessage _toMessage() => _CachedDashAudioSourceMessage(
         id: _id,
-        uri: _effectiveUri.toString(),
+        uri: _effectiveUrl,
         headers: _mergedHeaders,
         tag: tag,
         playbackCache: playbackCache,
         mediaCompanions: mediaCompanions,
+        inlineDashManifest: inlineDashManifest,
+        preferredAudioLanguage: preferredAudioLanguage,
+        preferredAudioLabel: preferredAudioLabel,
+        preferredAudioAdaptationSetId: preferredAudioAdaptationSetId,
       );
 }
 
 class _CachedDashAudioSourceMessage extends DashAudioSourceMessage {
   final Map<String, Object?>? playbackCache;
   final Map<String, Object?>? mediaCompanions;
+  final String? inlineDashManifest;
+  final String? preferredAudioLanguage;
+  final String? preferredAudioLabel;
+  final String? preferredAudioAdaptationSetId;
   _CachedDashAudioSourceMessage(
       {required super.id,
       required super.uri,
       super.headers,
       super.tag,
       this.playbackCache,
-      this.mediaCompanions});
+      this.mediaCompanions,
+      this.inlineDashManifest,
+      this.preferredAudioLanguage,
+      this.preferredAudioLabel,
+      this.preferredAudioAdaptationSetId});
   @override
   Map<dynamic, dynamic> toMap() => super.toMap()
     ..addAll({
       if (playbackCache != null) 'playbackCache': playbackCache,
-      if (mediaCompanions != null) 'mediaCompanions': mediaCompanions
+      if (mediaCompanions != null) 'mediaCompanions': mediaCompanions,
+      if (inlineDashManifest != null) 'inlineDashManifest': inlineDashManifest,
+      if (preferredAudioLanguage != null)
+        'preferredAudioLanguage': preferredAudioLanguage,
+      if (preferredAudioLabel != null)
+        'preferredAudioLabel': preferredAudioLabel,
+      if (preferredAudioAdaptationSetId != null)
+        'preferredAudioAdaptationSetId': preferredAudioAdaptationSetId,
     });
 }
 
@@ -3432,39 +4058,70 @@ class _CachedDashAudioSourceMessage extends DashAudioSourceMessage {
 /// your device to forward HTTP requests with headers included.
 class HlsAudioSource extends UriAudioSource {
   final Map<String, Object?>? playbackCache;
+  final String? preferredAudioLanguage;
+  final String? preferredAudioLabel;
   HlsAudioSource(super.uri,
       {super.headers,
       super.tag,
       super.duration,
       super.mediaCompanions,
-      this.playbackCache});
+      this.playbackCache,
+      this.preferredAudioLanguage,
+      this.preferredAudioLabel});
+
+  factory HlsAudioSource.network(String url,
+      {Map<String, String>? headers,
+      dynamic tag,
+      Map<String, Object?>? playbackCache,
+      Map<String, Object?>? mediaCompanions,
+      String? preferredAudioLanguage,
+      String? preferredAudioLabel}) {
+    return HlsAudioSource(Uri.parse(url),
+        headers: headers,
+        tag: tag,
+        playbackCache: playbackCache,
+        mediaCompanions: mediaCompanions,
+        preferredAudioLanguage: preferredAudioLanguage,
+        preferredAudioLabel: preferredAudioLabel)
+      .._preserveNetworkUrl(url);
+  }
 
   @override
   AudioSourceMessage _toMessage() => _CachedHlsAudioSourceMessage(
         id: _id,
-        uri: _effectiveUri.toString(),
+        uri: _effectiveUrl,
         headers: _mergedHeaders,
         tag: tag,
         playbackCache: playbackCache,
         mediaCompanions: mediaCompanions,
+        preferredAudioLanguage: preferredAudioLanguage,
+        preferredAudioLabel: preferredAudioLabel,
       );
 }
 
 class _CachedHlsAudioSourceMessage extends HlsAudioSourceMessage {
   final Map<String, Object?>? playbackCache;
   final Map<String, Object?>? mediaCompanions;
+  final String? preferredAudioLanguage;
+  final String? preferredAudioLabel;
   _CachedHlsAudioSourceMessage(
       {required super.id,
       required super.uri,
       super.headers,
       super.tag,
       this.playbackCache,
-      this.mediaCompanions});
+      this.mediaCompanions,
+      this.preferredAudioLanguage,
+      this.preferredAudioLabel});
   @override
   Map<dynamic, dynamic> toMap() => super.toMap()
     ..addAll({
       if (playbackCache != null) 'playbackCache': playbackCache,
-      if (mediaCompanions != null) 'mediaCompanions': mediaCompanions
+      if (mediaCompanions != null) 'mediaCompanions': mediaCompanions,
+      if (preferredAudioLanguage != null)
+        'preferredAudioLanguage': preferredAudioLanguage,
+      if (preferredAudioLabel != null)
+        'preferredAudioLabel': preferredAudioLabel,
     });
 }
 

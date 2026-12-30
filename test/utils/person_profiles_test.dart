@@ -36,6 +36,49 @@ void main() {
 
   tearDown(() => database.close());
 
+  test('overlapping history cleanups keep the newest searches', () async {
+    await database
+        .saveSetting(SettingsValue(searchHistoryLimitSettingName, '2'));
+    for (var i = 0; i < 6; i++) {
+      await database.searchHistoryStore
+          .record('query $i')
+          .put(database.db, SearchHistoryItem('query $i', i).toJson());
+    }
+    await Future.wait([
+      database.clearExcessSearchHistory(),
+      database.clearExcessSearchHistory(),
+    ]);
+    expect(database.getSearchHistory(), ['query 5', 'query 4']);
+  });
+
+  test('a burst of search submissions keeps the last distinct queries',
+      () async {
+    await database
+        .saveSetting(SettingsValue(searchHistoryLimitSettingName, '3'));
+    await Future.wait([
+      for (final query in ['d', 'c', 'b', 'a', 'c', 'e'])
+        database.addToSearchHistory(SearchHistoryItem(query, 0)),
+    ]);
+    expect(database.getSearchHistory(), ['e', 'c', 'a']);
+  });
+
+  test('search order survives a clock change and a repeat at the limit',
+      () async {
+    await database
+        .saveSetting(SettingsValue(searchHistoryLimitSettingName, '2'));
+    final tomorrow =
+        DateTime.now().add(const Duration(days: 1)).millisecondsSinceEpoch;
+    await database.searchHistoryStore
+        .record('a')
+        .put(database.db, SearchHistoryItem('a', tomorrow).toJson());
+    await database.addToSearchHistory(SearchHistoryItem('b', 0));
+    expect(database.getSearchHistory(), ['b', 'a']);
+    await database.addToSearchHistory(SearchHistoryItem('a', 0));
+    expect(database.getSearchHistory(), ['a', 'b']);
+    await database.addToSearchHistory(SearchHistoryItem('c', 0));
+    expect(database.getSearchHistory(), ['c', 'a']);
+  });
+
   test('legacy stores become one Default library without rewriting accounts',
       () async {
     final directory = await Directory.systemTemp.createTemp('videre-profiles-');
@@ -308,6 +351,46 @@ void main() {
     await expectLater(
         database.forProfile('default').useProfile(person.id), throwsStateError);
     expect(database.profileId, 'default');
+  });
+
+  test('settings retain stored names, profile visibility and public order',
+      () async {
+    final second = await database.createProfile('Second');
+    final first = database.forProfile(PersonProfile.defaultId);
+    final other = database.forProfile(second.id);
+    Future<void> put(
+            SembastSqfDb owner, String key, String name, String value) =>
+        owner.settingsStore
+            .record(key)
+            .put(owner.db, SettingsValue(name, value).toJson());
+    await put(first, 'a-device', forceTvUiSettingName, 'first shared');
+    await put(first, 'b-personal', 'unknown legacy name', 'default');
+    await put(first, 'c-note', '${watchNotesSettingPrefix}hidden', 'note');
+    await put(first, 'd-cache', musicPublicDiscoverCacheSettingName, 'hidden');
+    await put(first, 'e-personal', 'another', 'default');
+    await put(first, 'f-alias', forceTvUiSettingName, 'later shared');
+    await put(other, 'a-shadow', forceTvUiSettingName, 'hidden');
+    await put(other, 'b-cache', musicDiscoverCacheSettingName, 'hidden');
+    await put(other, 'c-cache', videoForYouCacheSettingName, 'hidden');
+    await put(other, 'd-personal', 'unknown legacy name', 'other');
+    await put(other, 'e-note', '${watchNotesSettingPrefix}hidden', 'note');
+    List<(String, String)> visible(SembastSqfDb owner) =>
+        owner.getAllSettings().map((s) => (s.name, s.value)).toList();
+    final shared = [
+      (forceTvUiSettingName, 'first shared'),
+      (forceTvUiSettingName, 'later shared')
+    ];
+    final defaultSettings = [
+      ('unknown legacy name', 'default'),
+      ('another', 'default'),
+      ...shared
+    ];
+    final otherSettings = [('unknown legacy name', 'other'), ...shared];
+    expect(visible(database), defaultSettings);
+    expect(visible(other), otherSettings);
+    await database.useProfile(second.id);
+    expect(visible(database), otherSettings);
+    expect(visible(first), defaultSettings);
   });
 
   test('profile deletion rejects the active, missing and last profiles',

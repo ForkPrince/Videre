@@ -15,6 +15,7 @@ import '../../../music/models/music_mini_player_preferences.dart';
 import '../../../music/models/music_song_row_swipe_action.dart';
 import '../../../music/models/music_song_tap_queue_scope.dart';
 import '../../../music/models/music_player_appearance.dart';
+import '../../../music/models/music_similar_radio_preferences.dart';
 import '../../../music/models/song_transition.dart';
 import '../../../music/services/music_community_cover_preferences.dart';
 import '../../../music/services/music_lyrics_preferences.dart';
@@ -25,11 +26,13 @@ import '../../../music/views/components/music_starter_artists.dart';
 import '../../../player/models/music_audio_quality.dart';
 import '../../../player/states/player.dart';
 import '../../models/music_unavailable_song_action.dart';
-import '../../../utils.dart' show selectKeys;
+import '../../../utils.dart' show selectKeyShortcuts;
 import '../../models/db/settings.dart' show musicQueuePrefetchCounts;
 import '../../models/music_settings_group.dart';
 import '../../states/settings.dart';
 import 'music_artwork_cache_settings.dart';
+
+typedef _ChoiceTarget = ({String id, FocusNode? focusNode});
 
 class MusicProviderSettings extends StatelessWidget {
   const MusicProviderSettings({
@@ -48,85 +51,22 @@ class MusicProviderSettings extends StatelessWidget {
   FocusNode? _focusFor(String setting) =>
       focusedSetting == setting ? settingFocusNode : null;
 
+  _ChoiceTarget _choiceTarget(String id) =>
+      (id: id, focusNode: _focusFor('$id-setting'));
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => Shortcuts(
+        shortcuts: selectKeyShortcuts,
+        // Retire the old group's selectors even if the new group has none.
+        child: Builder(key: ValueKey(group), builder: _buildRows),
+      );
+
+  Widget _buildRows(BuildContext context) {
     final locals = AppLocalizations.of(context)!;
-    final (mode, seconds, preserveAlbumTransitions) =
-        context.select((SettingsCubit settings) => (
-              settings.state.songTransitionMode,
-              settings.state.songTransitionSeconds,
-              settings.state.preserveAlbumTransitions,
-            ));
     final settings = context.read<SettingsCubit>();
-    final quality = context.select(
-        (SettingsCubit settings) => settings.state.musicStreamingQuality);
-    final prefetchCount = context.select(
-        (SettingsCubit settings) => settings.state.musicQueuePrefetchCount);
-    final (songTapScope, collectionDetailTapScope, retainShuffle) =
-        context.select((SettingsCubit settings) => (
-              settings.state.musicSongTapQueueScope,
-              settings.state.musicCollectionDetailSongTapQueueScope,
-              settings.state.musicRetainShuffleOnSongTap,
-            ));
-    final (previousTrack, pauseAtRepeat, keepPausedOnSkip) =
-        context.select((SettingsCubit settings) => (
-              settings.state.musicPreviousTrackPolicy,
-              settings.state.musicPauseAtRepeat,
-              settings.state.musicKeepPausedOnSkip,
-            ));
-    final (
-      resumeAfterAudioFocusLoss,
-      pauseAtZeroVolume,
-      resumeOnVolumeRise,
-      autoReconnect,
-      resumeOnBluetoothReconnect,
-      unavailableSongAction,
-    ) = context.select((SettingsCubit settings) => (
-          settings.state.musicResumeAfterAudioFocusLoss,
-          settings.state.musicPauseAtZeroVolume,
-          settings.state.musicResumeOnVolumeRise,
-          settings.state.musicAutoReconnect,
-          settings.state.musicResumeOnBluetoothReconnect,
-          settings.state.musicUnavailableSongAction,
-        ));
-    final (rememberQueueAfterRestart, taskRemoval, audioOffload) =
-        context.select((SettingsCubit settings) => (
-              settings.state.musicRememberQueueAfterRestart,
-              settings.state.musicTaskRemoval,
-              settings.state.musicAudioOffload,
-            ));
-    final screenPrivacy = context
-        .select((SettingsCubit settings) => settings.state.musicScreenPrivacy);
-    final wiredHeadsetAutoplay = context.select(
-        (SettingsCubit settings) => settings.state.musicWiredHeadsetAutoplay);
-    final (
-      miniLayout,
-      miniShortcut,
-      miniLyrics,
-      artworkSwipe,
-      artworkDoubleTapSeek
-    ) = context.select((SettingsCubit settings) => (
-          settings.state.musicMiniPlayerLayout,
-          settings.state.musicMiniPlayerShortcut,
-          settings.state.musicMiniPlayerLyrics,
-          settings.state.musicArtworkSwipe,
-          settings.state.musicArtworkDoubleTapSeek,
-        ));
     final appCubit = context.watch<AppCubit>();
     final app = appCubit.state;
     final database = db;
-    final musicSound = context.read<PlayerCubit?>()?.musicSound;
-    final (swipeTowardEnd, swipeTowardStart) =
-        context.select((SettingsCubit settings) => (
-              settings.state.musicSongSwipeTowardEnd,
-              settings.state.musicSongSwipeTowardStart,
-            ));
-    final rtl = Directionality.of(context) == TextDirection.rtl;
-    String rowSwipeLabel(MusicSongRowSwipeAction action) => switch (action) {
-          MusicSongRowSwipeAction.off => locals.musicSongRowSwipeOff,
-          MusicSongRowSwipeAction.playNext => locals.playNext,
-          MusicSongRowSwipeAction.addToQueue => locals.addToQueueList,
-        };
     bool canChangePreference() {
       if (!context.mounted || appCubit.isClosed || !identical(db, database)) {
         return false;
@@ -154,6 +94,71 @@ class MusicProviderSettings extends StatelessWidget {
       };
     }
 
+    Widget toggle(
+      String id, {
+      required IconData icon,
+      required String title,
+      String? help,
+      required bool value,
+      required Future<void> Function(bool) save,
+    }) =>
+        SwitchListTile(
+          key: ValueKey(id),
+          focusNode: _focusFor(id),
+          secondary: Icon(icon),
+          title: Text(title),
+          subtitle: help == null ? null : Text(help),
+          value: value,
+          onChanged: onPreferenceChanged(save),
+        );
+
+    Widget providerToggle(
+      String id, {
+      required IconData icon,
+      required String title,
+      required String help,
+      required ValueListenable<int> revision,
+      required bool Function() read,
+      required Future<void> Function(bool, {String? expectedProfileId}) write,
+    }) =>
+        ValueListenableBuilder<int>(
+          valueListenable: revision,
+          builder: (context, _, child) => toggle(
+            id,
+            icon: icon,
+            title: title,
+            help: help,
+            value: database.profileId == app.profileId && read(),
+            save: (value) => write(value, expectedProfileId: app.profileId),
+          ),
+        );
+
+    Widget manualCrossfadeChoice({
+      required String id,
+      required String title,
+      required String help,
+      required int seconds,
+      required Future<void> Function(int) save,
+    }) =>
+        _MusicChoice<int>(
+          target: _choiceTarget(id),
+          icon: Icons.multitrack_audio_rounded,
+          title: title,
+          dialogHelp: help,
+          values: [
+            manualCrossfadeOffSeconds,
+            for (var value = minSongTransitionSeconds;
+                value <= maxSongTransitionSeconds;
+                value++)
+              value,
+          ],
+          read: () => seconds,
+          label: (value) => value == manualCrossfadeOffSeconds
+              ? locals.musicQueuePrefetchOff
+              : locals.musicTransitionSeconds(value),
+          save: save,
+        );
+
     String modeLabel(SongTransitionMode value) => switch (value) {
           SongTransitionMode.seamless => locals.musicTransitionSeamless,
           SongTransitionMode.pause => locals.musicTransitionPause,
@@ -168,23 +173,41 @@ class MusicProviderSettings extends StatelessWidget {
           MusicSongTapQueueScope.artist => locals.musicSongTapArtist,
           MusicSongTapQueueScope.genre => locals.musicSongTapGenre,
         };
-    return Column(mainAxisSize: MainAxisSize.min, children: [
-      if (group == null || group == MusicSettingsGroup.playbackAndSound) ...[
+    final rows = <Widget>[];
+    if (group == null || group == MusicSettingsGroup.playbackAndSound) {
+      final musicSound = context.read<PlayerCubit?>()?.musicSound;
+      final playback = context.select((SettingsCubit cubit) {
+        final state = cubit.state;
+        return (
+          mode: state.songTransitionMode,
+          seconds: state.songTransitionSeconds,
+          preserveAlbumTransitions: state.preserveAlbumTransitions,
+          manualReadySeconds: state.manualReadyCrossfadeSeconds,
+          manualLoadingSeconds: state.manualLoadingCrossfadeSeconds,
+          quality: state.musicStreamingQuality,
+          resumeAfterAudioFocusLoss: state.musicResumeAfterAudioFocusLoss,
+          pauseAtZeroVolume: state.musicPauseAtZeroVolume,
+          resumeOnVolumeRise: state.musicResumeOnVolumeRise,
+          autoReconnect: state.musicAutoReconnect,
+          resumeOnBluetoothReconnect: state.musicResumeOnBluetoothReconnect,
+          taskRemoval: state.musicTaskRemoval,
+          audioOffload: state.musicAudioOffload,
+          wiredHeadsetAutoplay: state.musicWiredHeadsetAutoplay,
+        );
+      });
+      rows.addAll([
         _MusicChoice<MusicStreamingQuality>(
-          tileKey: const ValueKey('music-streaming-quality-setting'),
-          focusNode: _focusFor('music-streaming-quality-setting'),
+          target: _choiceTarget('music-streaming-quality'),
           icon: Icons.high_quality_outlined,
           title: locals.musicStreamingQualitySetting,
           values: MusicStreamingQuality.values,
-          read: () => quality,
+          read: () => playback.quality,
           label: (value) => switch (value) {
             MusicStreamingQuality.auto => locals.musicAudioQualityAuto,
             MusicStreamingQuality.dataSaver =>
               locals.musicAudioQualityDataSaver,
             MusicStreamingQuality.highest => locals.musicAudioQualityHighest,
           },
-          optionKey: (value) =>
-              ValueKey('music-streaming-quality-${value.name}'),
           save: settings.setMusicStreamingQuality,
         ),
         if (musicSound != null && musicSound.replayGainSupported)
@@ -197,100 +220,86 @@ class MusicProviderSettings extends StatelessWidget {
             untaggedPreampFocusNode: _focusFor('music-untagged-preamp-setting'),
           ),
         _MusicChoice<bool>(
-          tileKey: const ValueKey('music-audio-focus-return-setting'),
-          focusNode: _focusFor('music-audio-focus-return-setting'),
+          target: _choiceTarget('music-audio-focus-return'),
           icon: Icons.pause_circle_outline,
           title: locals.musicAudioFocusReturnSetting,
           values: const [true, false],
-          read: () => resumeAfterAudioFocusLoss,
+          read: () => playback.resumeAfterAudioFocusLoss,
           label: (resume) => resume
               ? locals.musicAudioFocusResume
               : locals.musicAudioFocusStayPaused,
-          optionKey: (resume) => ValueKey('music-audio-focus-return-$resume'),
           save: settings.setMusicResumeAfterAudioFocusLoss,
         ),
         if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
           _MusicChoice<bool>(
-            tileKey: const ValueKey('music-volume-zero-setting'),
-            focusNode: _focusFor('music-volume-zero-setting'),
+            target: _choiceTarget('music-volume-zero'),
             icon: Icons.volume_off_outlined,
             title: locals.musicVolumeZeroSetting,
             values: const [false, true],
-            read: () => pauseAtZeroVolume,
+            read: () => playback.pauseAtZeroVolume,
             label: (pause) => pause
                 ? locals.musicVolumeZeroPause
                 : locals.musicVolumeZeroPlay,
             description: (pause) =>
                 pause ? locals.musicVolumeZeroPauseHelp : null,
-            optionKey: (pause) => ValueKey('music-volume-zero-$pause'),
             save: settings.setMusicPauseAtZeroVolume,
           ),
         if (!kIsWeb &&
             defaultTargetPlatform == TargetPlatform.android &&
-            pauseAtZeroVolume)
+            playback.pauseAtZeroVolume)
           _MusicChoice<bool>(
-            tileKey: const ValueKey('music-volume-rise-setting'),
-            focusNode: _focusFor('music-volume-rise-setting'),
+            target: _choiceTarget('music-volume-rise'),
             icon: Icons.volume_up_outlined,
             title: locals.musicVolumeRiseSetting,
             values: const [false, true],
-            read: () => resumeOnVolumeRise,
+            read: () => playback.resumeOnVolumeRise,
             label: (resume) => resume
                 ? locals.musicAudioFocusResume
                 : locals.musicAudioFocusStayPaused,
             description: (resume) => resume ? locals.musicVolumeRiseHelp : null,
-            optionKey: (resume) => ValueKey('music-volume-rise-$resume'),
             save: settings.setMusicResumeOnVolumeRise,
           ),
         _MusicChoice<bool>(
-          tileKey: const ValueKey('music-reconnect-setting'),
-          focusNode: _focusFor('music-reconnect-setting'),
+          target: _choiceTarget('music-reconnect'),
           icon: Icons.sync_outlined,
           title: locals.musicReconnectSetting,
           values: const [true, false],
-          read: () => autoReconnect,
+          read: () => playback.autoReconnect,
           label: (automatic) => automatic
               ? locals.musicReconnectAuto
               : locals.musicReconnectManual,
-          optionKey: (automatic) => ValueKey('music-reconnect-$automatic'),
           save: settings.setMusicAutoReconnect,
         ),
         if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
           _MusicChoice<bool>(
-            tileKey: const ValueKey('music-bluetooth-reconnect-setting'),
-            focusNode: _focusFor('music-bluetooth-reconnect-setting'),
+            target: _choiceTarget('music-bluetooth-reconnect'),
             icon: Icons.bluetooth_audio,
             title: locals.musicBluetoothReconnectSetting,
             values: const [false, true],
-            read: () => resumeOnBluetoothReconnect,
+            read: () => playback.resumeOnBluetoothReconnect,
             label: (resume) => resume
                 ? locals.musicAudioFocusResume
                 : locals.musicAudioFocusStayPaused,
             description: (resume) =>
                 resume ? locals.musicBluetoothReconnectHelp : null,
-            optionKey: (resume) =>
-                ValueKey('music-bluetooth-reconnect-$resume'),
             save: settings.setMusicResumeOnBluetoothReconnect,
           ),
         _MusicChoice<SongTransitionMode>(
-          tileKey: const ValueKey('music-transition-setting'),
-          focusNode: _focusFor('music-transition-setting'),
+          target: _choiceTarget('music-transition'),
           icon: Icons.multitrack_audio_rounded,
           title: locals.musicTransitionSetting,
-          subtitle: locals.musicTransitionSummary(modeLabel(mode)),
+          subtitle: locals.musicTransitionSummary(modeLabel(playback.mode)),
           values: SongTransitionMode.values,
-          read: () => mode,
+          read: () => playback.mode,
           label: modeLabel,
           description: (value) => value == SongTransitionMode.crossfade
               ? locals.musicTransitionCrossfadeHelp
               : null,
-          optionKey: (value) => ValueKey('music-transition-${value.name}'),
           save: settings.setSongTransitionMode,
         ),
-        if (mode != SongTransitionMode.seamless) ...[
+        if (playback.mode != SongTransitionMode.seamless) ...[
           _MusicChoice<int>(
-            tileKey: const ValueKey('music-transition-duration-setting'),
-            focusNode: _focusFor('music-transition-duration-setting'),
+            target: _choiceTarget('music-transition-duration'),
             icon: Icons.timer_outlined,
             title: locals.musicTransitionDuration,
             values: [
@@ -299,49 +308,52 @@ class MusicProviderSettings extends StatelessWidget {
                   value++)
                 value
             ],
-            read: () => seconds,
+            read: () => playback.seconds,
             label: locals.musicTransitionSeconds,
             optionKey: (value) => ValueKey('music-transition-seconds-$value'),
             save: settings.setSongTransitionSeconds,
           ),
-          Shortcuts(
-            shortcuts: {
-              for (final key in selectKeys)
-                SingleActivator(key): const ActivateIntent(),
-            },
-            child: SwitchListTile(
-              key: const ValueKey('music-preserve-album-transitions-setting'),
-              focusNode: _focusFor('music-preserve-album-transitions-setting'),
-              secondary: const Icon(Icons.album_outlined),
-              title: Text(locals.musicPreserveAlbumTransitions),
-              subtitle: Text(locals.musicPreserveAlbumTransitionsHelp),
-              value: preserveAlbumTransitions,
-              onChanged:
-                  onPreferenceChanged(settings.setPreserveAlbumTransitions),
-            ),
+          toggle(
+            'music-preserve-album-transitions-setting',
+            icon: Icons.album_outlined,
+            title: locals.musicPreserveAlbumTransitions,
+            help: locals.musicPreserveAlbumTransitionsHelp,
+            value: playback.preserveAlbumTransitions,
+            save: settings.setPreserveAlbumTransitions,
           ),
         ],
+        manualCrossfadeChoice(
+          id: 'music-manual-ready-crossfade',
+          title: locals.musicManualReadyCrossfade,
+          help: locals.musicManualReadyCrossfadeHelp,
+          seconds: playback.manualReadySeconds,
+          save: settings.setManualReadyCrossfadeSeconds,
+        ),
+        manualCrossfadeChoice(
+          id: 'music-manual-loading-crossfade',
+          title: locals.musicManualLoadingCrossfade,
+          help: locals.musicManualLoadingCrossfadeHelp,
+          seconds: playback.manualLoadingSeconds,
+          save: settings.setManualLoadingCrossfadeSeconds,
+        ),
         if (!kIsWeb &&
             defaultTargetPlatform == TargetPlatform.android &&
             !(television ?? isTv))
-          SwitchListTile(
-            key: const ValueKey('music-wired-headset-autoplay-setting'),
-            focusNode: _focusFor('music-wired-headset-autoplay-setting'),
-            secondary: const Icon(Icons.headphones_outlined),
-            title: Text(locals.musicWiredHeadsetAutoplay),
-            subtitle: Text(locals.musicWiredHeadsetAutoplayHelp),
-            value: wiredHeadsetAutoplay,
-            onChanged:
-                onPreferenceChanged(settings.setMusicWiredHeadsetAutoplay),
+          toggle(
+            'music-wired-headset-autoplay-setting',
+            icon: Icons.headphones_outlined,
+            title: locals.musicWiredHeadsetAutoplay,
+            help: locals.musicWiredHeadsetAutoplayHelp,
+            value: playback.wiredHeadsetAutoplay,
+            save: settings.setMusicWiredHeadsetAutoplay,
           ),
         if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) ...[
           _MusicChoice<MusicTaskRemoval>(
-            tileKey: const ValueKey('music-task-removal-setting'),
-            focusNode: _focusFor('music-task-removal-setting'),
+            target: _choiceTarget('music-task-removal'),
             icon: Icons.app_shortcut_outlined,
             title: locals.musicTaskRemovalSetting,
             values: MusicTaskRemoval.values,
-            read: () => taskRemoval,
+            read: () => playback.taskRemoval,
             label: (value) => switch (value) {
               MusicTaskRemoval.stop => locals.musicTaskRemovalStop,
               MusicTaskRemoval.keepPlaying =>
@@ -350,16 +362,14 @@ class MusicProviderSettings extends StatelessWidget {
             description: (value) => value == MusicTaskRemoval.keepPlaying
                 ? locals.musicTaskRemovalKeepPlayingHelp
                 : null,
-            optionKey: (value) => ValueKey('music-task-removal-${value.name}'),
             save: settings.setMusicTaskRemoval,
           ),
           _MusicChoice<MusicAudioOffload>(
-            tileKey: const ValueKey('music-audio-offload-setting'),
-            focusNode: _focusFor('music-audio-offload-setting'),
+            target: _choiceTarget('music-audio-offload'),
             icon: Icons.battery_saver_outlined,
             title: locals.musicAudioOffloadSetting,
             values: MusicAudioOffload.values,
-            read: () => audioOffload,
+            read: () => playback.audioOffload,
             label: (value) => switch (value) {
               MusicAudioOffload.disabled => locals.musicAudioOffloadDisabled,
               MusicAudioOffload.whenSupported =>
@@ -368,7 +378,6 @@ class MusicProviderSettings extends StatelessWidget {
             description: (value) => value == MusicAudioOffload.whenSupported
                 ? locals.musicAudioOffloadWhenSupportedHelp
                 : null,
-            optionKey: (value) => ValueKey('music-audio-offload-${value.name}'),
             save: settings.setMusicAudioOffload,
           ),
           _MusicAndroidSettingsTile(
@@ -390,30 +399,51 @@ class MusicProviderSettings extends StatelessWidget {
             fallback: locals.musicAndroidBatterySettingsFallback,
           ),
         ],
-      ],
-      if (group == null || group == MusicSettingsGroup.queueAndControls) ...[
+      ]);
+    }
+    if (group == null || group == MusicSettingsGroup.queueAndControls) {
+      final queue = context.select((SettingsCubit cubit) {
+        final state = cubit.state;
+        return (
+          prefetchCount: state.musicQueuePrefetchCount,
+          preloadWhileBrowsing: state.preloadMusicWhileBrowsing,
+          preloadOpeningsWhileBrowsing: state.preloadMusicOpeningsWhileBrowsing,
+          preloadCompanionOpeningsWhileBrowsing:
+              state.preloadMusicCompanionOpeningsWhileBrowsing,
+          canPreloadOpeningsWhileBrowsing:
+              state.canPreloadMusicOpeningsWhileBrowsing,
+          preloadPausedMusic: state.preloadPausedMusic,
+          songTapScope: state.musicSongTapQueueScope,
+          collectionDetailTapScope:
+              state.musicCollectionDetailSongTapQueueScope,
+          retainShuffle: state.musicRetainShuffleOnSongTap,
+          previousTrack: state.musicPreviousTrackPolicy,
+          pauseAtRepeat: state.musicPauseAtRepeat,
+          keepPausedOnSkip: state.musicKeepPausedOnSkip,
+          unavailableSongAction: state.musicUnavailableSongAction,
+          rememberQueueAfterRestart: state.musicRememberQueueAfterRestart,
+        );
+      });
+      rows.addAll([
         _MusicChoice<MusicSongTapQueueScope>(
-          tileKey: const ValueKey('music-song-tap-queue-setting'),
-          focusNode: _focusFor('music-song-tap-queue-setting'),
+          target: _choiceTarget('music-song-tap-queue'),
           icon: Icons.queue_music,
           title: locals.musicSongTapQueueSetting,
           values: MusicSongTapQueueScope.values,
-          read: () => songTapScope,
+          read: () => queue.songTapScope,
           label: songTapLabel,
           dialogHelp: locals.musicSongTapDeviceScopeHelp,
-          optionKey: (value) => ValueKey('music-song-tap-queue-${value.name}'),
           save: settings.setMusicSongTapQueueScope,
         ),
         _MusicChoice<({MusicSongTapQueueScope? scope})>(
-          tileKey: const ValueKey('music-collection-detail-song-tap-setting'),
-          focusNode: _focusFor('music-collection-detail-song-tap-setting'),
+          target: _choiceTarget('music-collection-detail-song-tap'),
           icon: Icons.album_outlined,
           title: locals.musicCollectionDetailSongTapSetting,
           values: [
             (scope: null),
             for (final scope in MusicSongTapQueueScope.values) (scope: scope),
           ],
-          read: () => (scope: collectionDetailTapScope),
+          read: () => (scope: queue.collectionDetailTapScope),
           label: (value) => switch (value.scope) {
             final scope? => songTapLabel(scope),
             null => locals.musicCollectionDetailSongTapInherit,
@@ -424,29 +454,31 @@ class MusicProviderSettings extends StatelessWidget {
           save: (value) =>
               settings.setMusicCollectionDetailSongTapQueueScope(value.scope),
         ),
-        Shortcuts(
-          shortcuts: {
-            for (final key in selectKeys)
-              SingleActivator(key): const ActivateIntent()
-          },
-          child: SwitchListTile(
-            key: const ValueKey('music-retain-shuffle-on-song-tap-setting'),
-            focusNode: _focusFor('music-retain-shuffle-on-song-tap-setting'),
-            secondary: const Icon(Icons.shuffle),
-            title: Text(locals.musicRetainShuffleOnSongTap),
-            subtitle: Text(locals.musicRetainShuffleOnSongTapHelp),
-            value: retainShuffle,
-            onChanged:
-                onPreferenceChanged(settings.setMusicRetainShuffleOnSongTap),
-          ),
+        toggle(
+          'music-retain-shuffle-on-song-tap-setting',
+          icon: Icons.shuffle,
+          title: locals.musicRetainShuffleOnSongTap,
+          help: locals.musicRetainShuffleOnSongTapHelp,
+          value: queue.retainShuffle,
+          save: settings.setMusicRetainShuffleOnSongTap,
+        ),
+        providerToggle(
+          'music-similar-radio-setting',
+          icon: Icons.radio_outlined,
+          title: locals.musicSimilarRadioSetting,
+          help: locals.musicSimilarRadioHelp,
+          revision: MusicSimilarRadioPreferences.revision,
+          read: () => MusicSimilarRadioPreferences.enabled(db),
+          write: (value, {expectedProfileId}) =>
+              MusicSimilarRadioPreferences.setEnabled(db, value,
+                  expectedProfileId: expectedProfileId),
         ),
         _MusicChoice<MusicUnavailableSongAction>(
-          tileKey: const ValueKey('music-skip-unavailable-setting'),
-          focusNode: _focusFor('music-skip-unavailable-setting'),
+          target: _choiceTarget('music-skip-unavailable'),
           icon: Icons.playlist_play,
           title: locals.musicUnavailableSongSetting,
           values: MusicUnavailableSongAction.values,
-          read: () => unavailableSongAction,
+          read: () => queue.unavailableSongAction,
           label: (action) => switch (action) {
             MusicUnavailableSongAction.findAnotherVersion =>
               locals.musicFindAndPlayAnotherVersion,
@@ -458,42 +490,72 @@ class MusicProviderSettings extends StatelessWidget {
           save: settings.setMusicUnavailableSongAction,
         ),
         _MusicChoice<int>(
-          tileKey: const ValueKey('music-queue-prefetch-setting'),
-          focusNode: _focusFor('music-queue-prefetch-setting'),
+          target: _choiceTarget('music-queue-prefetch'),
           icon: Icons.playlist_play_rounded,
           title: locals.musicQueuePrefetchSetting,
           dialogHelp: locals.musicQueuePrefetchHelp,
           values: musicQueuePrefetchCounts,
-          read: () => prefetchCount,
+          read: () => queue.prefetchCount,
           label: (value) => value == 0
               ? locals.musicQueuePrefetchOff
               : locals.musicTrackCount(value),
-          optionKey: (value) => ValueKey('music-queue-prefetch-$value'),
           save: settings.setMusicQueuePrefetchCount,
         ),
-        Shortcuts(
-          shortcuts: {
-            for (final key in selectKeys)
-              SingleActivator(key): const ActivateIntent()
-          },
-          child: SwitchListTile(
-            key: const ValueKey('music-remember-queue-after-restart-setting'),
-            focusNode: _focusFor('music-remember-queue-after-restart-setting'),
-            secondary: const Icon(Icons.queue_music),
-            title: Text(locals.musicRememberQueueAfterRestartSetting),
-            subtitle: Text(locals.musicRememberQueueAfterRestartHelp),
-            value: rememberQueueAfterRestart,
-            onChanged:
-                onPreferenceChanged(settings.setMusicRememberQueueAfterRestart),
+        toggle(
+          'music-browse-preload-setting',
+          icon: Icons.manage_search,
+          title: locals.musicBrowsePreloadSetting,
+          help: queue.prefetchCount == 0
+              ? '${locals.musicBrowsePreloadPaused}\n${locals.musicBrowsePreloadHelp}'
+              : locals.musicBrowsePreloadHelp,
+          value: queue.preloadWhileBrowsing,
+          save: settings.setPreloadMusicWhileBrowsing,
+        ),
+        toggle(
+          'music-browse-openings-preload-setting',
+          icon: Icons.wifi,
+          title: locals.musicBrowseOpeningsPreloadSetting,
+          help: !queue.preloadWhileBrowsing || queue.prefetchCount == 0
+              ? '${locals.musicBrowseOpeningsPreloadPaused}\n${locals.musicBrowseOpeningsPreloadHelp}'
+              : locals.musicBrowseOpeningsPreloadHelp,
+          value: queue.preloadOpeningsWhileBrowsing,
+          save: settings.setPreloadMusicOpeningsWhileBrowsing,
+        ),
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+          toggle(
+            'music-browse-companion-openings-preload-setting',
+            icon: Icons.cloud_outlined,
+            title: locals.musicBrowseCompanionOpeningsPreloadSetting,
+            help: queue.canPreloadOpeningsWhileBrowsing
+                ? locals.musicBrowseCompanionOpeningsPreloadHelp
+                : '${locals.musicBrowseCompanionOpeningsPreloadPaused}\n${locals.musicBrowseCompanionOpeningsPreloadHelp}',
+            value: queue.preloadCompanionOpeningsWhileBrowsing,
+            save: settings.setPreloadMusicCompanionOpeningsWhileBrowsing,
           ),
+        if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+          toggle(
+            'music-paused-preload-setting',
+            icon: Icons.pause_circle_outline,
+            title: locals.preloadPausedMusicSetting,
+            help:
+                '${locals.preloadPausedMusicHelp} ${locals.preloadPausedMusicPrerequisites}',
+            value: queue.preloadPausedMusic,
+            save: settings.setPreloadPausedMusic,
+          ),
+        toggle(
+          'music-remember-queue-after-restart-setting',
+          icon: Icons.queue_music,
+          title: locals.musicRememberQueueAfterRestartSetting,
+          help: locals.musicRememberQueueAfterRestartHelp,
+          value: queue.rememberQueueAfterRestart,
+          save: settings.setMusicRememberQueueAfterRestart,
         ),
         _MusicChoice<MusicPreviousTrackPolicy>(
-          tileKey: const ValueKey('music-previous-track-policy-setting'),
-          focusNode: _focusFor('music-previous-track-policy-setting'),
+          target: _choiceTarget('music-previous-track-policy'),
           icon: Icons.skip_previous_outlined,
           title: locals.musicPreviousTrackPolicy,
           values: MusicPreviousTrackPolicy.values,
-          read: () => previousTrack,
+          read: () => queue.previousTrack,
           label: (value) => switch (value) {
             MusicPreviousTrackPolicy.previousTrack =>
               locals.musicPreviousTrackAlways,
@@ -503,28 +565,27 @@ class MusicProviderSettings extends StatelessWidget {
           optionKey: (value) => ValueKey('music-previous-track-${value.name}'),
           save: settings.setMusicPreviousTrackPolicy,
         ),
-        SwitchListTile(
-          key: const ValueKey('music-pause-at-repeat-setting'),
-          focusNode: _focusFor('music-pause-at-repeat-setting'),
-          secondary: const Icon(Icons.repeat_rounded),
-          title: Text(locals.musicPauseAtRepeat),
-          subtitle: Text(locals.musicPauseAtRepeatHelp),
-          value: pauseAtRepeat,
-          onChanged: onPreferenceChanged(settings.setMusicPauseAtRepeat),
+        toggle(
+          'music-pause-at-repeat-setting',
+          icon: Icons.repeat_rounded,
+          title: locals.musicPauseAtRepeat,
+          help: locals.musicPauseAtRepeatHelp,
+          value: queue.pauseAtRepeat,
+          save: settings.setMusicPauseAtRepeat,
         ),
-        SwitchListTile(
-          key: const ValueKey('music-keep-paused-on-skip-setting'),
-          focusNode: _focusFor('music-keep-paused-on-skip-setting'),
-          secondary: const Icon(Icons.pause_rounded),
-          title: Text(locals.musicKeepPausedOnSkip),
-          value: keepPausedOnSkip,
-          onChanged: onPreferenceChanged(settings.setMusicKeepPausedOnSkip),
+        toggle(
+          'music-keep-paused-on-skip-setting',
+          icon: Icons.pause_rounded,
+          title: locals.musicKeepPausedOnSkip,
+          value: queue.keepPausedOnSkip,
+          save: settings.setMusicKeepPausedOnSkip,
         ),
-      ],
-      if (group == null || group == MusicSettingsGroup.playerAppearance) ...[
+      ]);
+    }
+    if (group == null || group == MusicSettingsGroup.playerAppearance) {
+      rows.addAll([
         _MusicChoice<MusicNowPlayingStyle>(
-          tileKey: const ValueKey('music-now-playing-style-setting'),
-          focusNode: _focusFor('music-now-playing-style-setting'),
+          target: _choiceTarget('music-now-playing-style'),
           icon: Icons.dashboard_outlined,
           title: locals.musicNowPlayingStyle,
           values: MusicNowPlayingStyle.values,
@@ -535,13 +596,10 @@ class MusicProviderSettings extends StatelessWidget {
               locals.musicNowPlayingLargeArtwork,
             MusicNowPlayingStyle.compact => locals.musicNowPlayingCompact,
           },
-          optionKey: (value) =>
-              ValueKey('music-now-playing-style-${value.name}'),
           save: (value) => value.save(db),
         ),
         _MusicChoice<MusicPlayerBackground>(
-          tileKey: const ValueKey('music-player-background-setting'),
-          focusNode: _focusFor('music-player-background-setting'),
+          target: _choiceTarget('music-player-background'),
           icon: Icons.wallpaper_outlined,
           title: locals.musicPlayerBackground,
           values: MusicPlayerBackground.values,
@@ -555,13 +613,10 @@ class MusicProviderSettings extends StatelessWidget {
             MusicPlayerBackground.movingArtwork =>
               locals.musicPlayerBackgroundMovingArtwork,
           },
-          optionKey: (value) =>
-              ValueKey('music-player-background-${value.name}'),
           save: (value) => value.save(db),
         ),
         _MusicChoice<MusicScrubberStyle>(
-          tileKey: const ValueKey('music-scrubber-style-setting'),
-          focusNode: _focusFor('music-scrubber-style-setting'),
+          target: _choiceTarget('music-scrubber-style'),
           icon: Icons.linear_scale_outlined,
           title: locals.musicScrubberStyle,
           values: MusicScrubberStyle.values,
@@ -571,12 +626,10 @@ class MusicProviderSettings extends StatelessWidget {
             MusicScrubberStyle.continuous => locals.musicScrubberContinuous,
             MusicScrubberStyle.wave => locals.musicScrubberWave,
           },
-          optionKey: (value) => ValueKey('music-scrubber-style-${value.name}'),
           save: (value) => value.save(db),
         ),
         _MusicChoice<MusicCoverCorners>(
-          tileKey: const ValueKey('music-cover-corners-setting'),
-          focusNode: _focusFor('music-cover-corners-setting'),
+          target: _choiceTarget('music-cover-corners'),
           icon: Icons.crop_square_outlined,
           title: locals.musicCoverCorners,
           values: MusicCoverCorners.values,
@@ -585,14 +638,38 @@ class MusicProviderSettings extends StatelessWidget {
             MusicCoverCorners.rounded => locals.musicCoverCornersRounded,
             MusicCoverCorners.square => locals.musicCoverCornersSquare,
           },
-          optionKey: (corners) =>
-              ValueKey('music-cover-corners-${corners.name}'),
           save: (corners) => corners.save(db),
         ),
-        if (!(television ?? isTv)) ...[
+      ]);
+      if (!(television ?? isTv)) {
+        final (
+          miniLayout,
+          miniShortcut,
+          miniLyrics,
+          artworkSwipe,
+          artworkDoubleTapSeek
+        ) = context.select((SettingsCubit settings) => (
+              settings.state.musicMiniPlayerLayout,
+              settings.state.musicMiniPlayerShortcut,
+              settings.state.musicMiniPlayerLyrics,
+              settings.state.musicArtworkSwipe,
+              settings.state.musicArtworkDoubleTapSeek,
+            ));
+        final (swipeTowardEnd, swipeTowardStart) =
+            context.select((SettingsCubit settings) => (
+                  settings.state.musicSongSwipeTowardEnd,
+                  settings.state.musicSongSwipeTowardStart,
+                ));
+        final rtl = Directionality.of(context) == TextDirection.rtl;
+        String rowSwipeLabel(MusicSongRowSwipeAction action) =>
+            switch (action) {
+              MusicSongRowSwipeAction.off => locals.musicSongRowSwipeOff,
+              MusicSongRowSwipeAction.playNext => locals.playNext,
+              MusicSongRowSwipeAction.addToQueue => locals.addToQueueList,
+            };
+        rows.addAll([
           _MusicChoice<MusicMiniPlayerLayout>(
-            tileKey: const ValueKey('music-mini-player-layout-setting'),
-            focusNode: _focusFor('music-mini-player-layout-setting'),
+            target: _choiceTarget('music-mini-player-layout'),
             icon: Icons.view_compact_outlined,
             title: locals.musicMiniPlayerLayout,
             values: MusicMiniPlayerLayout.values,
@@ -603,13 +680,10 @@ class MusicProviderSettings extends StatelessWidget {
               MusicMiniPlayerLayout.transport =>
                 locals.musicMiniPlayerTransport,
             },
-            optionKey: (value) =>
-                ValueKey('music-mini-player-layout-${value.name}'),
             save: settings.setMusicMiniPlayerLayout,
           ),
           _MusicChoice<MusicMiniPlayerShortcut>(
-            tileKey: const ValueKey('music-mini-player-shortcut-setting'),
-            focusNode: _focusFor('music-mini-player-shortcut-setting'),
+            target: _choiceTarget('music-mini-player-shortcut'),
             icon: Icons.touch_app_outlined,
             title: locals.musicMiniPlayerShortcut,
             values: MusicMiniPlayerShortcut.values,
@@ -621,40 +695,33 @@ class MusicProviderSettings extends StatelessWidget {
               MusicMiniPlayerShortcut.shuffle => locals.musicShuffle,
               MusicMiniPlayerShortcut.like => locals.musicLikeSong,
             },
-            optionKey: (value) =>
-                ValueKey('music-mini-player-shortcut-${value.name}'),
             save: settings.setMusicMiniPlayerShortcut,
           ),
-          SwitchListTile(
-            key: const ValueKey('music-mini-player-lyrics-setting'),
-            focusNode: _focusFor('music-mini-player-lyrics-setting'),
-            secondary: const Icon(Icons.lyrics_outlined),
-            title: Text(locals.musicMiniPlayerLyrics),
-            subtitle: Text(locals.musicMiniPlayerLyricsHelp),
+          toggle(
+            'music-mini-player-lyrics-setting',
+            icon: Icons.lyrics_outlined,
+            title: locals.musicMiniPlayerLyrics,
+            help: locals.musicMiniPlayerLyricsHelp,
             value: miniLyrics,
-            onChanged: onPreferenceChanged(settings.setMusicMiniPlayerLyrics),
+            save: settings.setMusicMiniPlayerLyrics,
           ),
-          SwitchListTile(
-            key: const ValueKey('music-artwork-swipe-setting'),
-            focusNode: _focusFor('music-artwork-swipe-setting'),
-            secondary: const Icon(Icons.swipe_outlined),
-            title: Text(locals.musicArtworkSwipe),
+          toggle(
+            'music-artwork-swipe-setting',
+            icon: Icons.swipe_outlined,
+            title: locals.musicArtworkSwipe,
             value: artworkSwipe,
-            onChanged: onPreferenceChanged(settings.setMusicArtworkSwipe),
+            save: settings.setMusicArtworkSwipe,
           ),
-          SwitchListTile(
-            key: const ValueKey('music-artwork-double-tap-seek-setting'),
-            focusNode: _focusFor('music-artwork-double-tap-seek-setting'),
-            secondary: const Icon(Icons.touch_app_outlined),
-            title: Text(locals.musicArtworkDoubleTapSeek),
-            subtitle: Text(locals.musicArtworkDoubleTapSeekHelp),
+          toggle(
+            'music-artwork-double-tap-seek-setting',
+            icon: Icons.touch_app_outlined,
+            title: locals.musicArtworkDoubleTapSeek,
+            help: locals.musicArtworkDoubleTapSeekHelp,
             value: artworkDoubleTapSeek,
-            onChanged:
-                onPreferenceChanged(settings.setMusicArtworkDoubleTapSeek),
+            save: settings.setMusicArtworkDoubleTapSeek,
           ),
           _MusicChoice<MusicSongRowSwipeAction>(
-            tileKey: const ValueKey('music-song-swipe-end-setting'),
-            focusNode: _focusFor('music-song-swipe-end-setting'),
+            target: _choiceTarget('music-song-swipe-end'),
             icon: rtl ? Icons.swipe_left_outlined : Icons.swipe_right_outlined,
             title: rtl
                 ? locals.musicSongRowSwipeLeft
@@ -662,13 +729,10 @@ class MusicProviderSettings extends StatelessWidget {
             values: MusicSongRowSwipeAction.values,
             read: () => swipeTowardEnd,
             label: rowSwipeLabel,
-            optionKey: (value) =>
-                ValueKey('music-song-swipe-end-${value.name}'),
             save: settings.setMusicSongSwipeTowardEnd,
           ),
           _MusicChoice<MusicSongRowSwipeAction>(
-            tileKey: const ValueKey('music-song-swipe-start-setting'),
-            focusNode: _focusFor('music-song-swipe-start-setting'),
+            target: _choiceTarget('music-song-swipe-start'),
             icon: rtl ? Icons.swipe_right_outlined : Icons.swipe_left_outlined,
             title: rtl
                 ? locals.musicSongRowSwipeRight
@@ -676,40 +740,38 @@ class MusicProviderSettings extends StatelessWidget {
             values: MusicSongRowSwipeAction.values,
             read: () => swipeTowardStart,
             label: rowSwipeLabel,
-            optionKey: (value) =>
-                ValueKey('music-song-swipe-start-${value.name}'),
             save: settings.setMusicSongSwipeTowardStart,
           ),
-        ],
-      ],
-      if (group == null || group == MusicSettingsGroup.libraryAndPrivacy) ...[
+        ]);
+      }
+    }
+    if (group == null || group == MusicSettingsGroup.libraryAndPrivacy) {
+      rows.addAll([
         MusicHistoryPrivacy(
             focusNode: _focusFor('music-history-privacy-setting')),
-        SwitchListTile(
-          key: const ValueKey('route-rss-by-media-type'),
-          focusNode: _focusFor('route-rss-by-media-type'),
-          secondary: const Icon(Icons.rss_feed),
-          title: Text(locals.rssFeedRouting),
-          subtitle: Text(locals.rssFeedRoutingHelp),
+        toggle(
+          'route-rss-by-media-type',
+          icon: Icons.rss_feed,
+          title: locals.rssFeedRouting,
+          help: locals.rssFeedRoutingHelp,
           value: context.select(
               (SettingsCubit settings) => settings.state.routeRssByMediaType),
-          onChanged: onPreferenceChanged(settings.setRouteRssByMediaType),
+          save: settings.setRouteRssByMediaType,
         ),
         MusicStarterArtistsSection.settings(
             focusNode: _focusFor('music-starter-artists-setting')),
         if (supportsMusicScreenPrivacy)
-          SwitchListTile(
-            key: const ValueKey('music-screen-privacy-setting'),
-            focusNode: _focusFor('music-screen-privacy-setting'),
-            secondary: const Icon(Icons.privacy_tip_outlined),
-            title: Text(locals.musicScreenPrivacySetting),
-            subtitle: Text(locals.musicScreenPrivacyHelp),
-            value: screenPrivacy,
-            onChanged: onPreferenceChanged(settings.setMusicScreenPrivacy),
+          toggle(
+            'music-screen-privacy-setting',
+            icon: Icons.privacy_tip_outlined,
+            title: locals.musicScreenPrivacySetting,
+            help: locals.musicScreenPrivacyHelp,
+            value: context.select(
+                (SettingsCubit settings) => settings.state.musicScreenPrivacy),
+            save: settings.setMusicScreenPrivacy,
           ),
-        _ProviderSwitch(
-          tileKey: const ValueKey('music-lrclib-setting'),
-          focusNode: _focusFor('music-lrclib-setting'),
+        providerToggle(
+          'music-lrclib-setting',
           icon: Icons.lyrics_outlined,
           title: locals.musicLrclibSetting,
           help: locals.musicLrclibSettingHelp,
@@ -717,9 +779,8 @@ class MusicProviderSettings extends StatelessWidget {
           read: isLrclibEnabled,
           write: setLrclibEnabled,
         ),
-        _ProviderSwitch(
-          tileKey: const ValueKey('music-community-cover-setting'),
-          focusNode: _focusFor('music-community-cover-setting'),
+        providerToggle(
+          'music-community-cover-setting',
           icon: Icons.album_outlined,
           title: locals.musicCommunityCoverSetting,
           help: locals.musicCommunityCoverSettingHelp,
@@ -735,122 +796,132 @@ class MusicProviderSettings extends StatelessWidget {
           notificationFocusNode:
               _focusFor('music-notification-artwork-cache-setting'),
         ),
-        _ProviderSwitch(
-          tileKey: const ValueKey('device-music-artwork-loading-setting'),
-          focusNode: _focusFor('device-music-artwork-loading-setting'),
-          icon: Icons.image_outlined,
-          title: locals.deviceMusicArtworkLoading,
-          help: locals.deviceMusicArtworkLoadingHelp,
-          revision: DeviceMusicArtworkPreferences.revision,
-          read: () => DeviceMusicArtworkPreferences.loadsCovers(db),
-          write: (value, {expectedProfileId}) =>
-              DeviceMusicArtworkPreferences.setLoadCovers(db, value,
-                  expectedProfileId: expectedProfileId),
-        ),
-        _MusicChoice<DeviceMusicArtworkSource>(
-          tileKey: const ValueKey('device-music-artwork-source-setting'),
-          focusNode: _focusFor('device-music-artwork-source-setting'),
-          icon: Icons.folder_outlined,
-          title: locals.deviceMusicArtworkSource,
-          values: DeviceMusicArtworkSource.values,
-          read: () => DeviceMusicArtworkPreferences.forDatabase(db).source,
-          label: (value) => switch (value) {
-            DeviceMusicArtworkSource.preferAdjacent =>
-              locals.deviceMusicArtworkPreferFolder,
-            DeviceMusicArtworkSource.embeddedOnly =>
-              locals.deviceMusicArtworkEmbeddedOnly,
+        ValueListenableBuilder<int>(
+          valueListenable: DeviceMusicArtworkPreferences.revision,
+          builder: (context, _, child) {
+            final current = db;
+            final artwork = DeviceMusicArtworkPreferences.forDatabase(current);
+            return Column(mainAxisSize: MainAxisSize.min, children: [
+              toggle(
+                'device-music-artwork-loading-setting',
+                icon: Icons.image_outlined,
+                title: locals.deviceMusicArtworkLoading,
+                help: locals.deviceMusicArtworkLoadingHelp,
+                value: current.profileId == app.profileId && artwork.loadCovers,
+                save: (value) => DeviceMusicArtworkPreferences.setLoadCovers(
+                    database, value,
+                    expectedProfileId: app.profileId),
+              ),
+              _MusicChoice<DeviceMusicArtworkSource>(
+                target: _choiceTarget('device-music-artwork-source'),
+                icon: Icons.folder_outlined,
+                title: locals.deviceMusicArtworkSource,
+                values: DeviceMusicArtworkSource.values,
+                displayValue: artwork.source,
+                read: () =>
+                    DeviceMusicArtworkPreferences.forDatabase(db).source,
+                label: (value) => switch (value) {
+                  DeviceMusicArtworkSource.preferAdjacent =>
+                    locals.deviceMusicArtworkPreferFolder,
+                  DeviceMusicArtworkSource.embeddedOnly =>
+                    locals.deviceMusicArtworkEmbeddedOnly,
+                },
+                description: (value) =>
+                    value == DeviceMusicArtworkSource.preferAdjacent
+                        ? locals.deviceMusicArtworkPreferFolderHelp
+                        : null,
+                save: (value) =>
+                    DeviceMusicArtworkPreferences.setSource(db, value),
+              ),
+              _MusicChoice<DeviceMusicArtworkQuality>(
+                target: _choiceTarget('device-music-artwork-quality'),
+                icon: Icons.high_quality_outlined,
+                title: locals.deviceMusicArtworkQuality,
+                values: DeviceMusicArtworkQuality.values,
+                displayValue: artwork.quality,
+                read: () =>
+                    DeviceMusicArtworkPreferences.forDatabase(db).quality,
+                label: (value) => switch (value) {
+                  DeviceMusicArtworkQuality.balanced =>
+                    locals.deviceMusicArtworkQualityBalanced,
+                  DeviceMusicArtworkQuality.high =>
+                    locals.deviceMusicArtworkQualityHigh,
+                },
+                save: (value) =>
+                    DeviceMusicArtworkPreferences.setQuality(db, value),
+              ),
+              _MusicChoice<DeviceMusicArtworkCrop>(
+                target: _choiceTarget('device-music-artwork-crop'),
+                icon: Icons.crop_outlined,
+                title: locals.deviceMusicArtworkFit,
+                values: DeviceMusicArtworkCrop.values,
+                displayValue: artwork.crop,
+                read: () => DeviceMusicArtworkPreferences.forDatabase(db).crop,
+                label: (value) => switch (value) {
+                  DeviceMusicArtworkCrop.crop => locals.deviceMusicArtworkFill,
+                  DeviceMusicArtworkCrop.fit =>
+                    locals.deviceMusicArtworkFitWhole,
+                },
+                save: (value) =>
+                    DeviceMusicArtworkPreferences.setCrop(db, value),
+              ),
+            ]);
           },
-          description: (value) =>
-              value == DeviceMusicArtworkSource.preferAdjacent
-                  ? locals.deviceMusicArtworkPreferFolderHelp
-                  : null,
-          optionKey: (value) =>
-              ValueKey('device-music-artwork-source-${value.name}'),
-          save: (value) => DeviceMusicArtworkPreferences.setSource(db, value),
         ),
-        _MusicChoice<DeviceMusicArtworkQuality>(
-          tileKey: const ValueKey('device-music-artwork-quality-setting'),
-          focusNode: _focusFor('device-music-artwork-quality-setting'),
-          icon: Icons.high_quality_outlined,
-          title: locals.deviceMusicArtworkQuality,
-          values: DeviceMusicArtworkQuality.values,
-          read: () => DeviceMusicArtworkPreferences.forDatabase(db).quality,
-          label: (value) => switch (value) {
-            DeviceMusicArtworkQuality.balanced =>
-              locals.deviceMusicArtworkQualityBalanced,
-            DeviceMusicArtworkQuality.high =>
-              locals.deviceMusicArtworkQualityHigh,
-          },
-          optionKey: (value) =>
-              ValueKey('device-music-artwork-quality-${value.name}'),
-          save: (value) => DeviceMusicArtworkPreferences.setQuality(db, value),
-        ),
-        _MusicChoice<DeviceMusicArtworkCrop>(
-          tileKey: const ValueKey('device-music-artwork-crop-setting'),
-          focusNode: _focusFor('device-music-artwork-crop-setting'),
-          icon: Icons.crop_outlined,
-          title: locals.deviceMusicArtworkFit,
-          values: DeviceMusicArtworkCrop.values,
-          read: () => DeviceMusicArtworkPreferences.forDatabase(db).crop,
-          label: (value) => switch (value) {
-            DeviceMusicArtworkCrop.crop => locals.deviceMusicArtworkFill,
-            DeviceMusicArtworkCrop.fit => locals.deviceMusicArtworkFitWhole,
-          },
-          optionKey: (value) =>
-              ValueKey('device-music-artwork-crop-${value.name}'),
-          save: (value) => DeviceMusicArtworkPreferences.setCrop(db, value),
-        ),
-      ],
-      if (group == null || group == MusicSettingsGroup.downloadsAndStorage) ...[
-        _MusicChoice<MusicDownloadFormat>(
-          tileKey: const ValueKey('music-download-format-setting'),
-          focusNode: _focusFor('music-download-format-setting'),
-          icon: Icons.audio_file_outlined,
-          title: locals.musicDownloadFormatSetting,
-          values: MusicDownloadFormat.values,
-          read: () => MusicDownloadFormat.forDatabase(db),
-          label: (format) => format == MusicDownloadFormat.opus
-              ? locals.musicDownloadOpusBestQuality
-              : format.label,
-          description: (format) => format == MusicDownloadFormat.opus
-              ? locals.musicDownloadOpusHelp
-              : null,
-          optionKey: (format) =>
-              ValueKey('music-download-format-${format.name}'),
-          save: (format) => format.save(db),
-        ),
-      ],
-    ]);
+      ]);
+    }
+    if (group == null || group == MusicSettingsGroup.downloadsAndStorage) {
+      rows.add(_MusicChoice<MusicDownloadFormat>(
+        target: _choiceTarget('music-download-format'),
+        icon: Icons.audio_file_outlined,
+        title: locals.musicDownloadFormatSetting,
+        values: MusicDownloadFormat.values,
+        read: () => MusicDownloadFormat.forDatabase(db),
+        label: (format) => format == MusicDownloadFormat.opus
+            ? locals.musicDownloadOpusBestQuality
+            : format.label,
+        description: (format) => format == MusicDownloadFormat.opus
+            ? locals.musicDownloadOpusHelp
+            : null,
+        save: (format) => format.save(db),
+      ));
+    }
+    return Column(mainAxisSize: MainAxisSize.min, children: rows);
   }
 }
 
 class _MusicChoice<T extends Object> extends StatefulWidget {
-  final Key tileKey;
-  final FocusNode? focusNode;
+  final _ChoiceTarget target;
   final IconData icon;
   final String title;
   final String? subtitle;
   final String? dialogHelp;
   final List<T> values;
+  // A shared snapshot can supply the subtitle. Opening the dialog always reads again.
+  final T? displayValue;
   final T Function() read;
   final String Function(T) label;
   final String? Function(T)? description;
-  final Key Function(T) optionKey;
+  final Key Function(T)? optionKey;
   final Future<void> Function(T) save;
 
   const _MusicChoice(
-      {required this.tileKey,
-      this.focusNode,
+      {required this.target,
       required this.icon,
       required this.title,
       this.subtitle,
       this.dialogHelp,
       required this.values,
+      this.displayValue,
       required this.read,
       required this.label,
       this.description,
-      required this.optionKey,
+      this.optionKey,
       required this.save});
+
+  Key keyFor(T value) =>
+      optionKey?.call(value) ??
+      ValueKey('${target.id}-${value is Enum ? value.name : value}');
 
   @override
   State<_MusicChoice<T>> createState() => _MusicChoiceState<T>();
@@ -878,10 +949,7 @@ class _MusicChoiceState<T extends Object> extends State<_MusicChoice<T>> {
     final selected = await showDialog<T>(
       context: context,
       builder: (context) => Shortcuts(
-        shortcuts: {
-          for (final key in selectKeys)
-            SingleActivator(key): const ActivateIntent()
-        },
+        shortcuts: selectKeyShortcuts,
         child: SimpleDialog(
           title: Text(options.title),
           children: [
@@ -892,7 +960,7 @@ class _MusicChoiceState<T extends Object> extends State<_MusicChoice<T>> {
               ),
             for (final value in options.values)
               ListTile(
-                key: options.optionKey(value),
+                key: options.keyFor(value),
                 autofocus: value == current,
                 selected: value == current,
                 title: Text(options.label(value)),
@@ -929,23 +997,18 @@ class _MusicChoiceState<T extends Object> extends State<_MusicChoice<T>> {
     final app = context.watch<AppCubit>().state;
     return Semantics(
         container: true,
-        child: Shortcuts(
-          shortcuts: {
-            for (final key in selectKeys)
-              SingleActivator(key): const ActivateIntent()
-          },
-          child: ListTile(
-            key: widget.tileKey,
-            focusNode: widget.focusNode,
-            leading: Icon(widget.icon),
-            title: Text(widget.title),
-            subtitle: Text(widget.subtitle ?? widget.label(widget.read())),
-            onTap: db.profileId == app.profileId &&
-                    !app.globalLoading &&
-                    !app.sessionRecoveryRequired
-                ? _select
-                : null,
-          ),
+        child: ListTile(
+          key: ValueKey('${widget.target.id}-setting'),
+          focusNode: widget.target.focusNode,
+          leading: Icon(widget.icon),
+          title: Text(widget.title),
+          subtitle: Text(widget.subtitle ??
+              widget.label(widget.displayValue ?? widget.read())),
+          onTap: db.profileId == app.profileId &&
+                  !app.globalLoading &&
+                  !app.sessionRecoveryRequired
+              ? _select
+              : null,
         ));
   }
 }
@@ -1004,77 +1067,12 @@ class _MusicAndroidSettingsTile extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => Shortcuts(
-        shortcuts: {
-          for (final key in selectKeys)
-            SingleActivator(key): const ActivateIntent(),
-        },
-        child: ListTile(
-          focusNode: focusNode,
-          leading: Icon(icon),
-          title: Text(title),
-          subtitle: Text(description),
-          trailing: const Icon(Icons.open_in_new),
-          onTap: () => _open(context),
-        ),
+  Widget build(BuildContext context) => ListTile(
+        focusNode: focusNode,
+        leading: Icon(icon),
+        title: Text(title),
+        subtitle: Text(description),
+        trailing: const Icon(Icons.open_in_new),
+        onTap: () => _open(context),
       );
-}
-
-class _ProviderSwitch extends StatelessWidget {
-  final Key tileKey;
-  final FocusNode? focusNode;
-  final IconData icon;
-  final String title, help;
-  final ValueListenable<int> revision;
-  final bool Function() read;
-  final Future<void> Function(bool, {String? expectedProfileId}) write;
-
-  const _ProviderSwitch({
-    required this.tileKey,
-    this.focusNode,
-    required this.icon,
-    required this.title,
-    required this.help,
-    required this.revision,
-    required this.read,
-    required this.write,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final profile = context.select((AppCubit app) => app.state.profileId);
-    return ValueListenableBuilder<int>(
-      valueListenable: revision,
-      builder: (context, _, child) {
-        final active = db.profileId == profile;
-        return Shortcuts(
-          shortcuts: {
-            for (final key in selectKeys)
-              SingleActivator(key): const ActivateIntent(),
-          },
-          child: SwitchListTile(
-            key: tileKey,
-            focusNode: focusNode,
-            secondary: Icon(icon),
-            title: Text(title),
-            subtitle: Text(help),
-            value: active && read(),
-            onChanged: active
-                ? (value) async {
-                    try {
-                      await write(value, expectedProfileId: profile);
-                    } catch (_) {
-                      if (context.mounted && db.profileId == profile) {
-                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                            content:
-                                Text(AppLocalizations.of(context)!.error)));
-                      }
-                    }
-                  }
-                : null,
-          ),
-        );
-      },
-    );
-  }
 }

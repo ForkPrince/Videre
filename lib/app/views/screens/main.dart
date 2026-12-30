@@ -15,7 +15,6 @@ import 'package:clipious/player/views/components/player.dart';
 import 'package:clipious/podcasts/views/podcast_player_controls.dart';
 
 import '../../../player/states/player.dart';
-import '../../../settings/states/settings.dart';
 import '../../../music/views/components/music_selection_feedback.dart';
 import '../../../player/views/components/mini_player_aware.dart';
 import '../../../utils.dart';
@@ -101,8 +100,8 @@ class _MainScreenState extends State<MainScreen> {
       final podcasts = player.podcasts;
       final musicSelection = player.musicSelectionFeedback;
       final keyboardInset = MediaQuery.viewInsetsOf(context).bottom;
-      final slimMusicNavigation = context.select((SettingsCubit? cubit) =>
-          cubit?.state.musicLayout.slimNavigation ?? false);
+      final music = deviceType == DeviceType.phone &&
+          context.select(hasVisibleMusicPlayer);
       // Routed pages sit inside MiniPlayerAware's SafeArea. Their AppBars do
       // not cover the status inset, so give that inset a theme-owned fallback
       // when the expanded Music AppBar (with light icons) leaves the viewport.
@@ -114,35 +113,49 @@ class _MainScreenState extends State<MainScreen> {
                 statusBarColor: colors.surface,
                 systemNavigationBarColor: colors.surface),
         child: ListenableBuilder(
-          listenable: Listenable.merge([podcasts, _musicDock, musicSelection]),
+          listenable: Listenable.merge(
+              [podcasts.episodeChanges, _musicDock, musicSelection]),
           builder: (context, _) {
             final openingMusic =
                 musicSelection.value?.showOpeningPlayer == true;
             final docked = deviceType == DeviceType.phone && _musicDock.active;
-            final miniSuppressed = docked &&
-                keyboardInset > 0 &&
-                constraints.maxHeight -
-                        MediaQuery.paddingOf(context).top -
-                        keyboardInset <
+            final musicBar = music && !podcasts.active;
+            final padding = MediaQuery.paddingOf(context);
+            final shortKeyboardViewport =
+                constraints.maxHeight - padding.top - keyboardInset <
                     kToolbarHeight + targetHeight + 84;
-            final compact = usesCompactMusicNavigation(context);
+            final miniSuppressed = keyboardInset > 0 &&
+                (docked && musicBar ||
+                    (docked || musicBar) && shortKeyboardViewport);
+            // Keep the 48 dp transport targets and the progress line. Give
+            // larger text the original two-line space.
+            final miniHeight =
+                musicBar && MediaQuery.textScalerOf(context).scale(16) <= 18
+                    ? 52.0
+                    : targetHeight;
+            final stackHeight = miniHeight + 2 * phoneNavigationHeight(context);
+            final compact = usesCompactMusicNavigation(context) ||
+                docked &&
+                    musicBar &&
+                    stackHeight >
+                        (constraints.maxHeight - padding.vertical) / 4;
             final navigationInset = docked && keyboardInset == 0
-                ? phoneNavigationHeight(context, compact: compact) +
-                    phoneNavigationHeight(context,
-                        compact: compact || slimMusicNavigation)
+                ? phoneNavigationHeight(context, compact: compact)
                 : 0.0;
             return MiniPlayerDock(
               controller: _musicDock,
               active: docked,
               keyboardVisible: keyboardInset > 0,
               miniSuppressed: miniSuppressed,
+              compactNavigation: compact,
+              miniHeight: miniHeight,
               child: Container(
                 color: colors.surface,
                 child: Stack(
                   children: [
                     Positioned.fill(
                       child: MiniPlayerAware(
-                        reserveSpace: !docked,
+                        reserveSpace: !docked && !miniSuppressed,
                         child: const AutoRouter(),
                       ),
                     ),

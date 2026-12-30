@@ -1,4 +1,5 @@
 import 'package:clipious/utils/motion.dart';
+import 'package:clipious/utils/views/route_visibility.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
@@ -10,16 +11,14 @@ import '../../../utils.dart';
 class AddPlayListButton extends StatelessWidget {
   const AddPlayListButton({super.key});
 
-  addPlaylistDialog(BuildContext context) {
+  void addPlaylistDialog(BuildContext context) {
     var cubit = context.read<PlaylistListCubit>();
     showDialog<String>(
         animationStyle: AppMotion.dialogStyle(context),
         useRootNavigator: false,
         context: context,
         builder: (BuildContext context) => Dialog(
-              child: AddPlayListForm(
-                afterAdd: (playlistId) => cubit.refreshPlaylists(),
-              ),
+              child: AddPlayListForm(refreshLibrary: cubit.refreshPlaylists),
             ));
   }
 
@@ -36,7 +35,11 @@ class AddPlayListForm extends StatefulWidget {
   final Future<void> Function(String playlistId)? afterAdd;
   final bool Function()? isCurrent;
 
-  const AddPlayListForm({super.key, this.afterAdd, this.isCurrent});
+  /// A committed creation changes the library even if the form was dismissed.
+  final Future<void> Function()? refreshLibrary;
+
+  const AddPlayListForm(
+      {super.key, this.afterAdd, this.isCurrent, this.refreshLibrary});
 
   @override
   State<AddPlayListForm> createState() => _AddPlayListFormState();
@@ -62,32 +65,36 @@ class _AddPlayListFormState extends State<AddPlayListForm> {
     super.dispose();
   }
 
-  bool _canSave(BuildContext context) {
-    if (!context.mounted) return false;
+  bool _canSave(ModalRoute<dynamic> route) {
+    if (!isRouteVisible(route)) return false;
     if (widget.isCurrent?.call() != false) return true;
-    if (ModalRoute.of(context)?.isCurrent == true) Navigator.of(context).pop();
+    route.navigator!.pop();
     return false;
   }
 
-  Future<void> addPlaylist(BuildContext context) async {
-    if (saving || nameController.text.trim().isEmpty || !_canSave(context)) {
+  Future<void> addPlaylist() async {
+    final route = ModalRoute.of(context)!;
+    if (saving || nameController.text.trim().isEmpty || !_canSave(route)) {
       return;
     }
     setState(() => saving = true);
     var locals = AppLocalizations.of(context)!;
+    final refreshLibrary = widget.refreshLibrary;
     try {
-      var id =
+      final id =
           await service.createPlayList(nameController.value.text, privacyValue);
 
-      if (widget.isCurrent != null &&
-          (!context.mounted || !_canSave(context))) {
-        return;
+      if (mounted && _canSave(route)) {
+        final afterAdd = widget.afterAdd;
+        route.navigator!.pop();
+        if (id != null) await afterAdd?.call(id);
+      } else if (mounted && route.isActive) {
+        // A newer route covers the completed form. Retire only the form.
+        route.navigator?.removeRoute(route);
       }
-      final afterAdd = widget.afterAdd;
-      if (context.mounted) Navigator.pop(context);
-      if (id != null) await afterAdd?.call(id);
+      if (id != null) await refreshLibrary?.call();
     } catch (err) {
-      if (context.mounted && _canSave(context)) {
+      if (mounted && _canSave(route)) {
         showAlertDialog(context, locals.error, [Text(err.toString())]);
       }
     } finally {
@@ -160,11 +167,7 @@ class _AddPlayListFormState extends State<AddPlayListForm> {
                   child: Text(locals.cancel),
                 ),
                 TextButton(
-                  onPressed: saving
-                      ? null
-                      : () {
-                          addPlaylist(context);
-                        },
+                  onPressed: saving ? null : addPlaylist,
                   child: Text(locals.add),
                 ),
               ],

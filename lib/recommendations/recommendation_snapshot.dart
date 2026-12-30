@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../settings/models/db/settings.dart';
+import 'music_learning_replay.dart';
 import 'playback_checkpoint.dart';
 import 'recommendation_models.dart';
 
@@ -9,6 +10,8 @@ const recommendationMaximumCandidates = 100;
 const recommendationMaximumEvents = 2048;
 const recommendationMaximumPending = 4;
 const recommendationMaximumLocalExclusions = 2000;
+const recommendationMaximumMusicImpressions = 256;
+const musicSearchEvidenceField = 'musicSearches';
 
 String recommendationSettingName(RecommendationDomain domain) =>
     'recommendations-${domain.name}-v1';
@@ -23,8 +26,15 @@ class RecommendationSnapshot {
   final Set<String> blockedIds;
   final Set<String> blockedCreators;
   final Map<String, String> blockedCreatorLabels;
+  final Map<String, String> blockedMusicRecordings;
   final int learningEpoch;
   final List<PlaybackCheckpoint> pendingPlayback;
+  final List<String> explicitInterests;
+  final List<String> subscriptionInterests;
+  final MusicLearningReplay? musicReplay;
+  final List<IgnoredMusicSong> ignoredMusicSongs;
+  final MusicDiscoveryVariety musicDiscoveryVariety;
+  final Map<String, int> musicImpressions;
 
   const RecommendationSnapshot({
     this.enabled = true,
@@ -34,8 +44,15 @@ class RecommendationSnapshot {
     this.blockedIds = const {},
     this.blockedCreators = const {},
     this.blockedCreatorLabels = const {},
+    this.blockedMusicRecordings = const {},
     this.learningEpoch = 0,
     this.pendingPlayback = const [],
+    this.explicitInterests = const [],
+    this.subscriptionInterests = const [],
+    this.musicReplay,
+    this.ignoredMusicSongs = const [],
+    this.musicDiscoveryVariety = MusicDiscoveryVariety.balanced,
+    this.musicImpressions = const {},
   });
 
   RecommendationSnapshot copyWith({
@@ -46,8 +63,15 @@ class RecommendationSnapshot {
     Set<String>? blockedIds,
     Set<String>? blockedCreators,
     Map<String, String>? blockedCreatorLabels,
+    Map<String, String>? blockedMusicRecordings,
     int? learningEpoch,
     List<PlaybackCheckpoint>? pendingPlayback,
+    List<String>? explicitInterests,
+    List<String>? subscriptionInterests,
+    MusicLearningReplay? musicReplay,
+    List<IgnoredMusicSong>? ignoredMusicSongs,
+    MusicDiscoveryVariety? musicDiscoveryVariety,
+    Map<String, int>? musicImpressions,
   }) =>
       RecommendationSnapshot(
         enabled: enabled ?? this.enabled,
@@ -57,8 +81,18 @@ class RecommendationSnapshot {
         blockedIds: blockedIds ?? this.blockedIds,
         blockedCreators: blockedCreators ?? this.blockedCreators,
         blockedCreatorLabels: blockedCreatorLabels ?? this.blockedCreatorLabels,
+        blockedMusicRecordings:
+            blockedMusicRecordings ?? this.blockedMusicRecordings,
         learningEpoch: learningEpoch ?? this.learningEpoch,
         pendingPlayback: pendingPlayback ?? this.pendingPlayback,
+        explicitInterests: explicitInterests ?? this.explicitInterests,
+        subscriptionInterests:
+            subscriptionInterests ?? this.subscriptionInterests,
+        musicReplay: musicReplay ?? this.musicReplay,
+        ignoredMusicSongs: ignoredMusicSongs ?? this.ignoredMusicSongs,
+        musicDiscoveryVariety:
+            musicDiscoveryVariety ?? this.musicDiscoveryVariety,
+        musicImpressions: musicImpressions ?? this.musicImpressions,
       );
 
   Map<String, Object?> toJson() => {
@@ -69,8 +103,21 @@ class RecommendationSnapshot {
         'eventIds': eventIds,
         'blockedIds': blockedIds.toList(),
         'blockedCreators': blockedCreators.toList(),
+        if (explicitInterests.isNotEmpty)
+          'explicitInterests': explicitInterests,
+        if (subscriptionInterests.isNotEmpty)
+          'subscriptionInterests': subscriptionInterests,
+        if (musicReplay != null) 'musicReplay': musicReplay!.toJson(),
+        if (musicDiscoveryVariety != MusicDiscoveryVariety.balanced)
+          'musicDiscoveryVariety': musicDiscoveryVariety.name,
+        if (musicImpressions.isNotEmpty) 'musicImpressions': musicImpressions,
+        if (ignoredMusicSongs.isNotEmpty)
+          'ignoredMusicSongs':
+              ignoredMusicSongs.map((song) => song.toJson()).toList(),
         if (blockedCreatorLabels.isNotEmpty)
           'blockedCreatorLabels': blockedCreatorLabels,
+        if (blockedMusicRecordings.isNotEmpty)
+          'blockedMusicRecordings': blockedMusicRecordings,
         if (learningEpoch != 0) 'learningEpoch': learningEpoch,
         if (pendingPlayback.isNotEmpty)
           'pendingPlayback':
@@ -78,6 +125,9 @@ class RecommendationSnapshot {
       };
 
   String encode() => jsonEncode(toJson());
+
+  static final _recordingId = RegExp(r'^[A-Za-z0-9_-]{11}$');
+  static final _uploaderKey = RegExp(r'^uploader:UC[A-Za-z0-9_-]{22}$');
 
   static RecommendationSnapshot? tryParse(String? value,
       {RecommendationDomain? domain}) {
@@ -95,8 +145,15 @@ class RecommendationSnapshot {
                 'blockedIds',
                 'blockedCreators',
                 'blockedCreatorLabels',
+                'blockedMusicRecordings',
                 'learningEpoch',
                 'pendingPlayback',
+                'explicitInterests',
+                'subscriptionInterests',
+                'musicReplay',
+                'ignoredMusicSongs',
+                'musicDiscoveryVariety',
+                'musicImpressions',
               }.contains(key)) ||
           data['version'] != 1 ||
           data['enabled'] is! bool ||
@@ -108,6 +165,41 @@ class RecommendationSnapshot {
         return null;
       }
       final state = data['state'] as Map<String, dynamic>;
+      final musicReplay = MusicLearningReplay.tryParse(data['musicReplay']);
+      final rawIgnored = data['ignoredMusicSongs'] ?? const [];
+      final variety = data.containsKey('musicDiscoveryVariety')
+          ? MusicDiscoveryVariety.values
+              .where((v) => v.name == data['musicDiscoveryVariety'])
+              .firstOrNull
+          : MusicDiscoveryVariety.balanced;
+      final impressions = data.containsKey('musicImpressions')
+          ? data['musicImpressions']
+          : const <String, int>{};
+      if ((domain == RecommendationDomain.video &&
+              (data.containsKey('musicReplay') ||
+                  data.containsKey('musicDiscoveryVariety') ||
+                  data.containsKey('musicImpressions') ||
+                  data.containsKey('ignoredMusicSongs'))) ||
+          variety == null ||
+          impressions is! Map ||
+          impressions.length > recommendationMaximumMusicImpressions ||
+          impressions.entries.any((row) =>
+              row.key is! String ||
+              !_recordingId.hasMatch(row.key as String) ||
+              row.value is! int ||
+              !_timestamp(row.value)) ||
+          (data.containsKey('musicReplay') && musicReplay == null) ||
+          rawIgnored is! List ||
+          rawIgnored.length > maximumIgnoredSongs) {
+        return null;
+      }
+      final ignoredMusicSongs = <IgnoredMusicSong>[];
+      final ignoredIds = <String>{};
+      for (final raw in rawIgnored) {
+        final song = IgnoredMusicSong.tryParse(raw);
+        if (song == null || !ignoredIds.add(song.recording.id)) return null;
+        ignoredMusicSongs.add(song);
+      }
       if (domain != null &&
           state.isNotEmpty &&
           state['domain'] != domain.name) {
@@ -130,6 +222,21 @@ class RecommendationSnapshot {
       final creators =
           strings('blockedCreators', recommendationMaximumLocalExclusions, 400);
       if (events == null || ids == null || creators == null) return null;
+      List<String>? interests(String key) {
+        if (!data.containsKey(key)) return const [];
+        final terms = strings(key, maximumRecommendationInterests,
+            maximumRecommendationInterestLength);
+        if (terms == null || terms.any((term) => term.trim().isEmpty)) {
+          return null;
+        }
+        return List.unmodifiable(terms);
+      }
+
+      final explicitInterests = interests('explicitInterests');
+      final subscriptionInterests = interests('subscriptionInterests');
+      if (explicitInterests == null || subscriptionInterests == null) {
+        return null;
+      }
       final rawLabels = data['blockedCreatorLabels'] ?? const {};
       final creatorKeys = creators.toSet();
       if (rawLabels is! Map ||
@@ -138,6 +245,18 @@ class RecommendationSnapshot {
               !creatorKeys.contains(row.key) ||
               row.value is! String ||
               (row.value as String).length > 320)) {
+        return null;
+      }
+      final recordings = data['blockedMusicRecordings'] ?? const {};
+      if (recordings is! Map ||
+          recordings.length > recommendationMaximumLocalExclusions ||
+          (domain == RecommendationDomain.video && recordings.isNotEmpty) ||
+          recordings.entries.any((row) =>
+              row.key is! String ||
+              !_recordingId.hasMatch(row.key as String) ||
+              row.value is! String ||
+              !_uploaderKey.hasMatch(row.value as String) ||
+              !creatorKeys.contains(row.value))) {
         return null;
       }
       final epoch = data['learningEpoch'] ?? 0;
@@ -168,8 +287,15 @@ class RecommendationSnapshot {
         blockedIds: ids.toSet(),
         blockedCreators: creatorKeys,
         blockedCreatorLabels: Map<String, String>.from(rawLabels),
+        blockedMusicRecordings: Map<String, String>.from(recordings),
         learningEpoch: epoch,
         pendingPlayback: pending,
+        explicitInterests: explicitInterests,
+        subscriptionInterests: subscriptionInterests,
+        musicReplay: musicReplay,
+        ignoredMusicSongs: ignoredMusicSongs,
+        musicDiscoveryVariety: variety,
+        musicImpressions: Map<String, int>.from(impressions),
       );
     } on FormatException {
       return null;
@@ -435,6 +561,25 @@ final Map<String, _StateCheck> _videoFields = {
 _StateCheck _musicMap(_StateCheck item, int maximum) =>
     _dictionary(item, maximum, keyLength: 2048, nonemptyKeys: true);
 
+final _musicTrackAction = _dictionary(
+    (value) =>
+        value is Map &&
+        value['artistKey'] is String &&
+        (value['artistKey'] as String).trim().isNotEmpty &&
+        _record({'artistKey': _text(), 'at': _timestamp})(value),
+    200,
+    nonemptyKeys: true);
+
+bool _musicActionTimestamps(Object? value) {
+  if (!_list(_timestamp, 3)(value) || value is! List || value.isEmpty) {
+    return false;
+  }
+  for (var index = 1; index < value.length; index++) {
+    if ((value[index - 1] as num) >= (value[index] as num)) return false;
+  }
+  return true;
+}
+
 // Music entity maps have independent capacities and artist/track semantics.
 final Map<String, _StateCheck> _musicFields = {
   'schemaVersion': (value) => value == 1,
@@ -455,6 +600,10 @@ final Map<String, _StateCheck> _musicFields = {
         'title': _text(maximum: 4096),
         'artist': _text(maximum: 4096),
         'artistKey': _text(maximum: 4096),
+        'creditedArtist': (value) => value == true,
+        'uploaderKey': (value) =>
+            value is String &&
+            RecommendationSnapshot._uploaderKey.hasMatch(value),
         // Older snapshots may contain the upstream placeholder; no URL is allowed.
         'thumbnail': (value) => value == '',
       }),
@@ -470,6 +619,14 @@ final Map<String, _StateCheck> _musicFields = {
   'discoveryAppetite': _probability,
   'totalPlays': _number(maximum: 2147483647, integral: true),
   'lastRotationDecay': _timestamp,
+  'savedTracks': _musicTrackAction,
+  'playlistAdds': _musicTrackAction,
+  musicSearchEvidenceField: _dictionary(_musicActionTimestamps, 80,
+      keyPattern: RegExp(r'^[0-9a-f]{64}$')),
+  'earlySkips': _dictionary(_musicActionTimestamps, 200, nonemptyKeys: true),
+  'taggedGenres': _dictionary(
+      _record({'affinity': _probability, 'at': _timestamp}), 4,
+      keys: {'pop', 'jazz', 'classical', 'electronic'}),
   'backfilled': _boolean,
   'processedEventIds': _list(_stringList, 1000),
   'sessionAnchor': _record({

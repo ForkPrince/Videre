@@ -12,6 +12,7 @@ import 'package:clipious/playlists/views/components/playlist_inner_view.dart';
 import 'package:clipious/playlists/views/tablet/playlist_inner_view.dart';
 import 'package:clipious/settings/models/errors/invidious_service_error.dart';
 import 'package:clipious/utils.dart';
+import 'package:clipious/utils/views/route_visibility.dart';
 
 import '../../../globals.dart';
 import '../../../music/models/deleted_music_playlist.dart';
@@ -41,6 +42,8 @@ class PlaylistViewScreen extends StatelessWidget {
       this.reference,
       this.bookmarkOwner});
 
+  static final _pendingDownload = Expando<bool>();
+
   /// Cached previews need the same owner as fresh metadata, including before
   /// the first page arrives. A missing owner must not use the selected backend.
   Widget scopeArtwork(PlaylistReference? source, Widget child) {
@@ -57,6 +60,8 @@ class PlaylistViewScreen extends StatelessWidget {
   }
 
   void deletePlayList(BuildContext context) {
+    final route = ModalRoute.of(context);
+    if (route == null || !isRouteVisible(route)) return;
     var cubit = context.read<PlaylistCubit>();
     var locals = AppLocalizations.of(context)!;
     final source = cubit.bookmarkOwner ?? cubit.reference;
@@ -70,9 +75,9 @@ class PlaylistViewScreen extends StatelessWidget {
     okCancelDialog(context, locals.deletePlayListQ, notice, () async {
       try {
         await cubit.deletePlaylist();
-        if (context.mounted) Navigator.of(context).pop();
+        if (context.mounted && isRouteVisible(route)) route.navigator?.pop();
       } catch (error) {
-        if (context.mounted) {
+        if (context.mounted && isRouteVisible(route)) {
           showAlertDialog(context, locals.error, [
             Text(error is InvidiousServiceError ? error.message : locals.error)
           ]);
@@ -99,7 +104,14 @@ class PlaylistViewScreen extends StatelessWidget {
     if (state.loading || !cubit.canPlayEntries || !cubit.loader.complete) {
       return;
     }
+    final route = ModalRoute.of(context);
+    if (route == null ||
+        !isRouteVisible(route) ||
+        _pendingDownload[cubit] == true) {
+      return;
+    }
     final locals = AppLocalizations.of(context)!;
+    _pendingDownload[cubit] = true;
     try {
       final videos = {
         for (final video in state.playlist.videos)
@@ -124,9 +136,15 @@ class PlaylistViewScreen extends StatelessWidget {
         if (!stillRequested()) return;
         sourcePlans[video.videoId] = plan;
       }
+      if (!context.mounted || !isRouteVisible(route)) return;
       final options = await DownloadModalSheet.showPlaylistOptions(context,
           sourcePlan: sourcePlans.values.first);
-      if (options == null || !stillRequested()) return;
+      if (options == null ||
+          !context.mounted ||
+          !stillRequested() ||
+          !isRouteVisible(route)) {
+        return;
+      }
       final count = await context.read<DownloadManagerCubit>().addDownloads(
           videos.keys,
           quality: options.quality,
@@ -136,9 +154,7 @@ class PlaylistViewScreen extends StatelessWidget {
           videosById: videos,
           sourcePlansById: sourcePlans,
           stillRequested: stillRequested);
-      if (context.mounted &&
-          cubit.canPlayEntries &&
-          db.profileId == owner.profileId) {
+      if (context.mounted && stillRequested() && isRouteVisible(route)) {
         final conflicts = options.audioOnly
             ? videos.keys
                 .where((id) =>
@@ -156,9 +172,11 @@ class PlaylistViewScreen extends StatelessWidget {
             .showSnackBar(SnackBar(content: Text(message)));
       }
     } catch (error) {
-      if (context.mounted) {
+      if (context.mounted && isRouteVisible(route)) {
         showAlertDialog(context, locals.error, [Text(error.toString())]);
       }
+    } finally {
+      _pendingDownload[cubit] = null;
     }
   }
 

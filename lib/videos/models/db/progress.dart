@@ -3,7 +3,48 @@ import 'package:flutter/foundation.dart';
 
 part 'progress.g.dart';
 
-final playbackHistoryRevision = ValueNotifier(0);
+final playbackHistoryRevision = PlaybackHistoryRevision();
+
+final class PlaybackHistoryRevision extends ValueNotifier<int> {
+  PlaybackHistoryRevision() : super(0);
+
+  final _entries = ValueNotifier(0);
+  ValueListenable<int> get entries => _entries;
+  int _membershipRevision = 0;
+  int get membershipRevision => _membershipRevision;
+  String? _positionVideoId;
+  String? get positionVideoId => _positionVideoId;
+
+  @override
+  set value(int next) {
+    if (next != value) _publish(next, null);
+  }
+
+  /// Update the affected card without rebuilding feeds with unchanged membership.
+  void positionChanged(String videoId) => _publish(value + 1, videoId);
+
+  void listeningTimeChanged() => _publish(value + 1, null, elapsedOnly: true);
+
+  void _publish(int next, String? videoId, {bool elapsedOnly = false}) {
+    if (videoId == null && !elapsedOnly) _membershipRevision++;
+    final previous = _positionVideoId;
+    _positionVideoId = videoId;
+    try {
+      super.value = next;
+      if (videoId == null) _entries.value++;
+    } finally {
+      _positionVideoId = previous;
+    }
+  }
+
+  @override
+  void dispose() {
+    _entries.dispose();
+    super.dispose();
+  }
+}
+
+final musicHistoryPrivacyRevision = ValueNotifier(0);
 const watchedProgressThreshold = 0.9;
 // Duration stores microseconds in a signed 64-bit integer on native platforms.
 const maximumPlaybackSeconds =
@@ -11,6 +52,8 @@ const maximumPlaybackSeconds =
 
 bool progressDisplayChanged(Progress? previous, Progress current) =>
     previous == null ||
+    previous.hasStarted != current.hasStarted ||
+    previous.isPartial != current.isPartial ||
     (previous.progress - current.progress).abs() >= 0.01 ||
     (previous.progress >= watchedProgressThreshold) !=
         (current.progress >= watchedProgressThreshold) ||
@@ -34,6 +77,18 @@ class Progress {
       required this.videoId,
       this.positionSeconds,
       this.durationSeconds});
+
+  bool get hasStarted => progress > 0 || (positionSeconds ?? 0) > 0;
+  bool get isPartial => progress > 0 && progress < watchedProgressThreshold;
+
+  Duration? automaticStart(int? lengthSeconds) {
+    if (!isPartial) return null;
+    if (lengthSeconds != null && lengthSeconds > 0) {
+      return Duration(seconds: (lengthSeconds * progress).floor());
+    }
+    final saved = resumePosition();
+    return saved > Duration.zero ? saved : null;
+  }
 
   /// Old records only contain a fraction; completed fractions have no useful
   /// seek position. Precise records retain time even after the watched badge

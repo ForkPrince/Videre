@@ -557,10 +557,15 @@ class ManageSingleServerRoute
   ManageSingleServerRoute({
     Key? key,
     required Server server,
+    bool showMediaHostsFirst = false,
     List<PageRouteInfo>? children,
   }) : super(
           ManageSingleServerRoute.name,
-          args: ManageSingleServerRouteArgs(key: key, server: server),
+          args: ManageSingleServerRouteArgs(
+            key: key,
+            server: server,
+            showMediaHostsFirst: showMediaHostsFirst,
+          ),
           initialChildren: children,
           argsEquality: false,
         );
@@ -571,21 +576,31 @@ class ManageSingleServerRoute
     name,
     builder: (data) {
       final args = data.argsAs<ManageSingleServerRouteArgs>();
-      return ManageSingleServerScreen(key: args.key, server: args.server);
+      return ManageSingleServerScreen(
+        key: args.key,
+        server: args.server,
+        showMediaHostsFirst: args.showMediaHostsFirst,
+      );
     },
   );
 }
 
 class ManageSingleServerRouteArgs {
-  const ManageSingleServerRouteArgs({this.key, required this.server});
+  const ManageSingleServerRouteArgs({
+    this.key,
+    required this.server,
+    this.showMediaHostsFirst = false,
+  });
 
   final Key? key;
 
   final Server server;
 
+  final bool showMediaHostsFirst;
+
   @override
   String toString() {
-    return 'ManageSingleServerRouteArgs{key: $key, server: $server}';
+    return 'ManageSingleServerRouteArgs{key: $key, server: $server, showMediaHostsFirst: $showMediaHostsFirst}';
   }
 }
 
@@ -625,6 +640,7 @@ class MusicRoute extends PageRouteInfo<MusicRouteArgs> {
     bool publicPlaylist = false,
     String? artistId,
     String? artistName,
+    bool artistFromSong = false,
     String? initialQuery,
     MusicCatalogSearchType initialSearchType = MusicCatalogSearchType.songs,
     bool initialMusicOnly = false,
@@ -646,6 +662,7 @@ class MusicRoute extends PageRouteInfo<MusicRouteArgs> {
             publicPlaylist: publicPlaylist,
             artistId: artistId,
             artistName: artistName,
+            artistFromSong: artistFromSong,
             initialQuery: initialQuery,
             initialSearchType: initialSearchType,
             initialMusicOnly: initialMusicOnly,
@@ -677,6 +694,7 @@ class MusicRoute extends PageRouteInfo<MusicRouteArgs> {
         publicPlaylist: args.publicPlaylist,
         artistId: args.artistId,
         artistName: args.artistName,
+        artistFromSong: args.artistFromSong,
         initialQuery: args.initialQuery,
         initialSearchType: args.initialSearchType,
         initialMusicOnly: args.initialMusicOnly,
@@ -701,6 +719,7 @@ class MusicRouteArgs {
     this.publicPlaylist = false,
     this.artistId,
     this.artistName,
+    this.artistFromSong = false,
     this.initialQuery,
     this.initialSearchType = MusicCatalogSearchType.songs,
     this.initialMusicOnly = false,
@@ -732,6 +751,8 @@ class MusicRouteArgs {
 
   final String? artistName;
 
+  final bool artistFromSong;
+
   final String? initialQuery;
 
   final MusicCatalogSearchType initialSearchType;
@@ -744,7 +765,7 @@ class MusicRouteArgs {
 
   @override
   String toString() {
-    return 'MusicRouteArgs{key: $key, videoId: $videoId, artistCredits: $artistCredits, queue: $queue, queueTitle: $queueTitle, cardOrigin: $cardOrigin, songLaunch: $songLaunch, startIndex: $startIndex, playlistId: $playlistId, publicPlaylist: $publicPlaylist, artistId: $artistId, artistName: $artistName, initialQuery: $initialQuery, initialSearchType: $initialSearchType, initialMusicOnly: $initialMusicOnly, startAt: $startAt, embedded: $embedded}';
+    return 'MusicRouteArgs{key: $key, videoId: $videoId, artistCredits: $artistCredits, queue: $queue, queueTitle: $queueTitle, cardOrigin: $cardOrigin, songLaunch: $songLaunch, startIndex: $startIndex, playlistId: $playlistId, publicPlaylist: $publicPlaylist, artistId: $artistId, artistName: $artistName, artistFromSong: $artistFromSong, initialQuery: $initialQuery, initialSearchType: $initialSearchType, initialMusicOnly: $initialMusicOnly, startAt: $startAt, embedded: $embedded}';
   }
 }
 
@@ -1531,10 +1552,15 @@ class TvManageSingleServerRoute
   TvManageSingleServerRoute({
     Key? key,
     required Server server,
+    bool showMediaHostsFirst = false,
     List<PageRouteInfo>? children,
   }) : super(
           TvManageSingleServerRoute.name,
-          args: TvManageSingleServerRouteArgs(key: key, server: server),
+          args: TvManageSingleServerRouteArgs(
+            key: key,
+            server: server,
+            showMediaHostsFirst: showMediaHostsFirst,
+          ),
           initialChildren: children,
           argsEquality: false,
         );
@@ -1545,21 +1571,31 @@ class TvManageSingleServerRoute
     name,
     builder: (data) {
       final args = data.argsAs<TvManageSingleServerRouteArgs>();
-      return TvManageSingleServerScreen(key: args.key, server: args.server);
+      return TvManageSingleServerScreen(
+        key: args.key,
+        server: args.server,
+        showMediaHostsFirst: args.showMediaHostsFirst,
+      );
     },
   );
 }
 
 class TvManageSingleServerRouteArgs {
-  const TvManageSingleServerRouteArgs({this.key, required this.server});
+  const TvManageSingleServerRouteArgs({
+    this.key,
+    required this.server,
+    this.showMediaHostsFirst = false,
+  });
 
   final Key? key;
 
   final Server server;
 
+  final bool showMediaHostsFirst;
+
   @override
   String toString() {
-    return 'TvManageSingleServerRouteArgs{key: $key, server: $server}';
+    return 'TvManageSingleServerRouteArgs{key: $key, server: $server, showMediaHostsFirst: $showMediaHostsFirst}';
   }
 }
 
@@ -2174,6 +2210,7 @@ class TvVideoRoute extends PageRouteInfo<TvVideoRouteArgs> {
     required String videoId,
     Duration? startAt,
     WatchVideoSelection? selection,
+    bool playNow = false,
     List<PageRouteInfo>? children,
   }) : super(
           TvVideoRoute.name,
@@ -2182,6 +2219,7 @@ class TvVideoRoute extends PageRouteInfo<TvVideoRouteArgs> {
             videoId: videoId,
             startAt: startAt,
             selection: selection,
+            playNow: playNow,
           ),
           initialChildren: children,
           argsEquality: false,
@@ -2198,6 +2236,7 @@ class TvVideoRoute extends PageRouteInfo<TvVideoRouteArgs> {
         videoId: args.videoId,
         startAt: args.startAt,
         selection: args.selection,
+        playNow: args.playNow,
       );
     },
   );
@@ -2209,6 +2248,7 @@ class TvVideoRouteArgs {
     required this.videoId,
     this.startAt,
     this.selection,
+    this.playNow = false,
   });
 
   final Key? key;
@@ -2219,9 +2259,11 @@ class TvVideoRouteArgs {
 
   final WatchVideoSelection? selection;
 
+  final bool playNow;
+
   @override
   String toString() {
-    return 'TvVideoRouteArgs{key: $key, videoId: $videoId, startAt: $startAt, selection: $selection}';
+    return 'TvVideoRouteArgs{key: $key, videoId: $videoId, startAt: $startAt, selection: $selection, playNow: $playNow}';
   }
 }
 

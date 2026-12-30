@@ -3,6 +3,7 @@ import 'package:clipious/player/views/components/playlist_loading_notice.dart';
 import 'package:clipious/player/states/tv_player_controls.dart';
 import 'package:clipious/player/views/components/remote_control.dart';
 import 'package:clipious/player/views/components/seek_preview.dart';
+import 'package:clipious/player/views/components/watch_chapter_markers.dart';
 import 'package:clipious/player/views/components/sponsor_skip_notice.dart';
 import 'package:clipious/player/views/components/video_display_mode_controls.dart';
 import 'package:clipious/player/models/media_event.dart';
@@ -12,13 +13,13 @@ import 'package:clipious/player/views/components/backend_recovery_notice.dart';
 import 'package:clipious/player/views/components/player_backend_picker.dart';
 import 'package:clipious/player/views/components/player_instance_picker.dart';
 import 'package:clipious/player/views/components/backend_request_indicator.dart';
-import 'package:clipious/settings/views/screens/add_server.dart';
 import 'package:clipious/player/views/tv/components/player_settings.dart';
 import 'package:clipious/utils/views/components/channel_avatar.dart';
 import 'package:clipious/utils/views/tv/components/tv_button.dart';
-import 'package:clipious/utils/views/tv/components/tv_horizontal_item_list.dart';
+import 'package:clipious/videos/views/tv/components/video_item.dart';
 import 'package:clipious/utils/views/tv/components/tv_overscan.dart';
 import 'package:clipious/videos/models/video.dart';
+import 'package:clipious/videos/models/video_chapter.dart';
 import 'package:clipious/videos/views/components/video_thumbnail.dart';
 import 'package:clipious/videos/views/components/watch_chapter_list.dart';
 import 'package:flutter/material.dart';
@@ -27,12 +28,16 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
 
 import '../../../../utils.dart';
-import '../../../../utils/models/paginated_list.dart';
+import '../../../models/playback_queue.dart';
 import '../../../states/player.dart';
+import '../../../states/video_player.dart';
 import '../../components/playback_instance_control.dart';
+import '../../components/watch_caption_clearance.dart';
 
 class TvPlayerControls extends StatefulWidget {
-  const TvPlayerControls({super.key});
+  final VideoPlayerCubit? videoPlayer;
+
+  const TvPlayerControls({super.key, this.videoPlayer});
 
   @override
   State<TvPlayerControls> createState() => _TvPlayerControlsState();
@@ -54,11 +59,6 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
     super.dispose();
   }
 
-  void onVideoQueueSelected(
-      BuildContext context, TvPlayerControlsCubit cubit, Video video) {
-    cubit.playFromQueue(video);
-  }
-
   @override
   Widget build(BuildContext context) {
     TextTheme textTheme = Theme.of(context).textTheme;
@@ -72,22 +72,38 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
           var cubit = context.read<TvPlayerControlsCubit>();
           var currentlyPlaying = context
               .select((PlayerCubit value) => value.state.currentlyPlaying);
-          var videos =
-              context.select((PlayerCubit value) => value.state.videos);
+          final showSkip = context
+              .select((PlayerCubit value) => value.state.videos.length > 1);
           var isPlaying =
               context.select((PlayerCubit value) => value.state.isPlaying);
-          var position =
-              context.select((PlayerCubit value) => value.state.position);
+          final visible = playerState.controlsOpacity > 0;
+          final duration = context.select(
+                  (PlayerCubit value) => visible ? value.duration : null) ??
+              player.duration;
           final failureReason = context
               .select((PlayerCubit value) => value.playbackFailureReason);
           final recordingFailure = context
               .select((PlayerCubit cubit) => cubit.recordingPlaybackFailure);
-          final errored = context.select((PlayerCubit value) =>
-                  value.state.mediaEvent.state == MediaState.error) ||
-              failureReason != null;
+          final errored = context.select(
+              (PlayerCubit value) => value.playbackStatus == MediaState.error);
           final recovery = context
               .select((PlayerCubit cubit) => cubit.state.backendRecovery);
           final failedRecovery = recovery?.phase == BackendRecoveryPhase.failed;
+          final timelineVisible = visible &&
+              !playerState.showSettings &&
+              !playerState.showQueue &&
+              !errored &&
+              recovery == null;
+          final chapters = context.select((PlayerCubit player) =>
+              timelineVisible && player.canOpenWatchChapters
+                  ? player.watchChapters
+                  : const <VideoChapter>[]);
+          final preview = context.select((PlayerCubit _) =>
+              timelineVisible && currentlyPlaying?.liveNow != true
+                  ? cubit.currentSeekPreview
+                  : null);
+          final timelineWidth =
+              MediaQuery.sizeOf(context).width - 2 * TvOverscan.horizontal;
           final showTitleInstance =
               playerState.displayControls && !errored && !failedRecovery;
           final canChooseBackend = context.select(
@@ -135,10 +151,19 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                           !playerState.showQueue &&
                           !playerState.showSettings &&
                           event is KeyDownEvent &&
-                          event.logicalKey == LogicalKeyboardKey.arrowUp &&
-                          _replayFocus.parent != null) {
-                        _replayFocus.requestFocus();
-                        return KeyEventResult.handled;
+                          event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                        if (_replayFocus.parent != null) {
+                          _replayFocus.requestFocus();
+                          return KeyEventResult.handled;
+                        }
+                        if ((node.hasPrimaryFocus ||
+                                _transportFocus.hasPrimaryFocus) &&
+                            !event.synthesized &&
+                            player.canOpenWatchChapters) {
+                          cubit.showChapterList(() =>
+                              WatchChapterList.showCurrent(context, tv: true));
+                          return KeyEventResult.handled;
+                        }
                       }
                       if (_titleInstanceFocus.hasFocus &&
                           event.logicalKey == LogicalKeyboardKey.arrowDown) {
@@ -279,273 +304,151 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                     child: AnimatedOpacity(
                       opacity: playerState.controlsOpacity,
                       duration: AppMotion.fadeDuration(context),
-                      child: TvOverscan(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.end,
-                          children: [
-                            if (playerState.displayControls &&
-                                backendIndicator != null)
-                              backendIndicator,
-                            playerState.displayControls
-                                ? Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 8.0, vertical: 16),
-                                    child: _TvTransportControls(
-                                      focusNode: _transportFocus,
-                                      onFocusTitle: showTitleInstance
-                                          ? () {
-                                              _titleInstanceFocus
-                                                  .requestFocus();
-                                              cubit.showUi();
-                                            }
-                                          : null,
-                                      transport: Row(
-                                        children: [
-                                          Padding(
-                                            padding: const EdgeInsets.only(
-                                                right: 16.0),
-                                            child: TvButton(
-                                              onPressed: (context) =>
-                                                  player.togglePlaying(),
-                                              unfocusedColor:
-                                                  Colors.transparent,
-                                              autofocus: true,
-                                              child: Padding(
-                                                padding:
-                                                    const EdgeInsets.all(8.0),
-                                                child: Icon(
-                                                  isPlaying
-                                                      ? Icons.pause
-                                                      : Icons.play_arrow,
-                                                  size: 50,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          Visibility(
-                                            visible: videos.length > 1,
-                                            child: Padding(
-                                              padding: const EdgeInsets.only(
-                                                  right: 16.0),
-                                              child: TvButton(
-                                                onPressed: (context) =>
-                                                    player.playPrevious(),
-                                                unfocusedColor:
-                                                    Colors.transparent,
-                                                child: const Padding(
-                                                  padding: EdgeInsets.all(8.0),
-                                                  child: Icon(
-                                                    Icons.skip_previous,
-                                                    size: 50,
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          Padding(
-                                            padding: const EdgeInsets.only(
-                                                right: 16.0),
-                                            child: TvButton(
-                                              unfocusedColor:
-                                                  Colors.transparent,
-                                              onPressed: (context) =>
-                                                  cubit.fastRewind(),
-                                              child: const Padding(
-                                                padding: EdgeInsets.all(8.0),
-                                                child: Icon(
-                                                  Icons.fast_rewind,
-                                                  size: 50,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          Padding(
-                                            padding: const EdgeInsets.only(
-                                                right: 16.0),
-                                            child: TvButton(
-                                              onPressed: (context) =>
-                                                  cubit.fastForward(),
-                                              unfocusedColor:
-                                                  Colors.transparent,
-                                              child: const Padding(
-                                                padding: EdgeInsets.all(8.0),
-                                                child: Icon(
-                                                  Icons.fast_forward,
-                                                  size: 50,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          Visibility(
-                                            visible: videos.length > 1,
-                                            child: TvButton(
-                                              onPressed: (context) =>
-                                                  player.playNext(),
-                                              unfocusedColor:
-                                                  Colors.transparent,
-                                              child: const Padding(
-                                                padding: EdgeInsets.all(8.0),
-                                                child: Icon(
-                                                  Icons.skip_next,
-                                                  size: 50,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          Expanded(child: Container()),
-                                          Padding(
-                                            padding: const EdgeInsets.only(
-                                                right: 16.0),
-                                            child: Tooltip(
-                                              message:
-                                                  locals.remoteControlTitle,
-                                              child: TvButton(
-                                                onPressed: (context) =>
-                                                    RemoteControlButton.show(
-                                                        context, player),
-                                                unfocusedColor:
-                                                    Colors.transparent,
-                                                child: const Padding(
-                                                  padding: EdgeInsets.all(8.0),
-                                                  child: Icon(Icons.cast,
-                                                      size: 30),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          Padding(
-                                            padding: const EdgeInsets.only(
-                                                right: 16.0),
-                                            child: TvButton(
-                                              onPressed: (context) =>
-                                                  cubit.displayQueue(),
-                                              unfocusedColor:
-                                                  Colors.transparent,
-                                              child: const Padding(
-                                                padding: EdgeInsets.all(8.0),
-                                                child: Icon(
-                                                  Icons.video_library,
-                                                  size: 30,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                          Padding(
-                                            padding: const EdgeInsets.only(
-                                                right: 16.0),
-                                            child: TvButton(
-                                              onPressed: (context) =>
-                                                  cubit.displaySettings(),
-                                              unfocusedColor:
-                                                  Colors.transparent,
-                                              child: const Padding(
-                                                padding: EdgeInsets.all(8.0),
-                                                child: Icon(
-                                                  Icons.settings,
-                                                  size: 30,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        ],
+                      child: FocusScope(
+                        node: _transportFocus,
+                        skipTraversal: !playerState.displayControls,
+                        child: WatchCaptionClearance(
+                          controller: widget.videoPlayer?.videoController,
+                          reserveChildHeight: playerState.displayControls,
+                          padding: const EdgeInsets.symmetric(
+                            vertical: TvOverscan.vertical,
+                            horizontal: TvOverscan.horizontal,
+                          ),
+                          safeInsets: EdgeInsets.only(
+                            left: TvOverscan.horizontal,
+                            right: TvOverscan.horizontal,
+                            bottom: 8 +
+                                (playerState.displayControls
+                                    ? 0
+                                    : TvOverscan.vertical),
+                          ),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              if (preview != null)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 12),
+                                  child: SeekPreview(
+                                    video: currentlyPlaying,
+                                    position: preview,
+                                    duration: duration,
+                                    chapterTitle:
+                                        _chapterAt(chapters, preview)?.title,
+                                    width:
+                                        playerState.displayControls ? 320 : 480,
+                                  ),
+                                ),
+                              if (playerState.displayControls &&
+                                  backendIndicator != null)
+                                backendIndicator,
+                              playerState.displayControls
+                                  ? Padding(
+                                      key: const ValueKey('tv-watch-transport'),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 8.0, vertical: 16),
+                                      child: _TvTransportControls(
+                                        onFocusTitle: showTitleInstance
+                                            ? () {
+                                                _titleInstanceFocus
+                                                    .requestFocus();
+                                                cubit.showUi();
+                                              }
+                                            : null,
+                                        isPlaying: isPlaying,
+                                        showSkip: showSkip,
+                                      ),
+                                    )
+                                  : const SizedBox.shrink(),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.start,
+                                children: [
+                                  if (playerState.displayControls &&
+                                      chapters.isNotEmpty &&
+                                      player.state.offlineCurrentlyPlaying ==
+                                          null)
+                                    ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                          maxWidth: timelineWidth / 3),
+                                      child: Padding(
+                                        padding:
+                                            const EdgeInsetsDirectional.only(
+                                                end: 12),
+                                        child:
+                                            _openChaptersButton(context, cubit),
                                       ),
                                     ),
-                                  )
-                                : const SizedBox.shrink(),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.start,
-                              children: [
-                                (currentlyPlaying?.liveNow ?? false)
-                                    ? Container(
-                                        decoration: BoxDecoration(
-                                          color: Colors.red,
-                                          borderRadius:
-                                              BorderRadius.circular(30),
-                                        ),
-                                        child: Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                              horizontal: 8.0, vertical: 2),
-                                          child: Row(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.end,
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.center,
-                                            children: [
-                                              const Icon(
-                                                Icons.podcasts,
-                                                size: 15,
-                                              ),
-                                              Padding(
-                                                padding: const EdgeInsets.only(
-                                                    left: 8.0),
-                                                child: Text(
-                                                  locals.streamIsLive,
-                                                  style: textTheme.bodyLarge,
+                                  (currentlyPlaying?.liveNow ?? false)
+                                      ? Container(
+                                          decoration: BoxDecoration(
+                                            color: Colors.red,
+                                            borderRadius:
+                                                BorderRadius.circular(30),
+                                          ),
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(
+                                                horizontal: 8.0, vertical: 2),
+                                            child: Row(
+                                              mainAxisAlignment:
+                                                  MainAxisAlignment.end,
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.center,
+                                              children: [
+                                                const Icon(
+                                                  Icons.podcasts,
+                                                  size: 15,
                                                 ),
-                                              ),
-                                            ],
+                                                Padding(
+                                                  padding:
+                                                      const EdgeInsets.only(
+                                                          left: 8.0),
+                                                  child: Text(
+                                                    locals.streamIsLive,
+                                                    style: textTheme.bodyLarge,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        )
+                                      : Expanded(
+                                          child: _TvProgress(
+                                            key: ValueKey(visible),
+                                            visible: visible,
+                                            duration: duration,
+                                            chapters: chapters,
+                                            showCurrent: preview == null,
                                           ),
                                         ),
-                                      )
-                                    : Expanded(
-                                        child: player.progress >= 0
-                                            ? Container(
-                                                decoration: BoxDecoration(
-                                                    color: Colors.black
-                                                        .withValues(alpha: 0.5),
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                            5)),
-                                                child:
-                                                    AnimatedFractionallySizedBox(
-                                                  alignment:
-                                                      Alignment.centerLeft,
-                                                  duration: AppMotion.duration(
-                                                      context),
-                                                  widthFactor: player.progress,
-                                                  child: Container(
-                                                    height: 8,
-                                                    decoration: BoxDecoration(
-                                                        color: Colors.white,
-                                                        borderRadius:
-                                                            BorderRadius
-                                                                .circular(5)),
-                                                  ),
-                                                ))
-                                            : const SizedBox.shrink()),
-                                if (!(currentlyPlaying?.liveNow ?? false))
-                                  Padding(
-                                    padding: const EdgeInsets.only(left: 16.0),
-                                    child: Text(
-                                      '${prettyDurationCustom(position)} / ${prettyDurationCustom(player.duration)}',
-                                      style: textTheme.titleLarge
-                                          ?.copyWith(color: Colors.white),
-                                    ),
-                                  )
-                              ],
-                            )
-                          ],
+                                  if (!(currentlyPlaying?.liveNow ?? false))
+                                    Padding(
+                                      padding:
+                                          const EdgeInsets.only(left: 16.0),
+                                      child: ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          maxWidth: timelineWidth / 2,
+                                        ),
+                                        child: Builder(builder: (context) {
+                                          context.select((PlayerCubit p) =>
+                                              visible
+                                                  ? p.state.position.inSeconds
+                                                  : null);
+                                          return Text(
+                                            '${prettyDurationCustom(player.state.position)} / ${prettyDurationCustom(duration)}',
+                                            textAlign: TextAlign.end,
+                                            style: textTheme.titleLarge
+                                                ?.copyWith(color: Colors.white),
+                                          );
+                                        }),
+                                      ),
+                                    )
+                                ],
+                              )
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
-                  if (playerState.seekPreviewPosition != null &&
-                      !(currentlyPlaying?.liveNow ?? false) &&
-                      playerState.seekPreviewVideoId ==
-                          (currentlyPlaying?.videoId ??
-                              player.state.offlineCurrentlyPlaying?.videoId))
-                    Positioned(
-                      bottom: 96,
-                      left: 0,
-                      right: 0,
-                      child: Center(
-                          child: SeekPreview(
-                        video: currentlyPlaying,
-                        position: playerState.seekPreviewPosition!,
-                        duration: player.duration,
-                        width: 480,
-                      )),
-                    ),
                   Positioned(
                       left: 0,
                       bottom: 50,
@@ -564,13 +467,7 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                                         locals.videoQueue,
                                         style: textTheme.titleLarge,
                                       ),
-                                      TvHorizontalVideoList(
-                                          communityBrowse: false,
-                                          onSelect: (ctx, video) =>
-                                              onVideoQueueSelected(
-                                                  ctx, cubit, video),
-                                          paginatedVideoList:
-                                              FixedItemList(videos)),
+                                      const _TvQueueVideos(),
                                       const PlaylistLoadingNotice(),
                                     ],
                                   ),
@@ -620,6 +517,7 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                                   ),
                                   TextButton.icon(
                                     autofocus: true,
+                                    onFocusChange: revealFocusedRetry,
                                     onPressed: !player.state.hasVideo
                                         ? null
                                         : player.retryCurrentVideo,
@@ -628,11 +526,7 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                                   ),
                                   if (canChooseInstance)
                                     Shortcuts(
-                                      shortcuts: {
-                                        for (final key in selectKeys)
-                                          SingleActivator(key):
-                                              const ActivateIntent(),
-                                      },
+                                      shortcuts: selectKeyShortcuts,
                                       child: TextButton.icon(
                                         key: const ValueKey(
                                             'player-instance-error-open'),
@@ -658,12 +552,8 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                                         label: Text(recordingBackupActionLabel(
                                             locals, backup.target)),
                                       ),
-                                    RecordingFailureDetailsButton(
-                                        failure: recordingFailure),
-                                    RecordingMediaHostButton(
-                                        failure: recordingFailure),
-                                    RecordingConnectionActionButton(
-                                        failure: recordingFailure),
+                                    ...recordingFailureActions(
+                                        recordingFailure),
                                   ],
                                   if (canChooseBackend)
                                     TextButton.icon(
@@ -675,19 +565,11 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
                                       icon: const Icon(Icons.dns_outlined),
                                       label: Text(locals.backendChoose),
                                     ),
-                                  TextButton.icon(
-                                    onPressed: () =>
-                                        AddServerScreen.showConnectionHelp(
-                                      context,
-                                      failedInstance:
-                                          recordingFailure?.instance ??
-                                              currentlyPlaying
-                                                  ?.playbackConnection
-                                                  ?.server ??
-                                              requestedBackend?.server,
-                                    ),
-                                    icon: const Icon(Icons.wifi_find),
-                                    label: Text(locals.connectionHelp),
+                                  RecordingConnectionHelpButton(
+                                    failure: recordingFailure,
+                                    fallback: currentlyPlaying
+                                            ?.playbackConnection?.server ??
+                                        requestedBackend?.server,
                                   ),
                                 ],
                               ),
@@ -713,16 +595,125 @@ class _TvPlayerControlsState extends State<TvPlayerControls> {
   }
 }
 
-class _TvTransportControls extends StatelessWidget {
-  const _TvTransportControls({
-    required this.focusNode,
-    required this.onFocusTitle,
-    required this.transport,
+Widget _openChaptersButton(
+        BuildContext context, TvPlayerControlsCubit controls) =>
+    _chapterButton(
+      AppLocalizations.of(context)!.videoChapters,
+      () => controls.showChapterList(
+        () => WatchChapterList.showCurrent(context, tv: true),
+      ),
+    );
+
+Widget _chapterButton(String label, VoidCallback? activate) {
+  return Semantics(
+    button: true,
+    enabled: activate != null,
+    onTap: activate,
+    child: IntrinsicWidth(
+      child: Opacity(
+        opacity: activate == null ? 0.5 : 1,
+        child: TvButton(
+          unfocusedColor: Colors.transparent,
+          onPressed: activate == null ? null : (_) => activate(),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Text(label),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+VideoChapter? _chapterAt(List<VideoChapter> chapters, Duration position) {
+  final index = VideoChapter.activeIndexAt(chapters, position);
+  return index < 0 ? null : chapters[index];
+}
+
+class _TvProgress extends StatelessWidget {
+  const _TvProgress({
+    super.key,
+    required this.visible,
+    required this.duration,
+    required this.chapters,
+    required this.showCurrent,
   });
 
-  final FocusScopeNode focusNode;
+  final bool visible;
+  final Duration duration;
+  final List<VideoChapter> chapters;
+  final bool showCurrent;
+
+  @override
+  Widget build(BuildContext context) {
+    const radius = BorderRadius.all(Radius.circular(5));
+    final current = context.select((PlayerCubit player) =>
+        showCurrent && chapters.isNotEmpty
+            ? _chapterAt(chapters, player.state.position)
+            : null);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (current case final chapter?)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              '${prettyDurationCustom(chapter.start)} · ${chapter.title}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context)
+                  .textTheme
+                  .titleMedium
+                  ?.copyWith(color: Colors.white),
+            ),
+          ),
+        Container(
+          height: 8,
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.5),
+            borderRadius: radius,
+          ),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Builder(
+                  builder: (context) => AnimatedFractionallySizedBox(
+                        alignment: Alignment.centerLeft,
+                        duration: AppMotion.duration(context),
+                        widthFactor: visible
+                            ? context
+                                .select((PlayerCubit player) => player.progress)
+                            : context.read<PlayerCubit>().progress,
+                        child: const DecoratedBox(
+                          decoration: BoxDecoration(
+                              color: Colors.white, borderRadius: radius),
+                        ),
+                      )),
+              if (chapters.isNotEmpty)
+                WatchChapterMarkers(
+                  chapters: chapters,
+                  duration: duration,
+                  textDirection: TextDirection.ltr,
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _TvTransportControls extends StatelessWidget {
+  const _TvTransportControls({
+    required this.onFocusTitle,
+    required this.isPlaying,
+    required this.showSkip,
+  });
+
   final VoidCallback? onFocusTitle;
-  final Widget transport;
+  final bool isPlaying;
+  final bool showSkip;
 
   @override
   Widget build(BuildContext context) {
@@ -741,29 +732,10 @@ class _TvTransportControls extends StatelessWidget {
     final controls = context.read<TvPlayerControlsCubit>();
 
     void skipChapter(bool forward) {
-      if (player.skipFullscreenChapter(forward: forward)) controls.showUi();
-    }
-
-    Widget chapterButton(String label, VoidCallback? activate) {
-      return Semantics(
-        button: true,
-        enabled: activate != null,
-        onTap: activate,
-        child: IntrinsicWidth(
-          child: Opacity(
-            opacity: activate == null ? 0.5 : 1,
-            child: TvButton(
-              unfocusedColor: Colors.transparent,
-              onPressed: activate == null ? null : (_) => activate(),
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                child: Text(label),
-              ),
-            ),
-          ),
-        ),
-      );
+      if (player.skipFullscreenChapter(forward: forward)) {
+        controls.clearSeekPreview();
+        controls.showUi();
+      }
     }
 
     Widget topRow(Widget child) => Focus(
@@ -779,50 +751,150 @@ class _TvTransportControls extends StatelessWidget {
           child: child,
         );
 
-    return FocusScope(
-      node: focusNode,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (hasChapterActions || canCycleVideoDisplay)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: topRow(Wrap(
-                spacing: 8,
-                children: [
-                  if (hasOfflineChapters)
-                    chapterButton(
-                      locals.videoChapters,
-                      () => controls.showChapterList(
-                        () => WatchChapterList.showOffline(context, tv: true),
-                      ),
-                    ),
-                  if (hasChapterActions) ...[
-                    chapterButton(
-                      locals.previousChapter,
-                      targets.previous ? () => skipChapter(false) : null,
-                    ),
-                    chapterButton(
-                      locals.nextChapter,
-                      targets.next ? () => skipChapter(true) : null,
-                    ),
-                  ],
-                  if (canCycleVideoDisplay)
-                    VideoDisplayModeCycleButton(
-                      key: const ValueKey('player-video-display-cycle'),
-                      settings: player.settings,
-                      tv: true,
-                      onInteract: controls.showUi,
-                    ),
+    Widget button(Widget child, ValueChanged<BuildContext> onPressed,
+        {bool? autofocus, bool trailingSpace = true, String? tooltip}) {
+      Widget control = TvButton(
+        autofocus: autofocus,
+        onPressed: onPressed,
+        unfocusedColor: Colors.transparent,
+        child: child,
+      );
+      if (tooltip != null) control = Tooltip(message: tooltip, child: control);
+      return trailingSpace
+          ? Padding(padding: const EdgeInsets.only(right: 16), child: control)
+          : control;
+    }
+
+    const inset = EdgeInsets.all(8);
+    final transport = Row(
+      children: [
+        button(
+          Padding(
+            padding: inset,
+            child: Icon(isPlaying ? Icons.pause : Icons.play_arrow, size: 50),
+          ),
+          (_) => player.togglePlaying(),
+          autofocus: true,
+        ),
+        Visibility(
+          visible: showSkip,
+          child: button(
+            const Padding(
+                padding: inset, child: Icon(Icons.skip_previous, size: 50)),
+            (_) => player.playPrevious(),
+          ),
+        ),
+        button(
+          const Padding(
+              padding: inset, child: Icon(Icons.fast_rewind, size: 50)),
+          (_) => controls.fastRewind(),
+        ),
+        button(
+          const Padding(
+              padding: inset, child: Icon(Icons.fast_forward, size: 50)),
+          (_) => controls.fastForward(),
+        ),
+        Visibility(
+          visible: showSkip,
+          child: button(
+            const Padding(
+                padding: inset, child: Icon(Icons.skip_next, size: 50)),
+            (_) => player.playNext(),
+            trailingSpace: false,
+          ),
+        ),
+        Expanded(child: Container()),
+        button(
+          const Padding(padding: inset, child: Icon(Icons.cast, size: 30)),
+          (context) => RemoteControlButton.show(context, player),
+          tooltip: locals.remoteControlTitle,
+        ),
+        button(
+          const Padding(
+              padding: inset, child: Icon(Icons.video_library, size: 30)),
+          (_) => controls.displayQueue(),
+        ),
+        button(
+          const Padding(padding: inset, child: Icon(Icons.settings, size: 30)),
+          (_) => controls.displaySettings(),
+        ),
+      ],
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (hasChapterActions || canCycleVideoDisplay)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: topRow(Wrap(
+              spacing: 8,
+              children: [
+                if (hasOfflineChapters) _openChaptersButton(context, controls),
+                if (hasChapterActions) ...[
+                  _chapterButton(
+                    locals.previousChapter,
+                    targets.previous ? () => skipChapter(false) : null,
+                  ),
+                  _chapterButton(
+                    locals.nextChapter,
+                    targets.next ? () => skipChapter(true) : null,
+                  ),
                 ],
-              )),
-            ),
-          if (hasChapterActions || canCycleVideoDisplay)
-            transport
-          else
-            topRow(transport),
-        ],
-      ),
+                if (canCycleVideoDisplay)
+                  VideoDisplayModeCycleButton(
+                    key: const ValueKey('player-video-display-cycle'),
+                    settings: player.settings,
+                    tv: true,
+                    onInteract: controls.showUi,
+                  ),
+              ],
+            )),
+          ),
+        if (hasChapterActions || canCycleVideoDisplay)
+          transport
+        else
+          topRow(transport),
+      ],
     );
   }
+}
+
+/// The TV queue is already loaded and may change while it has focus.
+class _TvQueueVideos extends StatelessWidget {
+  const _TvQueueVideos();
+
+  @override
+  Widget build(BuildContext context) =>
+      BlocSelector<PlayerCubit, PlayerState, List<Video>>(
+        selector: (state) => state.videos,
+        builder: (context, videos) {
+          final visible = filteredVideos(videos);
+          if (visible.isEmpty) return const SizedBox.shrink();
+          return SizedBox(
+            height: 250,
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              itemCount: visible.length,
+              findChildIndexCallback: (key) {
+                if (key is! ValueKey<String>) return null;
+                final index = visible
+                    .indexWhere((video) => playbackQueueId(video) == key.value);
+                return index < 0 ? null : index;
+              },
+              itemBuilder: (context, index) {
+                final video = visible[index];
+                return TvVideoItem(
+                  key: ValueKey(playbackQueueId(video)),
+                  video: video,
+                  autoFocus: index == 0,
+                  onSelect: (context, selected) => context
+                      .read<TvPlayerControlsCubit>()
+                      .playFromQueue(selected),
+                );
+              },
+            ),
+          );
+        },
+      );
 }

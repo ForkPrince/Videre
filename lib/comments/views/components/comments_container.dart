@@ -33,6 +33,7 @@ class CommentsPanelDismissal extends InheritedWidget {
 class CommentsContainer extends StatelessWidget {
   final Video video;
   final VideoComments? topPage;
+  final CommentsCubit? topPreview;
   final ValueChanged<VideoComments>? onTopPageLoaded;
   final bool watchStyle;
   final bool followPlayingSource;
@@ -41,6 +42,7 @@ class CommentsContainer extends StatelessWidget {
     super.key,
     required this.video,
     this.topPage,
+    this.topPreview,
     this.onTopPageLoaded,
     this.watchStyle = false,
     this.followPlayingSource = false,
@@ -77,23 +79,15 @@ class CommentsContainer extends StatelessWidget {
                 dismiss != null ? const AlwaysScrollableScrollPhysics() : null;
             final list = state.sortBy == 'timed'
                 ? TimedCommentsView(scrollPhysics: physics)
-                : SingleChildScrollView(
-                    key: ValueKey(state.sortBy),
-                    physics: physics,
-                    child: state.sortBy == 'top'
-                        ? const CommentsList()
-                        : CommentsView(
-                            video: sourceVideo,
-                            source: state.source,
-                            sortBy: state.sortBy,
-                          ),
-                  );
+                : CommentsList.scrollable(
+                    key: ValueKey(state.sortBy), physics: physics);
             return BlocProvider(
               key: ValueKey((state.source, currentKey)),
               create: (_) => CommentsCubit.forVideo(
                 sourceVideo,
                 source: state.source,
                 sortBy: 'top',
+                topPreview: sameSource ? topPreview : null,
                 initialPage: initialPage?.videoId == null ||
                         initialPage?.videoId == sourceVideo.videoId
                     ? initialPage
@@ -128,13 +122,23 @@ class CommentsContainer extends StatelessWidget {
                         listener: (_, next) {
                           if (sameSource) onTopPageLoaded?.call(next.comments);
                         },
-                        child: dismiss == null
-                            ? list
-                            : MinimizeOnSwipeDown.scrollablePanel(
-                                key: ValueKey(state.sortBy),
-                                onSwipeDown: dismiss,
-                                child: list,
-                              ),
+                        child: Builder(builder: (context) {
+                          final top = context.read<CommentsCubit>();
+                          final visible = state.sortBy == 'new'
+                              ? list
+                              : BlocProvider.value(value: top, child: list);
+                          return BlocProvider(
+                            create: (_) => CommentsCubit.forVideo(sourceVideo,
+                                source: state.source, sortBy: 'new'),
+                            child: dismiss == null
+                                ? visible
+                                : MinimizeOnSwipeDown.scrollablePanel(
+                                    key: ValueKey(state.sortBy),
+                                    onSwipeDown: dismiss,
+                                    child: visible,
+                                  ),
+                          );
+                        }),
                       ),
                     ),
                   ],

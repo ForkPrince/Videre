@@ -9,10 +9,33 @@ import 'package:path_provider/path_provider.dart';
 import 'package:river_player/river_player.dart';
 import 'package:river_player/src/configuration/better_player_controller_event.dart';
 import 'package:river_player/src/core/better_player_utils.dart';
-import 'package:river_player/src/dash/better_player_dash_utils.dart';
 import 'package:river_player/src/subtitles/better_player_subtitle.dart';
-import 'package:river_player/src/subtitles/better_player_subtitles_factory.dart';
 import 'package:river_player/src/video_player/video_player.dart';
+
+enum _PendingPlay { ready, visible }
+
+class _AndroidPlayerPreparation {
+  final BetterPlayerBufferingConfiguration buffering;
+  final Future<int?> texture;
+
+  _AndroidPlayerPreparation(this.buffering) : texture = _create(buffering);
+
+  static Future<int?> _create(
+      BetterPlayerBufferingConfiguration buffering) async {
+    try {
+      return await initializedVideoPlayerPlatform.create(
+          bufferingConfiguration: buffering);
+    } catch (_) {
+      // Preparation is optional. Let normal source setup try once on demand.
+      return null;
+    }
+  }
+
+  Future<void> dispose() async {
+    final id = await texture;
+    if (id != null) await initializedVideoPlayerPlatform.dispose(id);
+  }
+}
 
 ///Class used to control overall Better Player behavior. Main class to change
 ///state of Better Player.
@@ -36,6 +59,7 @@ class BetterPlayerController {
 
   ///List of files to delete once player disposes.
   final List<File> _tempFiles = [];
+  static int _nextTempFileId = 0;
 
   ///Stream controller which emits stream when control visibility changes.
   final StreamController<bool> _controlsVisibilityStreamController =
@@ -44,6 +68,8 @@ class BetterPlayerController {
   ///Instance of video player controller which is adapter used to communicate
   ///between flutter high level code and lower level native code.
   VideoPlayerController? videoPlayerController;
+  _AndroidPlayerPreparation? _preparation;
+  VideoPlayerController? _pausedSourceController;
 
   ///Controls configuration
   late BetterPlayerControlsConfiguration _betterPlayerControlsConfiguration;
@@ -84,12 +110,19 @@ class BetterPlayerController {
   BetterPlayerSubtitlesSource? _betterPlayerSubtitlesSource;
   int _subtitleLoadGeneration = 0;
   int _sourceGeneration = 0;
+  // Retrying replaces the decoder load but keeps the source's track discovery.
+  int _loadGeneration = 0;
+  int _playPauseRevision = 0;
   int _seekRevision = 0;
-  int? _initialDashHeight;
 
   ///Currently used subtitles source.
   BetterPlayerSubtitlesSource? get betterPlayerSubtitlesSource =>
       _betterPlayerSubtitlesSource;
+
+  final _hasActiveSubtitleTrack = ValueNotifier(false);
+
+  ///Changes when a subtitle track is enabled or disabled, independent of cues.
+  ValueListenable<bool> get hasActiveSubtitleTrack => _hasActiveSubtitleTrack;
 
   final _subtitleFontSize = ValueNotifier<double?>(null);
 
@@ -102,6 +135,17 @@ class BetterPlayerController {
     }
   }
 
+  final _subtitleControlInsets = ValueNotifier<EdgeInsets?>(null);
+
+  ///The safe edges and occupied bottom area of a custom controls overlay.
+  ValueListenable<EdgeInsets?> get subtitleControlInsets =>
+      _subtitleControlInsets;
+
+  ///Lets custom controls keep captions out of the area they actually occupy.
+  void setSubtitleControlInsets(EdgeInsets? insets) {
+    if (!_disposed) _subtitleControlInsets.value = insets;
+  }
+
   final _subtitleOffset = ValueNotifier<Duration>(Duration.zero);
 
   ValueListenable<Duration> get subtitleOffset => _subtitleOffset;
@@ -110,6 +154,9 @@ class BetterPlayerController {
   void setSubtitleOffset(Duration offset) {
     if (!_disposed) {
       _subtitleOffset.value = offset;
+      if (_betterPlayerSubtitlesSource?.asmsIsSegmented == true) {
+        unawaited(_loadAsmsSubtitlesSegments());
+      }
     }
   }
 
@@ -144,8 +191,7 @@ class BetterPlayerController {
   ///Has player been disposed.
   bool _disposed = false;
 
-  ///Was player playing before automatic pause.
-  bool? _wasPlayingBeforePause;
+  _PendingPlay? _pendingPlay;
 
   ///Currently used translations
   BetterPlayerTranslations translations = BetterPlayerTranslations();
@@ -211,13 +257,15 @@ class BetterPlayerController {
 
   ///Selected ASMS audio track
   BetterPlayerAsmsAudioTrack? _betterPlayerAsmsAudioTrack;
+  BetterPlayerAsmsAudioTrack? _pendingAudioTrack;
+  Completer<bool>? _audioSelection;
+  int _audioReadRevision = 0;
 
   ///Selected ASMS audio track
   BetterPlayerAsmsAudioTrack? get betterPlayerAsmsAudioTrack =>
       _betterPlayerAsmsAudioTrack;
 
-  ///Selected videoPlayerValue when error occurred.
-  VideoPlayerValue? _videoPlayerValueOnError;
+  Duration? _retryPosition;
 
   ///Flag which holds information about player visibility
   bool _isPlayerVisible = true;
@@ -233,8 +281,7 @@ class BetterPlayerController {
   ///Flag which determines whether are ASMS segments loading
   bool _asmsSegmentsLoading = false;
 
-  ///List of loaded ASMS segments
-  final List<String> _asmsSegmentsLoaded = [];
+  final _asmsSegmentsLoaded = <String>{};
 
   ///Currently displayed [BetterPlayerSubtitle].
   BetterPlayerSubtitle? renderedSubtitle;
@@ -260,6 +307,143 @@ class BetterPlayerController {
     return betterPLayerControllerProvider.controller;
   }
 
+  /// Reserve an empty Android player while the caller resolves a VOD source.
+  /// No media or controller is attached until [setupDataSource]. Call the
+  /// returned callback in a finally block to release an unused reservation.
+  VoidCallback? prepareAndroidPlayer(BetterPlayerDataSource source) {
+    if (_disposed ||
+        videoPlayerController != null ||
+        _pausedSourceController != null ||
+        _preparation != null ||
+        !_isAndroidNetworkVod(source)) {
+      return null;
+    }
+    final pending = _AndroidPlayerPreparation(source.bufferingConfiguration);
+    _preparation = pending;
+    return () {
+      if (!identical(_preparation, pending)) return;
+      _preparation = null;
+      unawaited(pending.dispose());
+    };
+  }
+
+  /// Prepares an admitted Android VOD off-screen. The native call completes
+  /// only after Media3 is ready and has rendered a first frame while paused.
+  Future<bool> preparePausedSource(
+    BetterPlayerDataSource source, {
+    required String grant,
+    Duration initialPosition = Duration.zero,
+    int? initialDashHeight,
+    void Function(String stage, String reason)? onStage,
+  }) async {
+    if (_disposed ||
+        videoPlayerController != null ||
+        _pausedSourceController != null ||
+        _preparation != null ||
+        !_eligiblePausedSource(source, grant)) {
+      onStage?.call('riverPrepare', 'ineligible');
+      return false;
+    }
+    final controller = VideoPlayerController(
+        bufferingConfiguration: source.bufferingConfiguration);
+    _pausedSourceController = controller;
+    onStage?.call('riverPrepare', 'allocating');
+    try {
+      await _setNetworkSource(controller, source,
+          onSourceDispatched: () => onStage?.call('riverPrepare', 'sourceSent'),
+          pausedPlaybackToken: grant,
+          initialPosition: initialPosition,
+          initialDashHeight: initialDashHeight);
+      final ready = identical(_pausedSourceController, controller) &&
+          controller.value.initialized &&
+          !controller.value.hasError;
+      onStage?.call('riverPrepare', ready ? 'initialized' : 'retired');
+      return ready;
+    } catch (_) {
+      onStage?.call('riverPrepare', 'bridgeFailed');
+      if (identical(_pausedSourceController, controller)) {
+        _discardPausedSource();
+      }
+      return false;
+    }
+  }
+
+  /// Transfers an off-screen source to Watch. Native compares the selected
+  /// source to the prepared one before lifting the paused preload limits.
+  /// A successful transfer owns any subsequent playback failure, which can
+  /// be read from [currentSourceInitializationEvent] by the selected player.
+  Future<bool> adoptPausedSource(
+    BetterPlayerDataSource source, {
+    required String grant,
+    Duration initialPosition = Duration.zero,
+    int? initialDashHeight,
+    bool fastDashStartupFallback = false,
+    bool Function()? canAdopt,
+    void Function(String stage, String reason)? onStage,
+  }) async {
+    final controller = _pausedSourceController;
+    if (_disposed ||
+        controller == null ||
+        !controller.value.initialized ||
+        controller.value.hasError ||
+        !_eligiblePausedSource(source, grant) ||
+        controller.bufferingConfiguration != source.bufferingConfiguration ||
+        canAdopt?.call() == false) {
+      onStage?.call('riverAdopt', 'ineligible');
+      return false;
+    }
+    onStage?.call('riverAdopt', 'dispatched');
+    try {
+      await _setNetworkSource(controller, source,
+          initialPosition: initialPosition,
+          initialDashHeight: initialDashHeight,
+          pausedPlaybackToken: grant,
+          adoptPaused: true);
+    } catch (_) {
+      onStage?.call('riverAdopt', 'bridgeDeclined');
+      return false;
+    }
+    if (_disposed ||
+        !identical(_pausedSourceController, controller) ||
+        canAdopt?.call() == false) {
+      onStage?.call('riverAdopt', 'retired');
+      return false;
+    }
+    _pausedSourceController = null;
+    videoPlayerController = controller;
+    controller.addListener(_onVideoPlayerChanged);
+    await _setupActiveDataSource(source,
+        initialPosition: initialPosition,
+        initialDashHeight: initialDashHeight,
+        fastDashStartupFallback: fastDashStartupFallback,
+        adoptedPausedSource: true);
+    if (_disposed ||
+        !identical(videoPlayerController, controller) ||
+        canAdopt?.call() == false) {
+      onStage?.call('riverAdopt', 'retired');
+      return false;
+    }
+    // Even when playback has failed, native already accepted this source.
+    // Preserve its failure classification for the selected player's recovery.
+    onStage?.call('riverAdopt',
+        controller.value.hasError ? 'adoptedWithError' : 'adopted');
+    return true;
+  }
+
+  bool _eligiblePausedSource(BetterPlayerDataSource source, String grant) =>
+      grant.isNotEmpty &&
+      _isAndroidNetworkVod(source) &&
+      source.drmConfiguration == null &&
+      (source.videoFormat == BetterPlayerVideoFormat.other ||
+          (source.videoFormat == BetterPlayerVideoFormat.dash &&
+              source.inlineDashManifest != null));
+
+  void _discardPausedSource() {
+    final controller = _pausedSourceController;
+    _pausedSourceController = null;
+    unawaited(controller?.dispose());
+  }
+
   ///Sets up a new data source. An explicit [initialPosition], including zero,
   ///overrides the configured start position for this load. On Android, network
   ///VOD sources can prepare directly at that position.
@@ -270,14 +454,55 @@ class BetterPlayerController {
   Future<void> setupDataSource(BetterPlayerDataSource betterPlayerDataSource,
       {Duration? initialPosition,
       int? initialDashHeight,
-      bool fastDashStartupFallback = false}) async {
-    final sourceGeneration = ++_sourceGeneration;
-    final dashHeight = _isAndroidNetworkVod(betterPlayerDataSource) &&
-            betterPlayerDataSource.videoFormat == BetterPlayerVideoFormat.dash
-        ? initialDashHeight
+      bool fastDashStartupFallback = false,
+      bool Function()? canStartPlayback,
+      BetterPlayerAsmsAudioTrack? Function(List<BetterPlayerAsmsAudioTrack>)?
+          initialAudioTrackSelector}) {
+    _discardPausedSource();
+    return _setupActiveDataSource(betterPlayerDataSource,
+        initialPosition: initialPosition,
+        initialDashHeight: initialDashHeight,
+        fastDashStartupFallback: fastDashStartupFallback,
+        canStartPlayback: canStartPlayback,
+        initialAudioTrackSelector: initialAudioTrackSelector);
+  }
+
+  int _beginSourceSetup() {
+    ++_playPauseRevision;
+    _pendingPlay = betterPlayerConfiguration.autoPlay || _retryPosition != null
+        ? _PendingPlay.ready
         : null;
+    _hasCurrentDataSourceStarted = false;
+    _hasCurrentDataSourceInitialized = false;
+    // A queued completion from the previous load can outlive a source switch.
+    unawaited(_videoEventStreamSubscription?.cancel());
+    _videoEventStreamSubscription = null;
+    return ++_loadGeneration;
+  }
+
+  void _listenForVideoEvents() {
+    _videoEventStreamSubscription ??= videoPlayerController
+        ?.videoEventStreamController.stream
+        .listen(_handleVideoEvent);
+  }
+
+  Future<void> _setupActiveDataSource(
+      BetterPlayerDataSource betterPlayerDataSource,
+      {Duration? initialPosition,
+      int? initialDashHeight,
+      bool fastDashStartupFallback = false,
+      bool Function()? canStartPlayback,
+      bool adoptedPausedSource = false,
+      BetterPlayerAsmsAudioTrack? Function(List<BetterPlayerAsmsAudioTrack>)?
+          initialAudioTrackSelector}) async {
+    final sourceGeneration = ++_sourceGeneration;
+    _retryPosition = null;
+    final load = _beginSourceSetup();
+    final dashHeight =
+        _isAndroidDashVod(betterPlayerDataSource) ? initialDashHeight : null;
     ++_subtitleLoadGeneration;
     _betterPlayerSubtitlesSource = null;
+    _hasActiveSubtitleTrack.value = false;
     subtitlesLines.clear();
     _asmsSegmentsLoaded.clear();
     _asmsSegmentsLoading = false;
@@ -286,22 +511,27 @@ class BetterPlayerController {
           _dataSourceParameter: betterPlayerDataSource,
         }));
     _postControllerEvent(BetterPlayerControllerEvent.setupDataSource);
-    _hasCurrentDataSourceStarted = false;
-    _hasCurrentDataSourceInitialized = false;
     _betterPlayerDataSource = betterPlayerDataSource;
-    _initialDashHeight = dashHeight;
     _betterPlayerSubtitlesSourceList.clear();
 
     ///Build videoPlayerController if null
     if (videoPlayerController == null) {
+      final pending = _preparation;
+      _preparation = null;
+      final buffering = betterPlayerDataSource.bufferingConfiguration;
+      final reuse = pending != null &&
+          pending.buffering == buffering &&
+          _isAndroidNetworkVod(betterPlayerDataSource);
+      if (!reuse) unawaited(pending?.dispose());
       videoPlayerController = VideoPlayerController(
-          bufferingConfiguration:
-              betterPlayerDataSource.bufferingConfiguration);
+          bufferingConfiguration: buffering,
+          preparedTexture: reuse ? pending.texture : null);
       videoPlayerController?.addListener(_onVideoPlayerChanged);
     }
 
     ///Clear asms tracks
     betterPlayerAsmsTracks.clear();
+    _betterPlayerAsmsTrack = null;
     if (dashHeight != null) {
       _betterPlayerAsmsTrack = dashHeight == 0
           ? BetterPlayerAsmsTrack.defaultTrack()
@@ -310,6 +540,8 @@ class BetterPlayerController {
     }
     _betterPlayerAsmsAudioTracks = null;
     _betterPlayerAsmsAudioTrack = null;
+    _pendingAudioTrack = null;
+    _completeAudioSelection(false);
 
     ///Setup subtitles
     final List<BetterPlayerSubtitlesSource>? betterPlayerSubtitlesSourceList =
@@ -325,31 +557,70 @@ class BetterPlayerController {
     final waitForEmbeddedSubtitles = isAdaptive &&
         betterPlayerDataSource.useAsmsSubtitles == true &&
         betterPlayerDataSource.mediaCompanions == null;
-    if (isAdaptive) {
+    // An indexed MPD is already complete for Media3. Its Dart parser runs
+    // synchronously before its first await. Let native buffering begin first
+    // when only the quality menu (no audio or caption selection) needs it.
+    final deferTrackMenu = isAdaptive &&
+        _isAndroidNetworkVod(betterPlayerDataSource) &&
+        betterPlayerDataSource.inlineDashManifest != null &&
+        betterPlayerDataSource.useAsmsAudioTracks == false &&
+        betterPlayerDataSource.useAsmsSubtitles == false;
+    Future<void>? audioTrackDiscovery;
+    if (isAdaptive && !deferTrackMenu) {
       final generation = _subtitleLoadGeneration;
-      unawaited(_setupAsmsDataSource(betterPlayerDataSource).then<void>((_) {
+      final discovery = _setupAsmsDataSource(betterPlayerDataSource,
+              initialAudioTrackSelector: initialAudioTrackSelector)
+          .then<void>((_) {
         if (waitForEmbeddedSubtitles &&
-            !_disposed &&
-            identical(_betterPlayerDataSource, betterPlayerDataSource)) {
+            _isCurrentSource(betterPlayerDataSource, sourceGeneration)) {
           // Keep a track chosen while the manifest was loading.
           _setupSubtitles(selectDefault: generation == _subtitleLoadGeneration);
         }
-      }));
+      });
+      if (initialAudioTrackSelector != null &&
+          betterPlayerDataSource.useAsmsAudioTracks == true) {
+        // Explicit audio restoration is the only reason to briefly hold
+        // playback for discovery. Native setup continues concurrently.
+        audioTrackDiscovery = discovery.catchError((Object _) {});
+      } else {
+        unawaited(discovery);
+      }
     }
     if (!waitForEmbeddedSubtitles) {
       _setupSubtitles();
     }
 
     ///Process data source
-    await _setupDataSource(betterPlayerDataSource,
-        initialPosition: initialPosition,
-        initialDashHeight: dashHeight,
-        fastDashStartupFallback: fastDashStartupFallback);
-    // Android already selected the starting track. A default sent here would
-    // discard the cap and any track chosen while the source was preparing.
-    if (dashHeight == null &&
-        !_disposed &&
-        sourceGeneration == _sourceGeneration) {
+    void loadTrackMenu() {
+      if (_isCurrentSource(betterPlayerDataSource, sourceGeneration)) {
+        unawaited(_setupAsmsDataSource(betterPlayerDataSource));
+      }
+    }
+
+    if (adoptedPausedSource) {
+      _listenForVideoEvents();
+      if (deferTrackMenu) loadTrackMenu();
+      _onVideoPlayerChanged();
+      if (videoPlayerController?.value.hasError == true) return;
+      await _initializeVideo();
+      if (videoPlayerController?.value.hasError == true) return;
+    } else {
+      await _setupDataSource(betterPlayerDataSource,
+          onSourceDispatched: deferTrackMenu ? loadTrackMenu : null,
+          initialPosition: initialPosition,
+          initialDashHeight: dashHeight,
+          fastDashStartupFallback: fastDashStartupFallback,
+          canStartPlayback: canStartPlayback);
+    }
+    if (audioTrackDiscovery != null) {
+      // A missing or slow track menu cannot prevent video playback. If its
+      // admitted discovery completes later it still applies the same choice.
+      await audioTrackDiscovery.timeout(const Duration(seconds: 2),
+          onTimeout: () {});
+    }
+    if (!_disposed &&
+        load == _loadGeneration &&
+        _betterPlayerAsmsTrack == null) {
       setTrack(BetterPlayerAsmsTrack.defaultTrack());
     }
   }
@@ -369,17 +640,24 @@ class BetterPlayerController {
         sourceInitialize: true);
   }
 
-  ///Check if given [betterPlayerDataSource] is HLS / DASH-type data source.
-  bool _isDataSourceAsms(BetterPlayerDataSource betterPlayerDataSource) =>
-      (BetterPlayerAsmsUtils.isDataSourceHls(betterPlayerDataSource.url) ||
-          betterPlayerDataSource.videoFormat == BetterPlayerVideoFormat.hls) ||
-      (BetterPlayerAsmsUtils.isDataSourceDash(betterPlayerDataSource.url) ||
-          betterPlayerDataSource.videoFormat == BetterPlayerVideoFormat.dash);
+  bool _isCurrentSource(BetterPlayerDataSource source, int generation) =>
+      !_disposed &&
+      generation == _sourceGeneration &&
+      identical(_betterPlayerDataSource, source);
+
+  bool _isDataSourceAsms(BetterPlayerDataSource source) =>
+      switch (source.videoFormat) {
+        null => BetterPlayerAsmsUtils.isDataSourceAsms(source.url),
+        BetterPlayerVideoFormat.hls || BetterPlayerVideoFormat.dash => true,
+        _ => false,
+      };
 
   ///Configure HLS / DASH data source based on provided data source and configuration.
   ///This method configures tracks, subtitles and audio tracks from given
   ///master playlist.
-  Future _setupAsmsDataSource(BetterPlayerDataSource source) async {
+  Future<void> _setupAsmsDataSource(BetterPlayerDataSource source,
+      {BetterPlayerAsmsAudioTrack? Function(List<BetterPlayerAsmsAudioTrack>)?
+          initialAudioTrackSelector}) async {
     final sourceGeneration = _sourceGeneration;
     final manifest = source.inlineDashManifest;
     final companionPolicy = source.mediaCompanions;
@@ -398,18 +676,17 @@ class BetterPlayerController {
             ? await BetterPlayerAsmsUtils.getDataFromUrl(
                 source.url, _getHeaders())
             : await source.trackManifestLoader?.call(source.url));
-    if (data != null) {
-      final response = manifest != null
-          ? await BetterPlayerDashUtils.parse(data, source.url)
-          : await BetterPlayerAsmsUtils.parse(data, source.url,
-              loadSubtitles:
-                  source.useAsmsSubtitles == true && companionPolicy == null);
-      if (_disposed ||
-          sourceGeneration != _sourceGeneration ||
-          !identical(_betterPlayerDataSource, source)) return;
+    if (data != null &&
+        _isCurrentSource(source, sourceGeneration) &&
+        data.trimLeft().isNotEmpty) {
+      final response = await BetterPlayerAsmsUtils.parse(data, source.url,
+          format: source.videoFormat,
+          loadSubtitles:
+              source.useAsmsSubtitles == true && companionPolicy == null);
+      if (!_isCurrentSource(source, sourceGeneration)) return;
 
       /// Load tracks
-      if (_betterPlayerDataSource?.useAsmsTracks == true) {
+      if (source.useAsmsTracks == true) {
         _betterPlayerAsmsTracks = response.tracks ?? [];
       }
 
@@ -433,12 +710,19 @@ class BetterPlayerController {
       }
 
       ///Load audio tracks
-      if (betterPlayerDataSource?.useAsmsAudioTracks == true &&
-          _isDataSourceAsms(betterPlayerDataSource!)) {
+      if (source.useAsmsAudioTracks == true) {
         _betterPlayerAsmsAudioTracks = response.audios ?? [];
         if (_betterPlayerAsmsAudioTracks?.isNotEmpty == true &&
-            _betterPlayerAsmsAudioTrack == null) {
-          setAudioTrack(_betterPlayerAsmsAudioTracks!.first);
+            _betterPlayerAsmsAudioTrack == null &&
+            _pendingAudioTrack == null) {
+          final tracks = _betterPlayerAsmsAudioTracks!;
+          final selected = initialAudioTrackSelector?.call(tracks) ??
+              _defaultAudioTrack(tracks);
+          if (selected != null) {
+            unawaited(setAudioTrack(selected));
+          } else if (_hasCurrentDataSourceInitialized) {
+            unawaited(_readSelectedAudioTrack());
+          }
         }
       }
     }
@@ -478,63 +762,73 @@ class BetterPlayerController {
     _asmsSegmentsLoaded.clear();
     _asmsSegmentsLoading = false;
 
+    _hasActiveSubtitleTrack.value =
+        subtitlesSource.type != BetterPlayerSubtitlesSourceType.none;
     _postEvent(BetterPlayerEvent(BetterPlayerEventType.changedSubtitles));
     if (!sourceInitialize) {
       _postControllerEvent(BetterPlayerControllerEvent.changeSubtitles);
     }
+    if (subtitlesSource.asmsIsSegmented == true) {
+      unawaited(_loadAsmsSubtitlesSegments());
+    }
   }
 
-  ///Load ASMS subtitles segments for given [position].
-  ///Segments are being loaded within range (current video position;endPosition)
-  ///where endPosition is based on time segment detected in HLS playlist. If
-  ///time segment is not present then 5000 ms will be used. Also time segment
-  ///is multiplied by 5 to increase window of duration.
-  ///Segments are also cached, so same segment won't load twice. Only one
-  ///pack of segments can be load at given time.
-  Future _loadAsmsSubtitlesSegments(Duration position) async {
-    if (_asmsSegmentsLoading) return;
+  Future<void> _loadAsmsSubtitlesSegments() async {
+    final source = _betterPlayerSubtitlesSource;
+    if (_asmsSegmentsLoading || source == null) return;
     final generation = _subtitleLoadGeneration;
+    bool current() =>
+        !_disposed &&
+        generation == _subtitleLoadGeneration &&
+        identical(source, _betterPlayerSubtitlesSource);
+    final target = source.asmsSegmentsTime ?? 0;
+    final ahead = Duration(milliseconds: 5 * (target > 0 ? target : 5000));
+    HttpClient? client;
+    Set<String>? failed;
+    _asmsSegmentsLoading = true;
     try {
-      _asmsSegmentsLoading = true;
-      final BetterPlayerSubtitlesSource? source = _betterPlayerSubtitlesSource;
-      final Duration loadDurationEnd = Duration(
-          milliseconds: position.inMilliseconds +
-              5 * (_betterPlayerSubtitlesSource?.asmsSegmentsTime ?? 5000));
-
-      final segmentsToLoad = _betterPlayerSubtitlesSource?.asmsSegments
-          ?.where((segment) {
-            return segment.startTime > position &&
-                segment.endTime < loadDurationEnd &&
-                !_asmsSegmentsLoaded.contains(segment.realUrl);
-          })
-          .map((segment) => segment.realUrl)
-          .toList();
-
-      if (segmentsToLoad != null && segmentsToLoad.isNotEmpty) {
-        final subtitlesParsed =
-            await BetterPlayerSubtitlesFactory.parseSubtitles(
-                BetterPlayerSubtitlesSource(
-          type: _betterPlayerSubtitlesSource!.type,
-          headers: _betterPlayerSubtitlesSource!.headers,
-          urls: segmentsToLoad,
-        ));
-
-        ///Additional check if current source of subtitles is same as source
-        ///used to start loading subtitles. It can be different when user
-        ///changes subtitles and there was already pending load.
-        if (!_disposed &&
-            generation == _subtitleLoadGeneration &&
-            source == _betterPlayerSubtitlesSource) {
-          subtitlesLines.addAll(subtitlesParsed);
-          _asmsSegmentsLoaded.addAll(segmentsToLoad);
+      // Reread the playhead after each load. A paused seek can occur during
+      // lookahead with no subsequent player notification to start a new batch.
+      while (current()) {
+        final playhead = videoPlayerController?.value.position;
+        if (playhead == null) return;
+        final adjusted = playhead - _subtitleOffset.value;
+        final position = adjusted.isNegative ? Duration.zero : adjusted;
+        final end = position + ahead;
+        final next = source.asmsSegments?.firstWhereOrNull((part) =>
+            part.endTime > position &&
+            part.startTime < end &&
+            !_asmsSegmentsLoaded.contains(part.realUrl) &&
+            failed?.contains(part.realUrl) != true);
+        if (next == null) return;
+        final List<BetterPlayerSubtitle> cues;
+        try {
+          cues = await BetterPlayerSubtitlesFactory.parseSubtitles(
+              BetterPlayerSubtitlesSource(
+                type: source.type,
+                headers: source.headers,
+                urls: [next.realUrl],
+              ),
+              client: client ??= HttpClient());
+        } catch (error) {
+          // Do not retry a broken URL in this batch or discard earlier cues.
+          client?.close(force: true);
+          client = null;
+          (failed ??= {}).add(next.realUrl);
+          BetterPlayerUtils.log(
+              'Subtitle segment failed: ${error.runtimeType}');
+          continue;
+        }
+        if (!current()) return;
+        _asmsSegmentsLoaded.add(next.realUrl);
+        if (cues.isNotEmpty) {
+          subtitlesLines.addAll(cues);
+          _postControllerEvent(BetterPlayerControllerEvent.changeSubtitles);
         }
       }
-    } catch (exception) {
-      BetterPlayerUtils.log("Load ASMS subtitle segments failed: $exception");
     } finally {
-      if (generation == _subtitleLoadGeneration) {
-        _asmsSegmentsLoading = false;
-      }
+      client?.close(force: true);
+      if (current()) _asmsSegmentsLoading = false;
     }
   }
 
@@ -563,115 +857,130 @@ class BetterPlayerController {
       source.type == BetterPlayerDataSourceType.network &&
       source.liveStream != true;
 
+  bool _isAndroidDashVod(BetterPlayerDataSource source) =>
+      source.videoFormat == BetterPlayerVideoFormat.dash &&
+      _isAndroidNetworkVod(source);
+
+  Future<void> _setNetworkSource(
+    VideoPlayerController controller,
+    BetterPlayerDataSource source, {
+    VoidCallback? onSourceDispatched,
+    bool Function()? canStartPlayback,
+    Duration? initialPosition,
+    int? initialDashHeight,
+    bool retryDashTrack = false,
+    bool fastDashStartupFallback = false,
+    String? pausedPlaybackToken,
+    bool adoptPaused = false,
+  }) {
+    final notification = source.notificationConfiguration;
+    final cache = source.cacheConfiguration;
+    final drm = source.drmConfiguration;
+    return controller.setNetworkDataSource(
+      source.url,
+      onSourceDispatched: onSourceDispatched,
+      canStartPlayback: canStartPlayback,
+      headers: _getHeaders(source),
+      useCache: cache?.useCache ?? false,
+      maxCacheSize: cache?.maxCacheSize ?? 0,
+      maxCacheFileSize: cache?.maxCacheFileSize ?? 0,
+      cacheKey: cache?.key,
+      playbackCache: source.playbackCache,
+      mediaCompanions: source.mediaCompanions,
+      showNotification: notification?.showNotification,
+      title: notification?.title,
+      author: notification?.author,
+      imageUrl: notification?.imageUrl,
+      notificationChannelName: notification?.notificationChannelName,
+      overriddenDuration: source.overriddenDuration,
+      formatHint: _getVideoFormat(source.videoFormat),
+      inlineDashManifest: source.inlineDashManifest,
+      liveStream: source.liveStream == true,
+      initialPosition: initialPosition,
+      initialDashHeight: initialDashHeight,
+      retryDashTrack: retryDashTrack,
+      fastDashStartupFallback: fastDashStartupFallback,
+      pausedPlaybackToken: pausedPlaybackToken,
+      adoptPaused: adoptPaused,
+      licenseUrl: drm?.licenseUrl,
+      certificateUrl: drm?.certificateUrl,
+      drmHeaders: drm?.headers,
+      activityName: notification?.activityName,
+      clearKey: drm?.clearKey,
+      videoExtension: source.videoExtension,
+    );
+  }
+
   ///Internal method which invokes videoPlayerController source setup.
   Future<void> _setupDataSource(BetterPlayerDataSource betterPlayerDataSource,
-      {Duration? initialPosition,
+      {VoidCallback? onSourceDispatched,
+      Duration? initialPosition,
       int? initialDashHeight,
       bool retryDashTrack = false,
-      bool fastDashStartupFallback = false}) async {
-    final sourceGeneration = _sourceGeneration;
+      bool fastDashStartupFallback = false,
+      bool Function()? canStartPlayback}) async {
+    final load = _loadGeneration;
     final androidNetworkVod = _isAndroidNetworkVod(betterPlayerDataSource);
     final nativeInitialPosition = androidNetworkVod ? initialPosition : null;
     switch (betterPlayerDataSource.type) {
       case BetterPlayerDataSourceType.podcast:
+        _listenForVideoEvents();
         await videoPlayerController
             ?.setPodcastDataSource(betterPlayerDataSource.url);
         break;
       case BetterPlayerDataSourceType.network:
-        await videoPlayerController?.setNetworkDataSource(
-          betterPlayerDataSource.url,
-          headers: _getHeaders(),
-          useCache:
-              _betterPlayerDataSource!.cacheConfiguration?.useCache ?? false,
-          maxCacheSize:
-              _betterPlayerDataSource!.cacheConfiguration?.maxCacheSize ?? 0,
-          maxCacheFileSize:
-              _betterPlayerDataSource!.cacheConfiguration?.maxCacheFileSize ??
-                  0,
-          cacheKey: _betterPlayerDataSource?.cacheConfiguration?.key,
-          playbackCache: betterPlayerDataSource.playbackCache,
-          mediaCompanions: betterPlayerDataSource.mediaCompanions,
-          showNotification: _betterPlayerDataSource
-              ?.notificationConfiguration?.showNotification,
-          title: _betterPlayerDataSource?.notificationConfiguration?.title,
-          author: _betterPlayerDataSource?.notificationConfiguration?.author,
-          imageUrl:
-              _betterPlayerDataSource?.notificationConfiguration?.imageUrl,
-          notificationChannelName: _betterPlayerDataSource
-              ?.notificationConfiguration?.notificationChannelName,
-          overriddenDuration: _betterPlayerDataSource!.overriddenDuration,
-          formatHint: _getVideoFormat(_betterPlayerDataSource!.videoFormat),
-          inlineDashManifest: betterPlayerDataSource.inlineDashManifest,
-          liveStream: betterPlayerDataSource.liveStream == true,
-          initialPosition: nativeInitialPosition,
-          initialDashHeight: androidNetworkVod ? initialDashHeight : null,
-          retryDashTrack: retryDashTrack,
-          fastDashStartupFallback: androidNetworkVod && fastDashStartupFallback,
-          licenseUrl: _betterPlayerDataSource?.drmConfiguration?.licenseUrl,
-          certificateUrl:
-              _betterPlayerDataSource?.drmConfiguration?.certificateUrl,
-          drmHeaders: _betterPlayerDataSource?.drmConfiguration?.headers,
-          activityName:
-              _betterPlayerDataSource?.notificationConfiguration?.activityName,
-          clearKey: _betterPlayerDataSource?.drmConfiguration?.clearKey,
-          videoExtension: _betterPlayerDataSource!.videoExtension,
-        );
-
+        final controller = videoPlayerController;
+        if (controller != null) {
+          _listenForVideoEvents();
+          await _setNetworkSource(controller, betterPlayerDataSource,
+              onSourceDispatched: onSourceDispatched,
+              canStartPlayback: canStartPlayback,
+              initialPosition: nativeInitialPosition,
+              initialDashHeight: androidNetworkVod ? initialDashHeight : null,
+              retryDashTrack: retryDashTrack,
+              fastDashStartupFallback:
+                  androidNetworkVod && fastDashStartupFallback);
+        }
         break;
       case BetterPlayerDataSourceType.file:
-        final file = File(betterPlayerDataSource.url);
-        if (!file.existsSync()) {
-          BetterPlayerUtils.log(
-              "File ${file.path} doesn't exists. This may be because "
-              "you're acessing file from native path and Flutter doesn't "
-              "recognize this path.");
-        }
-
-        await videoPlayerController?.setFileDataSource(
-            File(betterPlayerDataSource.url),
-            showNotification: _betterPlayerDataSource
-                ?.notificationConfiguration?.showNotification,
-            title: _betterPlayerDataSource?.notificationConfiguration?.title,
-            author: _betterPlayerDataSource?.notificationConfiguration?.author,
-            imageUrl:
-                _betterPlayerDataSource?.notificationConfiguration?.imageUrl,
-            notificationChannelName: _betterPlayerDataSource
-                ?.notificationConfiguration?.notificationChannelName,
-            overriddenDuration: _betterPlayerDataSource!.overriddenDuration,
-            activityName: _betterPlayerDataSource
-                ?.notificationConfiguration?.activityName,
-            clearKey: _betterPlayerDataSource?.drmConfiguration?.clearKey);
-        break;
       case BetterPlayerDataSourceType.memory:
-        final file = await _createFile(_betterPlayerDataSource!.bytes!,
-            extension: _betterPlayerDataSource!.videoExtension);
-
-        if (file.existsSync()) {
-          await videoPlayerController?.setFileDataSource(file,
-              showNotification: _betterPlayerDataSource
-                  ?.notificationConfiguration?.showNotification,
-              title: _betterPlayerDataSource?.notificationConfiguration?.title,
-              author:
-                  _betterPlayerDataSource?.notificationConfiguration?.author,
-              imageUrl:
-                  _betterPlayerDataSource?.notificationConfiguration?.imageUrl,
-              notificationChannelName: _betterPlayerDataSource
-                  ?.notificationConfiguration?.notificationChannelName,
-              overriddenDuration: _betterPlayerDataSource!.overriddenDuration,
-              activityName: _betterPlayerDataSource
-                  ?.notificationConfiguration?.activityName,
-              clearKey: _betterPlayerDataSource?.drmConfiguration?.clearKey);
+        final File file;
+        if (betterPlayerDataSource.type == BetterPlayerDataSourceType.memory) {
+          file = await _createFile(betterPlayerDataSource.bytes!,
+              extension: betterPlayerDataSource.videoExtension);
+          if (_disposed || load != _loadGeneration) {
+            await file.delete();
+            return;
+          }
           _tempFiles.add(file);
         } else {
-          throw ArgumentError("Couldn't create file from memory.");
+          file = File(betterPlayerDataSource.url);
+          if (!file.existsSync()) {
+            BetterPlayerUtils.log("File ${file.path} does not exist.");
+          }
         }
+        final notification = betterPlayerDataSource.notificationConfiguration;
+        _listenForVideoEvents();
+        await videoPlayerController?.setFileDataSource(file,
+            showNotification: notification?.showNotification,
+            title: notification?.title,
+            author: notification?.author,
+            imageUrl: notification?.imageUrl,
+            notificationChannelName: notification?.notificationChannelName,
+            overriddenDuration: betterPlayerDataSource.overriddenDuration,
+            activityName: notification?.activityName,
+            clearKey: betterPlayerDataSource.drmConfiguration?.clearKey);
         break;
     }
-    if (_disposed || sourceGeneration != _sourceGeneration) return;
+    if (_disposed || load != _loadGeneration) return;
     await _initializeVideo(
         startAt: nativeInitialPosition == null
             ? initialPosition ?? betterPlayerConfiguration.startAt
             : null);
+    if (load == _loadGeneration &&
+        videoPlayerController?.value.hasError == false) {
+      _retryPosition = null;
+    }
   }
 
   ///Create file from provided list of bytes. File will be created in temporary
@@ -680,7 +989,7 @@ class BetterPlayerController {
       {String? extension = "temp"}) async {
     final String dir = (await getTemporaryDirectory()).path;
     final File temp = File(
-        '$dir/better_player_${DateTime.now().millisecondsSinceEpoch}.$extension');
+        '$dir/better_player_${DateTime.now().millisecondsSinceEpoch}_${_nextTempFileId++}.$extension');
     await temp.writeAsBytes(bytes);
     return temp;
   }
@@ -688,42 +997,29 @@ class BetterPlayerController {
   ///Initializes video based on configuration. Invoke actions which need to be
   ///run on player start.
   Future<void> _initializeVideo({Duration? startAt}) async {
-    final sourceGeneration = _sourceGeneration;
-    setLooping(betterPlayerConfiguration.looping);
-    _videoEventStreamSubscription?.cancel();
-    _videoEventStreamSubscription = null;
-
-    _videoEventStreamSubscription = videoPlayerController
-        ?.videoEventStreamController.stream
-        .listen(_handleVideoEvent);
-
-    final fullScreenByDefault = betterPlayerConfiguration.fullScreenByDefault;
-    if (betterPlayerConfiguration.autoPlay) {
-      if (fullScreenByDefault && !isFullScreen) {
-        enterFullScreen();
-      }
-      if (_isAutomaticPlayPauseHandled()) {
-        if (_appLifecycleState == AppLifecycleState.resumed &&
-            _isPlayerVisible) {
-          await play();
-        } else {
-          _wasPlayingBeforePause = true;
-        }
-      } else {
-        await play();
-      }
-    } else {
-      if (fullScreenByDefault) {
-        enterFullScreen();
-      }
+    final load = _loadGeneration;
+    final native = videoPlayerController;
+    if (native == null ||
+        !native.isFirstSource ||
+        !_isAndroidNetworkVod(_betterPlayerDataSource!) ||
+        native.value.isLooping != betterPlayerConfiguration.looping) {
+      setLooping(betterPlayerConfiguration.looping);
     }
-
-    if (startAt != null &&
-        !_disposed &&
-        sourceGeneration == _sourceGeneration) {
-      // Finish the resume seek before the caller can play. Its captured paused
-      // state must not arrive later and override that explicit play command.
+    if (betterPlayerConfiguration.fullScreenByDefault && !isFullScreen) {
+      enterFullScreen();
+    }
+    if (startAt != null && !_disposed && load == _loadGeneration) {
       await seekTo(startAt);
+    }
+    if (_disposed ||
+        load != _loadGeneration ||
+        _pendingPlay != _PendingPlay.ready) return;
+    if (_isAutomaticPlayPauseHandled() &&
+        (_appLifecycleState != AppLifecycleState.resumed ||
+            !_isPlayerVisible)) {
+      _pendingPlay = _PendingPlay.visible;
+    } else {
+      await play();
     }
   }
 
@@ -759,17 +1055,35 @@ class BetterPlayerController {
 
   ///Start video playback. Play will be triggered only if current lifecycle state
   ///is resumed.
-  Future<void> play() async {
-    if (videoPlayerController == null) {
+  Future<void> play() => _setPlaying(true);
+
+  ///Stop video playback.
+  Future<void> pause() => _setPlaying(false);
+
+  Future<void> _setPlaying(bool playing, {bool automaticPause = false}) async {
+    final controller = videoPlayerController;
+    if (controller == null) {
       throw StateError("The data source has not been initialized");
     }
-
-    if (_appLifecycleState == AppLifecycleState.resumed) {
-      await videoPlayerController!.play();
+    if (_disposed ||
+        (playing && _appLifecycleState != AppLifecycleState.resumed)) {
+      return;
+    }
+    if (!automaticPause) _pendingPlay = null;
+    final revision = ++_playPauseRevision;
+    await (playing ? controller.play() : controller.pause());
+    if (_disposed ||
+        controller.value.hasError ||
+        revision != _playPauseRevision ||
+        controller.value.isPlaying != playing) {
+      return;
+    }
+    if (playing) {
       _hasCurrentDataSourceStarted = true;
-      _wasPlayingBeforePause = null;
       _postEvent(BetterPlayerEvent(BetterPlayerEventType.play));
       _postControllerEvent(BetterPlayerControllerEvent.play);
+    } else {
+      _postEvent(BetterPlayerEvent(BetterPlayerEventType.pause));
     }
   }
 
@@ -780,16 +1094,6 @@ class BetterPlayerController {
     }
 
     await videoPlayerController!.setLooping(looping);
-  }
-
-  ///Stop video playback.
-  Future<void> pause() async {
-    if (videoPlayerController == null) {
-      throw StateError("The data source has not been initialized");
-    }
-
-    await videoPlayerController!.pause();
-    _postEvent(BetterPlayerEvent(BetterPlayerEventType.pause));
   }
 
   ///Move player to specific position/moment of the video.
@@ -804,11 +1108,12 @@ class BetterPlayerController {
     }
     if (duration <= Duration.zero) return;
 
-    final sourceGeneration = _sourceGeneration;
+    final load = _loadGeneration;
     final seekRevision = ++_seekRevision;
     await controller.seekTo(moment);
     if (_disposed ||
-        sourceGeneration != _sourceGeneration ||
+        controller.value.hasError ||
+        load != _loadGeneration ||
         seekRevision != _seekRevision ||
         !identical(controller, videoPlayerController)) {
       return;
@@ -822,6 +1127,7 @@ class BetterPlayerController {
       return;
     }
     if (moment > currentDuration) {
+      _pendingPlay = null;
       _postEvent(BetterPlayerEvent(BetterPlayerEventType.finished));
     } else {
       cancelNextVideoTimer();
@@ -845,17 +1151,15 @@ class BetterPlayerController {
     ));
   }
 
-  ///Set playback speed of video. Allows to set speed value between 0 and 2.
+  /// Changes the playback speed, then reports the accepted value.
   Future<void> setSpeed(double speed) async {
-    if (speed <= 0 || speed > 10) {
-      BetterPlayerUtils.log("Speed must be between 0 and 2");
-      throw ArgumentError("Speed must be between 0 and 2");
-    }
-    if (videoPlayerController == null) {
-      BetterPlayerUtils.log("The data source has not been initialized");
+    final controller = videoPlayerController;
+    if (controller == null) {
       throw StateError("The data source has not been initialized");
     }
-    await videoPlayerController?.setSpeed(speed);
+    final load = _loadGeneration;
+    await controller.setSpeed(speed);
+    if (_disposed || load != _loadGeneration) return;
     _postEvent(
       BetterPlayerEvent(
         BetterPlayerEventType.setSpeed,
@@ -945,6 +1249,41 @@ class BetterPlayerController {
     }
   }
 
+  /// Current startup outcome for a selected source that was prepared before
+  /// its foreground listener was attached.
+  BetterPlayerEvent? get currentSourceInitializationEvent {
+    final value = videoPlayerController?.value;
+    if (value == null) return null;
+    if (value.hasError) return _videoErrorEvent(value);
+    if (value.initialized) return _videoInitializedEvent(value);
+    return null;
+  }
+
+  BetterPlayerEvent _videoErrorEvent(VideoPlayerValue value) =>
+      BetterPlayerEvent(
+        BetterPlayerEventType.exception,
+        parameters: <String, dynamic>{
+          "exception": value.errorDescription,
+          "backendRetryable": value.backendRetryable,
+          "networkTransportFailure": value.networkTransportFailure,
+          "instanceRetryable": value.instanceRetryable,
+          "instanceRetryDisallowed": value.instanceRetryDisallowed,
+          "nerdVpnRateLimited": value.nerdVpnRateLimited,
+          "httpStatus": value.httpStatus,
+          "refusalStatus": value.refusalStatus,
+          "mediaOriginBlocked": value.mediaOriginBlocked,
+          "nadekoMediaRefused": value.nadekoMediaRefused,
+        },
+      );
+
+  BetterPlayerEvent _videoInitializedEvent(VideoPlayerValue value) =>
+      BetterPlayerEvent(BetterPlayerEventType.initialized, parameters: {
+        "duration": value.duration,
+        "size": value.size,
+        "key": _betterPlayerGlobalKey,
+        "isLiveStream": value.isLiveStream,
+      });
+
   ///Listener used to handle video player changes.
   void _onVideoPlayerChanged() async {
     final VideoPlayerValue currentVideoPlayerValue =
@@ -952,36 +1291,20 @@ class BetterPlayerController {
             VideoPlayerValue(duration: const Duration());
 
     if (currentVideoPlayerValue.hasError) {
-      _videoPlayerValueOnError ??= currentVideoPlayerValue;
-      _postEvent(
-        BetterPlayerEvent(
-          BetterPlayerEventType.exception,
-          parameters: <String, dynamic>{
-            "exception": currentVideoPlayerValue.errorDescription,
-            "backendRetryable": currentVideoPlayerValue.backendRetryable,
-            "instanceRetryable": currentVideoPlayerValue.instanceRetryable,
-            "instanceRetryDisallowed":
-                currentVideoPlayerValue.instanceRetryDisallowed,
-            "nerdVpnRateLimited": currentVideoPlayerValue.nerdVpnRateLimited,
-            "mediaOriginBlocked": currentVideoPlayerValue.mediaOriginBlocked,
-            "nadekoMediaRefused": currentVideoPlayerValue.nadekoMediaRefused,
-          },
-        ),
-      );
-    }
-    if (currentVideoPlayerValue.initialized &&
+      _pendingPlay = null;
+      _retryPosition ??= currentVideoPlayerValue.position;
+      _postEvent(_videoErrorEvent(currentVideoPlayerValue));
+    } else if (currentVideoPlayerValue.initialized &&
         !_hasCurrentDataSourceInitialized) {
       _hasCurrentDataSourceInitialized = true;
-      _applyAudioTrack();
+      if (_audioSelection != null) {
+        _applyAudioTrack();
+      } else {
+        unawaited(_readSelectedAudioTrack());
+      }
       debugPrint(
           "BetterPlayerController: Video initialized ${currentVideoPlayerValue.isLiveStream}");
-      _postEvent(
-          BetterPlayerEvent(BetterPlayerEventType.initialized, parameters: {
-        "duration": currentVideoPlayerValue.duration,
-        "size": currentVideoPlayerValue.size,
-        "key": _betterPlayerGlobalKey,
-        "isLiveStream": currentVideoPlayerValue.isLiveStream,
-      }));
+      _postEvent(_videoInitializedEvent(currentVideoPlayerValue));
     }
     if (currentVideoPlayerValue.isPip) {
       _wasInPipMode = true;
@@ -998,7 +1321,7 @@ class BetterPlayerController {
     }
 
     if (_betterPlayerSubtitlesSource?.asmsIsSegmented == true) {
-      _loadAsmsSubtitlesSegments(currentVideoPlayerValue.position);
+      unawaited(_loadAsmsSubtitlesSegments());
     }
 
     final int now = DateTime.now().millisecondsSinceEpoch;
@@ -1123,6 +1446,18 @@ class BetterPlayerController {
         betterPlayerConfiguration.handleLifecycle;
   }
 
+  void _syncVisibility(bool visible) {
+    if (_disposed || videoPlayerController == null) return;
+    if (!visible) {
+      if (isPlaying() == true) _pendingPlay = _PendingPlay.visible;
+      unawaited(_setPlaying(false, automaticPause: true));
+    } else if (_pendingPlay == _PendingPlay.visible &&
+        _isPlayerVisible &&
+        _appLifecycleState == AppLifecycleState.resumed) {
+      unawaited(play());
+    }
+  }
+
   ///Listener which handles state of player visibility. If player visibility is
   ///below 0.0 then video will be paused. When value is greater than 0, video
   ///will play again. If there's different handler of visibility then it will be
@@ -1141,14 +1476,7 @@ class BetterPlayerController {
         betterPlayerConfiguration
             .playerVisibilityChangedBehavior!(visibilityFraction);
       } else {
-        if (visibilityFraction == 0) {
-          _wasPlayingBeforePause ??= isPlaying();
-          pause();
-        } else {
-          if (_wasPlayingBeforePause == true && !isPlaying()!) {
-            play();
-          }
-        }
+        _syncVisibility(_isPlayerVisible);
       }
     }
   }
@@ -1218,14 +1546,9 @@ class BetterPlayerController {
   void setAppLifecycleState(AppLifecycleState appLifecycleState) {
     if (_isAutomaticPlayPauseHandled()) {
       _appLifecycleState = appLifecycleState;
-      if (appLifecycleState == AppLifecycleState.resumed) {
-        if (_wasPlayingBeforePause == true && _isPlayerVisible) {
-          play();
-        }
-      }
-      if (appLifecycleState == AppLifecycleState.paused) {
-        _wasPlayingBeforePause ??= isPlaying();
-        pause();
+      if (appLifecycleState == AppLifecycleState.resumed ||
+          appLifecycleState == AppLifecycleState.paused) {
+        _syncVisibility(appLifecycleState == AppLifecycleState.resumed);
       }
     }
   }
@@ -1336,19 +1659,19 @@ class BetterPlayerController {
   void _handleVideoEvent(VideoEvent event) async {
     switch (event.eventType) {
       case VideoEventType.play:
+        _pendingPlay = null;
         _postEvent(BetterPlayerEvent(BetterPlayerEventType.play));
         break;
       case VideoEventType.pause:
       case VideoEventType.nativePause:
-        if (event.eventType == VideoEventType.nativePause) {
-          _wasPlayingBeforePause = false;
-        }
+        _pendingPlay = null;
         _postEvent(BetterPlayerEvent(BetterPlayerEventType.pause));
         break;
       case VideoEventType.seek:
         _postEvent(BetterPlayerEvent(BetterPlayerEventType.seekTo));
         break;
       case VideoEventType.completed:
+        _pendingPlay = null;
         final VideoPlayerValue? videoValue = videoPlayerController?.value;
         _postEvent(
           BetterPlayerEvent(
@@ -1386,47 +1709,136 @@ class BetterPlayerController {
   }
 
   ///Retry data source if playback failed.
-  Future retryDataSource() async {
-    final sourceGeneration = _sourceGeneration;
-    final dashHeight = _initialDashHeight;
-    await _setupDataSource(_betterPlayerDataSource!,
-        initialDashHeight: dashHeight == null
-            ? null
-            : _betterPlayerAsmsTrack?.height ?? dashHeight,
+  Future<void> retryDataSource() async {
+    _beginSourceSetup();
+    final source = _betterPlayerDataSource!;
+    final dashHeight =
+        _isAndroidDashVod(source) ? _betterPlayerAsmsTrack?.height : null;
+    await _setupDataSource(source,
+        initialPosition: _retryPosition,
+        initialDashHeight: dashHeight,
         retryDashTrack: dashHeight != null);
-    if (_disposed || sourceGeneration != _sourceGeneration) return;
-    if (_videoPlayerValueOnError != null) {
-      final position = _videoPlayerValueOnError!.position;
-      await seekTo(position);
-      if (_disposed || sourceGeneration != _sourceGeneration) return;
-      await play();
-      if (sourceGeneration == _sourceGeneration)
-        _videoPlayerValueOnError = null;
-    }
+  }
+
+  BetterPlayerAsmsAudioTrack? _defaultAudioTrack(
+      List<BetterPlayerAsmsAudioTrack> tracks) {
+    if (tracks.isEmpty) return null;
+    if (tracks.length == 1) return tracks.first;
+    final defaults = tracks.where((track) => track.isDefault);
+    if (defaults.isNotEmpty) return defaults.singleOrNull;
+    if (!tracks.first.isDash) return tracks.first;
+    final main = tracks.where((track) => track.isMain);
+    if (main.isNotEmpty) return main.singleOrNull;
+    return tracks.where((track) => track.isOriginal).singleOrNull;
   }
 
   ///Set [audioTrack] in player. Works only for HLS or DASH streams.
-  void setAudioTrack(BetterPlayerAsmsAudioTrack audioTrack) {
-    if (_disposed) return;
+  ///The result is true only after the native selector confirms the choice.
+  Future<bool> setAudioTrack(BetterPlayerAsmsAudioTrack audioTrack) {
+    if (_disposed) return Future.value(false);
     if (videoPlayerController == null) {
       throw StateError("The data source has not been initialized");
     }
+    if (audioTrack.id == null) return resetAudioTrack();
 
-    if (audioTrack.language == null) {
-      _betterPlayerAsmsAudioTrack = null;
-      return;
-    }
-
-    _betterPlayerAsmsAudioTrack = audioTrack;
+    _completeAudioSelection(false);
+    final selection = _audioSelection = Completer<bool>();
+    _pendingAudioTrack = audioTrack;
     _applyAudioTrack();
+    return selection.future;
   }
 
-  void _applyAudioTrack() {
-    final track = _betterPlayerAsmsAudioTrack;
-    // Inline discovery can finish before native creation or source setup. Keep
-    // the current choice and apply it when this source's tracks are available.
-    if (_disposed || !_hasCurrentDataSourceInitialized || track == null) return;
-    videoPlayerController?.setAudioTrack(track.label, track.id);
+  Future<bool> resetAudioTrack() {
+    if (_disposed) return Future.value(false);
+    _completeAudioSelection(false);
+    final selection = _audioSelection = Completer<bool>();
+    _pendingAudioTrack = null;
+    _applyAudioTrack();
+    return selection.future;
+  }
+
+  void _completeAudioSelection(bool success) {
+    ++_audioReadRevision;
+    final selection = _audioSelection;
+    _audioSelection = null;
+    if (selection != null && !selection.isCompleted) {
+      selection.complete(success);
+    }
+  }
+
+  Future<void> _applyAudioTrack() async {
+    final selection = _audioSelection;
+    if (_disposed || !_hasCurrentDataSourceInitialized || selection == null) {
+      return;
+    }
+    final track = _pendingAudioTrack;
+    final generation = _sourceGeneration;
+    bool success = false;
+    try {
+      success = await videoPlayerController?.setAudioTrack(
+            track?.label,
+            track?.id,
+            adaptationSetId: track?.adaptationSetId,
+            language: track?.language,
+            isDash: track?.isDash ?? false,
+          ) ??
+          false;
+    } catch (_) {
+      // The native selector may be unavailable during source replacement.
+    }
+    if (_disposed ||
+        generation != _sourceGeneration ||
+        !identical(_audioSelection, selection)) {
+      return;
+    }
+    if (success) {
+      _confirmAudioTrack(track);
+      if (track == null) await _readSelectedAudioTrack();
+    }
+    if (_disposed ||
+        generation != _sourceGeneration ||
+        !identical(_audioSelection, selection)) {
+      return;
+    }
+    _pendingAudioTrack = null;
+    _completeAudioSelection(success);
+    if (!success && _betterPlayerAsmsAudioTrack == null) {
+      unawaited(_readSelectedAudioTrack());
+    }
+  }
+
+  void _confirmAudioTrack(BetterPlayerAsmsAudioTrack? track) {
+    if (identical(_betterPlayerAsmsAudioTrack, track)) return;
+    _betterPlayerAsmsAudioTrack = track;
+    _postControllerEvent(BetterPlayerControllerEvent.changeAudioTrack);
+    if (track != null) {
+      _postEvent(BetterPlayerEvent(BetterPlayerEventType.changedAudioTrack));
+    }
+  }
+
+  Future<void> _readSelectedAudioTrack() async {
+    final tracks = _betterPlayerAsmsAudioTracks;
+    if (tracks == null || tracks.isEmpty) return;
+    final revision = ++_audioReadRevision;
+    try {
+      final selected = await videoPlayerController?.getSelectedAudioTrack();
+      if (_disposed || revision != _audioReadRevision || selected == null) {
+        return;
+      }
+      final byId = tracks
+          .where((track) =>
+              track.adaptationSetId != null &&
+              track.adaptationSetId == selected['adaptationSetId'])
+          .toList();
+      final index = selected['index'];
+      _confirmAudioTrack(byId.length == 1
+          ? byId.single
+          : index is int && index >= 0 && index < tracks.length
+              ? tracks[index]
+              : null);
+    } catch (_) {
+      // Older or non-native backends may not provide a confirmed selection.
+    }
   }
 
   ///Enable or disable audio mixing with other sound within device.
@@ -1446,13 +1858,12 @@ class BetterPlayerController {
 
   ///Build headers map that will be used to setup video player controller. Apply
   ///DRM headers if available.
-  Map<String, String?> _getHeaders() {
-    final headers = betterPlayerDataSource!.headers ?? {};
-    if (betterPlayerDataSource?.drmConfiguration?.drmType ==
-            BetterPlayerDrmType.token &&
-        betterPlayerDataSource?.drmConfiguration?.token != null) {
-      headers[_authorizationHeader] =
-          betterPlayerDataSource!.drmConfiguration!.token!;
+  Map<String, String?> _getHeaders([BetterPlayerDataSource? source]) {
+    source ??= betterPlayerDataSource!;
+    final headers = <String, String?>{...?source.headers};
+    final drm = source.drmConfiguration;
+    if (drm?.drmType == BetterPlayerDrmType.token && drm?.token != null) {
+      headers[_authorizationHeader] = drm!.token!;
     }
     return headers;
   }
@@ -1513,6 +1924,9 @@ class BetterPlayerController {
       return;
     }
     if (!_disposed) {
+      unawaited(_preparation?.dispose());
+      _preparation = null;
+      _discardPausedSource();
       if (videoPlayerController != null) {
         pause();
         videoPlayerController!.removeListener(_onFullScreenStateChanged);
@@ -1524,8 +1938,12 @@ class BetterPlayerController {
       _nextVideoTimeStreamController.close();
       _controlsVisibilityStreamController.close();
       _videoEventStreamSubscription?.cancel();
+      _completeAudioSelection(false);
+      _pendingAudioTrack = null;
       _disposed = true;
       _subtitleFontSize.dispose();
+      _hasActiveSubtitleTrack.dispose();
+      _subtitleControlInsets.dispose();
       _subtitleOffset.dispose();
       _controllerEventStreamController.close();
 

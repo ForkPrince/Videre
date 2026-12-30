@@ -96,8 +96,139 @@ void main() {
     expect(n.timestamp, 123);
   });
 
+  test('a bell read resolves its directory once and rechecks retirement',
+      () async {
+    final files = FileDB();
+    await files.upsertChannelNotification(
+        ChannelNotification('channel', 'A channel', 'newest', 123));
+    var lookups = 0;
+    messenger.setMockMethodCallHandler(pathProvider, (call) {
+      lookups++;
+      return documentsPath(call);
+    });
+    final bell = await files.getChannelNotification('channel');
+    expect(bell?.lastSeenVideoId, 'newest');
+    expect(lookups, 1);
+    await File(
+            p.join(documentsDirectory.path, 'fileDb', 'profile_deleted.marker'))
+        .create();
+    await expectLater(
+        files.getChannelNotification('channel'), throwsStateError);
+    expect(lookups, 2);
+  });
+
   test('background metadata never enables legacy direct playback', () {
     expect(FileDB().getSettings(useProxySettingName)?.value, 'true');
+  });
+
+  test('unchanged startup preserves both files and repairs a missing archive',
+      () async {
+    final files = FileDB();
+    const account = Server(url: 'https://example.invalid', id: 'current');
+    await database.upsertServer(account);
+    await files.syncOnStartup();
+    await files.syncOnStartup();
+    final folder = p.join(documentsDirectory.path, 'fileDb');
+    final mirror = File(p.join(folder, 'generic_settings.json'));
+    final archive = File(p.join(folder, 'profile_settings.json'));
+    final original = await mirror.readAsString();
+    expect(await archive.readAsString(), original);
+    final stamp = DateTime.utc(2001);
+    await mirror.setLastModified(stamp);
+    await archive.setLastModified(stamp);
+    await files.syncOnStartup();
+    expect(await mirror.lastModified(), stamp.toLocal());
+    expect(await archive.lastModified(), stamp.toLocal());
+
+    await archive.delete();
+    await files.syncOnStartup();
+    expect(await archive.readAsString(), original);
+    expect(await mirror.lastModified(), stamp.toLocal());
+
+    await database.saveSetting(SettingsValue(localeSettingName, 'fr'));
+    await files.syncOnStartup();
+    expect(jsonDecode(await mirror.readAsString())['locale'], 'fr');
+    expect(await archive.readAsString(), original);
+    await files.syncOnStartup();
+    expect(await archive.readAsString(), await mirror.readAsString());
+  });
+
+  test('startup reports an unreadable archive and retries after repair',
+      () async {
+    final files = FileDB();
+    await files.syncOnStartup();
+    final path =
+        p.join(documentsDirectory.path, 'fileDb', 'profile_settings.json');
+    final blocked = await Directory(path).create();
+    await expectLater(
+        files.syncOnStartup(), throwsA(isA<FileSystemException>()));
+    await blocked.delete();
+    await files.syncOnStartup();
+    expect(await File(path).exists(), isTrue);
+  });
+
+  test('startup repairs individual malformed fields in the notification mirror',
+      () async {
+    final files = FileDB();
+    const account = Server(url: 'https://example.invalid', id: 'current');
+    await database.upsertServer(account);
+    await database.useServer(account);
+    await files.useServer(account);
+    final mirror = File(
+        p.join(documentsDirectory.path, 'fileDb', 'generic_settings.json'));
+    for (final flag in [null, 'true', 1, true]) {
+      await mirror.writeAsString(jsonEncode({
+        'profileId': 'default',
+        if (flag != null) 'subscriptionNotifications': flag,
+        'locale': 123,
+        'legacyNotificationAccountId': false,
+        'server': {'url': 12},
+      }));
+      await files.syncWithDb();
+      final settings = await files.getGenericSettings();
+      expect(settings.profileId, 'default');
+      expect(settings.server?.accountId, 'current');
+      expect(settings.subscriptionNotifications, flag == true);
+      expect(settings.locale, isNull);
+      expect(settings.legacyNotificationAccountId, isNull);
+    }
+  });
+
+  test('startup recovers an unowned mirror from the selected profile only',
+      () async {
+    final files = FileDB();
+    await files.setSubscriptionNotifications(true);
+    final person = await database.createProfile('Second');
+    await database.useProfile(person.id);
+    await files.useProfile(person.id);
+    final account =
+        Server(profileId: person.id, url: 'https://example.invalid', id: 'two');
+    await database.upsertServer(account);
+    await database.useServer(account);
+    await files.useServer(account);
+    final mirror = File(
+        p.join(documentsDirectory.path, 'fileDb', 'generic_settings.json'));
+    final defaultArchive = File(
+        p.join(documentsDirectory.path, 'fileDb', 'profile_settings.json'));
+    final original = await defaultArchive.readAsString();
+    for (final damaged in [
+      '{',
+      '{}',
+      for (final owner in [null, 0, ''])
+        jsonEncode({
+          'profileId': owner,
+          'subscriptionNotifications': true,
+          'server': const Server(url: 'https://other.invalid').toJson(),
+        }),
+    ]) {
+      await mirror.writeAsString(damaged);
+      await files.syncWithDb();
+      final settings = await files.getGenericSettings();
+      expect(settings.profileId, person.id);
+      expect(settings.server?.accountId, 'two');
+      expect(settings.subscriptionNotifications, isFalse);
+      expect(await defaultArchive.readAsString(), original);
+    }
   });
 
   test('notification account mirrors preserve login without playback grants',
@@ -126,6 +257,38 @@ void main() {
     await mirror.writeAsString(jsonEncode(json));
     expect(await fileDb.getCurrentlySelectedServer(), notificationAccount);
   });
+
+  for (final channel in [true, false]) {
+    final kind = channel ? 'channel' : 'playlist';
+    test('one unreadable $kind does not disable other notification bells',
+        () async {
+      final folder = Directory(p.join(documentsDirectory.path, 'fileDb'));
+      await folder.create(recursive: true);
+      final file = File(p.join(folder.path, '${kind}_notifications.json'));
+      final original = jsonEncode({
+        'broken': {'${kind}Id': 'broken'},
+        'ok': channel
+            ? ChannelNotification('ok', 'Channel', 'last', 12).toJson()
+            : PlaylistNotification('ok', 3, 12, 'Playlist').toJson(),
+      });
+      await file.writeAsString(original);
+      final files = FileDB();
+      if (channel) {
+        expect(
+            (await files.getChannelNotification('ok'))?.channelName, 'Channel');
+        expect(await files.getChannelNotification('missing'), isNull);
+        expect(
+            (await files.getAllChannelNotifications()).single.channelId, 'ok');
+      } else {
+        expect((await files.getPlaylistNotification('ok'))?.playlistName,
+            'Playlist');
+        expect(await files.getPlaylistNotification('missing'), isNull);
+        expect((await files.getAllPlaylistNotifications()).single.playlistId,
+            'ok');
+      }
+      expect(await file.readAsString(), original);
+    });
+  }
 
   test('test playlist notifications file db', () async {
     FileDB db = FileDB();
@@ -515,6 +678,39 @@ void main() {
     expect(selected.authToken, 'new');
   });
 
+  test('stale or already initialized receipts do not rewrite the cursor file',
+      () async {
+    final storage = FileDB();
+    await storage.setLastSubscriptionNotification(
+        SubscriptionNotification('new subscription video', 100));
+    await storage.upsertChannelNotification(
+        ChannelNotification('channel', 'Title', 'new channel video', 100));
+    await storage.upsertPlaylistNotification(
+        PlaylistNotification('playlist', 3, 100, 'Title'));
+    final cursors = File(
+        p.join(documentsDirectory.path, 'fileDb', 'notification_cursors.json'));
+    final stamp = DateTime.utc(2001);
+    await cursors.setLastModified(stamp);
+    final contents = await cursors.readAsString();
+
+    await storage.setLastSubscriptionNotification(
+        SubscriptionNotification('old subscription video', 20),
+        ifNotNewerThan: 20);
+    await storage.setChannelNotificationLastViewedVideo('channel', 'old',
+        ifNotNewerThan: 20);
+    await storage.setChannelNotificationLastViewedVideo('channel', 'baseline',
+        onlyIfUninitialized: true);
+    await storage.setPlaylistNotificationLastViewedVideo('playlist', 1,
+        ifUnchanged: PlaylistNotification('playlist', 2, 100, 'Title'));
+    expect(await cursors.readAsString(), contents);
+    expect(await cursors.lastModified(), stamp.toLocal());
+
+    await storage.setPlaylistNotificationLastViewedVideo('playlist', 4,
+        ifUnchanged: PlaylistNotification('playlist', 3, 100, 'Title'));
+    expect(
+        (await storage.getPlaylistNotification('playlist'))?.lastVideoCount, 4);
+  });
+
   test('same-person accounts have independent notification cursors', () async {
     final storage = FileDB();
     const first = Server(url: 'https://inv.example', id: 'first');
@@ -850,6 +1046,49 @@ void main() {
     await expectLater(storage.useProfile('default'), throwsStateError);
     expect((await storage.getGenericSettings()).profileId, 'second');
   });
+
+  test('startup ignores a stale mirror left by a retired profile', () async {
+    final storage = FileDB();
+    await storage.setSubscriptionNotifications(true);
+    final folder = p.join(documentsDirectory.path, 'fileDb');
+    final mirror = File(p.join(folder, 'generic_settings.json'));
+    final stale = await mirror.readAsBytes();
+    final next = await database.createProfile('Survivor');
+    await database.useProfile(next.id);
+    await storage.useProfile(next.id);
+    await storage.deleteProfile('default');
+    await mirror.writeAsBytes(stale);
+
+    await storage.syncOnStartup();
+    final current = await storage.getGenericSettings();
+    expect(current.profileId, next.id);
+    expect(current.subscriptionNotifications, isFalse);
+    expect(
+        await File(p.join(folder, 'profile_settings.json')).exists(), isFalse);
+    expect(
+        await File(p.join(folder, 'profile_deleted.marker')).exists(), isTrue);
+  });
+
+  for (final lock in ['generic_settings.lock', 'profile.lock']) {
+    test('startup abandons a busy $lock without a late write', () async {
+      final storage = FileDB();
+      await storage.setSubscriptionNotifications(true);
+      final folder = p.join(documentsDirectory.path, 'fileDb');
+      final mirror = File(p.join(folder, 'generic_settings.json'));
+      final original = await mirror.readAsBytes();
+      await withFileDbLock(File(p.join(folder, lock)), () async {
+        await expectLater(
+            storage.syncOnStartup().timeout(const Duration(seconds: 8),
+                onTimeout: () =>
+                    fail('Startup waited for the full worker lock')),
+            throwsA(isA<TimeoutException>()));
+        expect(await mirror.readAsBytes(), original);
+      });
+      await storage.syncOnStartup();
+      expect((await storage.getGenericSettings()).subscriptionNotifications,
+          isTrue);
+    });
+  }
 
   test('FileDB OS lock releases after an action throws', () async {
     final lock = File(p.join(documentsDirectory.path, 'fixture.lock'));

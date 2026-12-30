@@ -31,6 +31,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'counting_artist_alias_database.dart';
+
 class _App extends Cubit<AppState> implements AppCubit {
   _App()
       : super(AppState(0, null, HomeLayout(), profileId: globals.db.profileId));
@@ -138,6 +140,20 @@ class _Downloads extends Cubit<DownloadManagerState>
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _CountingDownloads extends OnDeviceMusicDownloads {
+  int mappedEntries = 0;
+  bool unavailable = false;
+
+  @override
+  List<OnDeviceMusicEntry> entries(
+      LocalMusicLibrary library, String profileId) {
+    if (unavailable) return const [];
+    final entries = super.entries(library, profileId);
+    mappedEntries += entries.length;
+    return entries;
+  }
 }
 
 class _Settings extends Cubit<SettingsState> implements SettingsCubit {
@@ -1374,6 +1390,75 @@ void main() {
     expect(calls.where((call) => call == 'listTracks'), hasLength(1));
   });
 
+  testWidgets(
+      'device search tolerates song typos but keeps filenames and albums exact',
+      (tester) async {
+    consent = picked;
+    await show(tester, settings: false);
+    final search = find.byType(TextField);
+    for (final query in ['orginal', 'ablum']) {
+      await tester.enterText(search, query);
+      await tester.pumpAndSettle();
+      expect(find.text('No results found.'), findsOneWidget);
+    }
+    await tester.enterText(search, 'firts aritst');
+    await tester.pumpAndSettle();
+    expect(find.text('First'), findsOneWidget);
+    expect(find.text('Second'), findsNothing);
+    expect(player.queue, isEmpty);
+    await tester.tap(find.text('First'));
+    await tester.pump();
+    expect(player.queue.map((track) => track.title), ['First']);
+    expect(player.index, 0);
+    expect(calls.where((call) => call == 'listTracks'), hasLength(1));
+  });
+
+  testWidgets('device search reads aliases once per query across all credits',
+      (tester) async {
+    consent = picked;
+    indexedFiles = List.generate(
+        500,
+        (index) => {
+              ...first,
+              'uri': '$tree/document/$index',
+              'albumArtist': 'Guest $index',
+            });
+    final counted = CountingArtistAliasDatabase(database);
+    globals.db = counted;
+    await show(tester, settings: false);
+    expect(library.tracks, hasLength(500));
+    final search = find.byType(TextField);
+    await tester.enterText(search, 'absent');
+    await tester.pumpAndSettle();
+
+    Future<void> checkMiss(String query) async {
+      counted.aliasReads = 0;
+      await tester.enterText(search, query);
+      await tester.pumpAndSettle();
+      expect(find.text('No results found.'), findsOneWidget);
+      expect(counted.aliasReads, 1);
+    }
+
+    await checkMiss('absent title');
+    final aliases =
+        MusicLibraryService.forProfile(database, database.profileId);
+    await tester.runAsync(() => aliases.setArtistAlias(
+        const MusicArtistIdentity.device('guest 321'), 'Stage Name',
+        isCurrent: () => true));
+    await tester.pumpAndSettle();
+    await checkMiss('missing artist');
+    counted.aliasReads = 0;
+    await tester.enterText(search, 'stage name');
+    await tester.pumpAndSettle();
+    expect(find.text('First'), findsOneWidget);
+    expect(counted.aliasReads, 1);
+    counted.aliasReads = 0;
+    await tester.enterText(search, 'stage nmae');
+    await tester.pumpAndSettle();
+    expect(find.text('First'), findsOneWidget);
+    expect(counted.aliasReads, 1);
+  });
+
   testWidgets('device search updates when a credit alias is saved or reset',
       (tester) async {
     consent = picked;
@@ -1390,6 +1475,25 @@ void main() {
         aliases.setArtistAlias(artist, 'Stage Name', isCurrent: () => true));
     await tester.pumpAndSettle();
     expect(find.text('Stage Name • Album'), findsOneWidget);
+    await tester.enterText(search, 'stage name original.mp3');
+    await tester.pumpAndSettle();
+    expect(find.text('First'), findsOneWidget);
+
+    final original = database.profileId;
+    await tester.runAsync(() async {
+      final other = await database.createProfile('Other listener');
+      await database.useProfile(other.id);
+    });
+    await preferences.reloadForProfile();
+    library.visibilityProfileChanged();
+    await tester.pumpAndSettle();
+    await tester.enterText(search, 'stage name original.mp3');
+    await tester.pumpAndSettle();
+    expect(find.text('No results found.'), findsOneWidget);
+    await tester.runAsync(() => database.useProfile(original));
+    await preferences.reloadForProfile();
+    library.visibilityProfileChanged();
+    await tester.pumpAndSettle();
     await tester.enterText(search, 'stage name original.mp3');
     await tester.pumpAndSettle();
     expect(find.text('First'), findsOneWidget);
@@ -1908,6 +2012,59 @@ void main() {
     await tapSheet('Remove');
     await closeSheet();
     expect(find.text('Voice memo song'), findsOneWidget);
+  });
+
+  testWidgets('filtered search reuses device entries between catalog updates',
+      (tester) async {
+    consent = {...picked, 'selectionId': 'filter-count'};
+    indexedFiles = List.generate(
+        10000,
+        (index) => {
+              'title': 'Song $index',
+              'uri': '$tree/document/$index',
+              'artist': index == 0 ? 'Solo' : 'Group',
+              'album': 'Studio',
+            });
+    const key = 'music-collection-device-filter-v1:selection:filter-count';
+    await tester.runAsync(() => database
+        .saveSetting(SettingsValue(key, '{"artist":"Solo","album":"Studio"}')));
+    await preferences.reloadForProfile();
+    final downloads = _CountingDownloads();
+    final manager = _Downloads(DownloadManagerState(videos: const []));
+    addTearDown(downloads.dispose);
+    addTearDown(manager.close);
+    await show(tester, settings: false, manager: manager, downloads: downloads);
+    expect(library.visibleTracks, hasLength(10000));
+    expect(find.text('Artist · Solo'), findsOneWidget);
+    expect(find.text('Album · Studio'), findsOneWidget);
+    final query = find.byType(TextField);
+    await tester.enterText(query, 'so');
+    await tester.pumpAndSettle();
+    downloads.mappedEntries = 0;
+    await tester.enterText(query, 'song');
+    await tester.pumpAndSettle();
+    expect(find.text('Song 0'), findsOneWidget);
+    expect(find.text('Song 1'), findsNothing);
+    expect(downloads.mappedEntries, 0);
+  });
+
+  testWidgets('a filter choice that disappears before dismissal is rejected',
+      (tester) async {
+    consent = {...picked, 'selectionId': 'filter-race'};
+    final downloads = _CountingDownloads();
+    final manager = _Downloads(DownloadManagerState(videos: const []));
+    addTearDown(downloads.dispose);
+    addTearDown(manager.close);
+    await show(tester, settings: false, manager: manager, downloads: downloads);
+    await tester.tap(find.widgetWithText(InputChip, 'Album'));
+    await tester.pumpAndSettle();
+    downloads.unavailable = true;
+    await tester.tap(find.widgetWithText(ListTile, 'Album').last);
+    await tester.pumpAndSettle();
+    expect(
+        database.getSettings(
+            'music-collection-device-filter-v1:selection:filter-race'),
+        isNull);
   });
 
   testWidgets('artist and album filters scope the playable list as tags arrive',

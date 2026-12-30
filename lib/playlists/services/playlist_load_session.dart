@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show max;
 
 import '../../globals.dart' as globals;
 import '../../service.dart';
@@ -11,6 +12,7 @@ import '../../videos/models/video.dart';
 import '../../videos/models/watch_video_selection.dart';
 import '../models/playlist.dart';
 import '../models/playlist_reference.dart';
+import 'playlist_progress.dart';
 
 class PlaylistLoadSnapshot {
   final Playlist playlist;
@@ -22,6 +24,10 @@ class PlaylistLoadSnapshot {
       {required this.loading, required this.complete, this.error});
 }
 
+typedef ProgressivePlaylistFetch = Future<void> Function(
+    void Function(Playlist, {required bool complete}) publish,
+    bool Function() isCurrent);
+
 /// Metadata paging belongs to the playlist playback session, not its screen.
 /// The screen and player retain it independently so navigating away cannot
 /// truncate the queue. Every page uses the account captured when it opened.
@@ -29,8 +35,16 @@ class PlaylistLoadSession {
   static const maximumPages = 1000;
   final IDbClient _database;
   final Service _service;
-  late final bool Function() _ownerIsActive;
+  final PlaylistProgressService? _progress;
+  late bool Function() _ownerIsActive;
   final bool _refreshOnOpen;
+
+  /// A generic restore cannot reconstruct the authorization of a live
+  /// catalog queue, so those queues persist the locally admitted rows.
+  final bool canReloadOnRestore;
+  ProgressivePlaylistFetch? _fetchProgressively;
+  bool Function()? _browserIsActive;
+  Future<void>? _progressiveRequest;
   final _changes = StreamController<PlaylistLoadSnapshot>.broadcast();
   final _ready = Completer<void>();
   final _pageSignatures = <String>{};
@@ -43,7 +57,8 @@ class PlaylistLoadSession {
   int _retainers = 0;
   int _generation = 0;
   int _nextPage = 1;
-  int _filtered = 0;
+  int _minimumFiltered = 0;
+  int _consecutiveFiltered = 0;
   bool _started = false;
   bool _disposed = false;
   bool _hasFreshPage = false;
@@ -55,15 +70,39 @@ class PlaylistLoadSession {
     required IDbClient database,
     PlaylistReference? reference,
     Service? playlistService,
+    PlaylistProgressService? progress,
     bool Function()? ownerIsActive,
   })  : _database = database.forProfile(database.profileId),
+        _progress = progress,
         _reference = reference,
         _refreshOnOpen = reference != null,
         _service = playlistService ?? globals.service,
+        canReloadOnRestore = true,
         _playlist =
             playlist.copyWith(videos: assignPlaylistEntryIds(playlist.videos)) {
     final owner = _database.profileId;
     _ownerIsActive = ownerIsActive ?? (() => globals.db.profileId == owner);
+  }
+
+  /// Shares a catalog's validated cumulative snapshots with the player.
+  /// The catalog remains responsible for pacing, filtering and source binding.
+  PlaylistLoadSession.progressive({
+    required Playlist playlist,
+    required IDbClient database,
+    required PlaylistReference reference,
+    required ProgressivePlaylistFetch fetch,
+    required bool Function() browserIsActive,
+    required bool Function() ownerIsActive,
+  })  : _database = database.forProfile(database.profileId),
+        _progress = null,
+        _reference = reference,
+        _refreshOnOpen = false,
+        _service = globals.service,
+        canReloadOnRestore = false,
+        _fetchProgressively = fetch,
+        _browserIsActive = browserIsActive,
+        _playlist = playlist {
+    _ownerIsActive = ownerIsActive;
   }
 
   Future<void> get ready => _ready.future;
@@ -81,15 +120,18 @@ class PlaylistLoadSession {
   void retain() {
     if (_disposed) throw StateError('Playlist loading session is closed');
     _retainers++;
-    if (!_started) {
-      _started = true;
-      unawaited(_load());
+    if (!_started ||
+        (_fetchProgressively != null &&
+            !_loading &&
+            !_complete &&
+            _error == null)) {
+      unawaited(_startLoad());
     }
   }
 
   void release() {
     if (_disposed || _retainers == 0) return;
-    if (--_retainers == 0) {
+    if (--_retainers == 0 && canReloadOnRestore) {
       _disposed = true;
       _generation++;
       if (!_ready.isCompleted) _ready.complete();
@@ -97,8 +139,12 @@ class PlaylistLoadSession {
     }
   }
 
-  bool _current(int generation) =>
-      !_disposed && generation == _generation && _ownerIsActive();
+  bool _hasOwner(int generation) =>
+      !_disposed &&
+      generation == _generation &&
+      (_retainers > 0 || _browserIsActive?.call() != false);
+
+  bool _current(int generation) => _hasOwner(generation) && _ownerIsActive();
 
   void _publish() {
     if (!_disposed) {
@@ -134,14 +180,35 @@ class PlaylistLoadSession {
         PlaylistReference.forPlaylist(_playlist, _database, server: server);
   }
 
+  // Index only the part of this immutable page snapshot already visited.
+  final _entryIndex = Expando<
+      ({
+        Iterator<Video> remaining,
+        Map<(String, String?), Video> entries,
+      })>();
+
+  Video? currentEntry(Video video) {
+    final index = _entryIndex[_playlist] ??= (
+      remaining: videos.iterator,
+      entries: <(String, String?), Video>{},
+    );
+    final key = (video.videoId, video.queueEntryId);
+    final cached = index.entries[key];
+    if (cached != null) return cached;
+    while (index.remaining.moveNext()) {
+      final row = index.remaining.current;
+      final occurrence = (row.videoId, row.queueEntryId);
+      index.entries[occurrence] ??= row;
+      if (occurrence == key) return row;
+    }
+    return null;
+  }
+
   Video watchEntry(Video video) {
+    if (!canReloadOnRestore) return video;
     if (_sourceRestricted) return _bindWatchEntry(_playlist, video);
     if (video.queueEntryId != null) {
-      final existing = _playlist.videos
-          .where((entry) =>
-              entry.videoId == video.videoId &&
-              entry.queueEntryId == video.queueEntryId)
-          .firstOrNull;
+      final existing = currentEntry(video);
       if (existing != null) {
         return identical(existing, video)
             ? video
@@ -213,28 +280,37 @@ class PlaylistLoadSession {
           page: page, serverOverride: current);
     }
     return _service.getPublicPlaylists(_playlist.playlistId,
-        page: page, serverOverride: current);
+        page: page, serverOverride: current, enrichResults: false);
   }
 
   Future<void> retry() async {
-    if (_disposed || _loading || _complete) return;
-    await _load();
+    if (_disposed || _complete) return;
+    await _startLoad();
+  }
+
+  Future<void> _startLoad() {
+    if (canReloadOnRestore) return _load();
+    return _progressiveRequest ??=
+        _load().whenComplete(() => _progressiveRequest = null);
   }
 
   Future<void> refresh() async {
-    if (_disposed) return;
+    if (_disposed || !canReloadOnRestore) return;
     _generation++;
     _loading = false;
     _complete = false;
     _nextPage = 1;
-    _filtered = 0;
+    _minimumFiltered = 0;
+    _consecutiveFiltered = 0;
     _pageSignatures.clear();
-    await _load(forceRefresh: true);
+    await _load();
   }
 
-  Future<void> _load({bool forceRefresh = false}) async {
+  Future<void> _load() async {
     if (_disposed || _loading) return;
     final generation = _generation;
+    final retryPage = _error == null ? null : _nextPage;
+    _started = true;
     _loading = true;
     _error = null;
     _publish();
@@ -243,6 +319,36 @@ class PlaylistLoadSession {
           (!_reference!.matchesOwner(_database) ||
               _reference!.playlistId != _playlist.playlistId)) {
         throw StateError('The playlist source no longer matches this screen');
+      }
+      if (_fetchProgressively case final fetch?) {
+        if (!_ready.isCompleted) _ready.complete();
+        void requireCurrentOwner() {
+          if (_hasOwner(generation) && !_ownerIsActive()) {
+            throw StateError('The playlist connection changed.');
+          }
+        }
+
+        requireCurrentOwner();
+        if (!_current(generation)) return;
+        await fetch((playlist, {required complete}) {
+          if (!_current(generation)) return;
+          if (playlist.playlistId != _reference!.playlistId) {
+            throw StateError('The catalog returned another playlist');
+          }
+          _playlist = playlist;
+          _hasFreshPage = true;
+          _sourceRestricted |= playlist.isListed == false;
+          _complete = complete;
+          _publish();
+        }, () => _current(generation));
+        requireCurrentOwner();
+        if (_complete) {
+          // A completed queue needs only its snapshots, not the browse route.
+          _fetchProgressively = null;
+          _browserIsActive = null;
+          _ownerIsActive = () => true;
+        }
+        return;
       }
       if (!_capturedSource) {
         await _captureSource(generation);
@@ -257,18 +363,51 @@ class PlaylistLoadSession {
       if (!_current(generation)) return;
       if (!_ready.isCompleted) _ready.complete();
       _publish();
-      if (!forceRefresh &&
+      // After a refresh, even a full snapshot can predate an edit. Its
+      // count cannot satisfy a retry of the failed first page.
+      if (generation == 0 &&
           !_refreshOnOpen &&
           _nextPage == 1 &&
           _playlist.videos.length >= _playlist.videoCount) {
         _complete = true;
         return;
       }
+      final saved = _playlist.isLocal ? null : _progress?.get(_reference!);
+      final resumeIndex =
+          saved == null ? null : saved.indexHint + (saved.completed ? 1 : 0);
+      final entryIds = PlaylistEntryIds();
+      if (_nextPage > 1) {
+        for (final video in _playlist.videos) {
+          entryIds.addFromPage(video);
+        }
+      }
+      Future<Playlist>? ahead;
       while (_current(generation) && !_complete) {
         if (_nextPage > maximumPages) {
           throw StateError('The playlist exceeded the page limit');
         }
-        final page = await _fetchPage(_nextPage);
+        // Finish each pair (or the failed page on retry) before starting
+        // another. The second response may already contain a rate limit.
+        final startPair = ahead == null && _nextPage != retryPage;
+        final request = ahead ?? _fetchPage(_nextPage);
+        ahead = null;
+        // The saved index only guides fetching. Publish an ordered prefix so
+        // duplicates, filters and the player's append-only queue stay correct.
+        if (startPair &&
+            resumeIndex != null &&
+            _nextPage > 1 &&
+            _nextPage < maximumPages) {
+          final seen = _playlist.videos.length + _minimumFiltered;
+          final pageSize = seen ~/ (_nextPage - 1);
+          if (seen + pageSize <= resumeIndex &&
+              seen + pageSize < _playlist.videoCount) {
+            ahead = _fetchPage(_nextPage + 1);
+            // A failed/obsolete earlier page can abandon this future. Awaiting
+            // it on the next iteration still reports failures for retry.
+            ahead.ignore();
+          }
+        }
+        final page = await request;
         if (!_current(generation)) return;
         if (page.playlistId != _reference!.playlistId) {
           throw StateError('The server returned another playlist');
@@ -282,34 +421,50 @@ class PlaylistLoadSession {
         if (page.videos.isNotEmpty && !_pageSignatures.add(signature)) {
           throw StateError('The server repeated a playlist page');
         }
-        var merged = _nextPage == 1 ? <Video>[] : [..._playlist.videos];
-        final identities =
-            merged.map(playlistSourceEntryId).whereType<String>().toSet();
-        for (final video in page.videos) {
-          final identity = playlistSourceEntryId(video);
-          if (identity == null || identities.add(identity)) {
-            merged.add(_bindWatchEntry(page, video, fromCapturedOrigin: true));
-          }
-        }
-        merged = assignPlaylistEntryIds(merged);
-        if (_nextPage > 1 &&
-            merged.length == _playlist.videos.length &&
-            page.videos.isNotEmpty) {
+        // Fully hidden pages have no IDs for the signature check. Bound a
+        // run by the advertised size, leaving an empty terminal page valid.
+        final consecutiveFiltered = page.videos.isEmpty
+            ? _consecutiveFiltered + page.removedByFilter
+            : 0;
+        if (page.removedByFilter > 0 && consecutiveFiltered > page.videoCount) {
           throw StateError('The server did not advance the playlist');
         }
-        _filtered += page.removedByFilter;
+        final merged = _nextPage == 1 ? <Video>[] : [..._playlist.videos];
+        for (final video in page.videos) {
+          final entry = entryIds.addFromPage(video);
+          if (entry != null) {
+            merged.add(_bindWatchEntry(page, entry, fromCapturedOrigin: true));
+          }
+        }
+        // A filtered window can contain only earlier visible occurrences.
+        // The signature check above still rejects repeated pages.
+        if (_nextPage > 1 &&
+            merged.length == _playlist.videos.length &&
+            page.videos.isNotEmpty &&
+            _minimumFiltered == 0 &&
+            page.removedByFilter == 0) {
+          throw StateError('The server did not advance the playlist');
+        }
+        // Overlap can consist entirely of removed rows. Without their IDs
+        // only the largest single-page count is guaranteed to be distinct.
+        _consecutiveFiltered = consecutiveFiltered;
+        _minimumFiltered = max(_minimumFiltered, page.removedByFilter);
         _playlist = page.copyWith(
             videos: merged,
             isListed: _sourceRestricted ? false : page.isListed);
         _hasFreshPage = true;
         _nextPage++;
         _complete = _playlist.isLocal ||
-            merged.length + _filtered >= page.videoCount ||
+            merged.length + _minimumFiltered >= page.videoCount ||
             (page.videos.isEmpty && page.removedByFilter == 0);
         _publish();
       }
     } catch (error) {
-      if (_current(generation)) _error = error;
+      if (_fetchProgressively == null
+          ? _current(generation)
+          : _hasOwner(generation)) {
+        _error = error;
+      }
     } finally {
       if (!_ready.isCompleted && generation == _generation) _ready.complete();
       if (!_disposed && generation == _generation) {

@@ -11,6 +11,7 @@ import 'package:logging/logging.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
 import 'package:flutter/widgets.dart';
 
+import '../../downloads/services/download_stop_pending.dart';
 import '../../globals.dart';
 import '../../home/models/db/home_layout.dart';
 import '../../main.dart' show isTv;
@@ -22,6 +23,7 @@ import '../../network/content_link.dart';
 import '../../network/network_proxy.dart';
 import '../../playlists/models/playlist.dart';
 import '../../playlists/models/playlist_reference.dart';
+import '../../player/models/music_playback_trace.dart';
 import '../../player/models/playback_instance_fallback.dart';
 import '../../player/services/watch_local_subtitles.dart';
 import '../../podcasts/services/podcast_library_service.dart';
@@ -30,6 +32,7 @@ import '../../settings/models/db/settings.dart';
 import '../../settings/models/errors/no_server_selected.dart';
 import '../../utils/file_db.dart';
 import '../../utils/interfaces/db.dart';
+import '../../videos/models/watch_video_selection.dart';
 import '../services/android_incoming_links.dart';
 
 part 'app.freezed.dart';
@@ -47,6 +50,8 @@ typedef _ExternalTarget = ({
   AndroidMusicShortcut? shortcut,
   Uri? audio,
 });
+
+enum ProfileRestoreResult { cancelled, opened, importedOnly }
 
 class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
   late final StreamSubscription intentDataStreamSubscription;
@@ -542,8 +547,17 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
       if (isTv) return TvChannelRoute(channelId: link.id);
       return ChannelRoute(channelId: link.id);
     }
-    if (isTv) return TvVideoRoute(videoId: link.id, startAt: link.startAt);
-    return VideoRoute(videoId: link.id, startAt: link.startAt);
+    final selection =
+        link.isShort ? const WatchVideoSelection.fromShortLink() : null;
+    if (isTv) {
+      return TvVideoRoute(
+          videoId: link.id,
+          startAt: link.startAt,
+          selection: selection,
+          playNow: true);
+    }
+    return VideoRoute(
+        videoId: link.id, startAt: link.startAt, selection: selection);
   }
 
   rebuildApp() {
@@ -593,7 +607,7 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
   }
 
   /// Imports independent profiles before activating the archived selection.
-  Future<bool> restoreProfiles({
+  Future<ProfileRestoreResult> restoreProfiles({
     required String profileId,
     required int sessionRevision,
     required Future<String> Function() importProfiles,
@@ -605,7 +619,7 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
         state.sessionRevision != sessionRevision ||
         state.profileId != profileId ||
         db.profileId != profileId) {
-      return false;
+      return ProfileRestoreResult.cancelled;
     }
     final done = Completer<void>();
     _pendingServerSwitch = done.future;
@@ -613,9 +627,17 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
     try {
       final importedId = await importProfiles();
       await PodcastLibraryService.reconcileRefreshSchedule();
-      if (isClosed) return false;
-      await _switchAccount(profileId: importedId, withinSessionOperation: true);
-      return !isClosed && state.profileId == importedId;
+      if (isClosed) return ProfileRestoreResult.cancelled;
+      try {
+        await _switchAccount(
+            profileId: importedId, withinSessionOperation: true);
+      } on DownloadStopPending {
+        // Import has already committed. Repeating it would duplicate profiles.
+        return ProfileRestoreResult.importedOnly;
+      }
+      return !isClosed && state.profileId == importedId
+          ? ProfileRestoreResult.opened
+          : ProfileRestoreResult.cancelled;
     } finally {
       if (!isClosed) setGlobalLoading(false);
       if (identical(_pendingServerSwitch, done.future)) {
@@ -651,10 +673,84 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
     await _switchAccount(profileId: profileId);
   }
 
+  /// Check that a replacement exists before signing out the target. Keep
+  /// other Settings deletions and profile switches out until the mirror agrees.
+  Future<void> deleteServer(Server expected,
+          {required Future<void> Function(Server) revoke}) =>
+      _queueSessionRemoval(() async {
+        if (db.profileId != expected.profileId) return;
+        final owner = db.forProfile(expected.profileId);
+        final accounts = await owner.getServers();
+        final saved = accounts
+            .where((account) =>
+                account.accountId == expected.accountId &&
+                account.url == expected.url)
+            .firstOrNull;
+        if (isClosed || accounts.length < 2 || saved == null) return;
+        await revoke(saved);
+        await owner.deleteServer(saved);
+        if (isClosed || db.profileId != expected.profileId) return;
+        final selected = await owner.getCurrentlySelectedServer();
+        await _switchAccount(
+            profileId: expected.profileId,
+            server: selected,
+            withinSessionOperation: true);
+      });
+
   /// Remove one person's local data after leaving its runtime and revoking its
   /// saved sign-ins. Sharing the switch queue prevents a concurrent selection
   /// from reopening the person between the final checks and deletion.
-  Future<void> deleteProfile(String profileId) async {
+  Future<void> deleteProfile(String profileId) =>
+      _queueSessionRemoval(() async {
+        final profiles = await db.getProfiles();
+        _requireOpen();
+        if (!profiles.any((profile) => profile.id == profileId)) {
+          throw StateError('Profile no longer exists');
+        }
+        if (profiles.length < 2) {
+          throw StateError('At least one profile is required');
+        }
+        final owner = db.forProfile(profileId);
+        final accounts = await owner.getServers();
+        _requireOpen();
+        if (db.profileId == profileId) {
+          final replacement =
+              profiles.firstWhere((profile) => profile.id != profileId);
+          await _switchAccount(
+              profileId: replacement.id, withinSessionOperation: true);
+          _requireOpen();
+        }
+        if (db.profileId == profileId) {
+          throw StateError('Leave this profile before deleting it');
+        }
+        setGlobalLoading(true);
+        // Revalidate shared playback before retiring credentials or storage.
+        await PlaybackInstanceFallback.saveSharing(owner, false);
+        _requireOpen();
+        // If artwork cleanup fails, the profile still has its sign-ins and
+        // background mirror when it is selected again.
+        await _artworkCache.removeProfile(profileId);
+        _requireOpen();
+        for (final account in accounts) {
+          await service.logOutProtected(account);
+          _requireOpen();
+        }
+        // Retire background readers before removing the registry. If cleanup
+        // fails, the profile remains listed so deletion can be retried safely.
+        await _backgroundDatabase.deleteProfile(profileId);
+        _requireOpen();
+        await PlaybackCache.removeProfile(profileId);
+        _requireOpen();
+        await LocalMusicVideoPairings.forgetProfile(profileId);
+        _requireOpen();
+        await const WatchLocalSubtitles().removeProfile(profileId);
+        _requireOpen();
+        RecommendationService.forgetProfile(db, profileId);
+        await db.deleteProfile(profileId);
+        await PodcastLibraryService.reconcileRefreshSchedule();
+      });
+
+  Future<void> _queueSessionRemoval(Future<void> Function() remove) async {
     if (isClosed) return;
     final previous = _pendingServerSwitch;
     final done = Completer<void>();
@@ -663,55 +759,9 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
       if (previous != null) await previous;
       _requireOpen();
       if (state.sessionRecoveryRequired) {
-        throw StateError(
-            'Recover the current session before deleting a profile');
+        throw StateError('Recover the current session before deleting');
       }
-      final profiles = await db.getProfiles();
-      _requireOpen();
-      if (!profiles.any((profile) => profile.id == profileId)) {
-        throw StateError('Profile no longer exists');
-      }
-      if (profiles.length < 2) {
-        throw StateError('At least one profile is required');
-      }
-      final owner = db.forProfile(profileId);
-      final accounts = await owner.getServers();
-      _requireOpen();
-      if (db.profileId == profileId) {
-        final replacement =
-            profiles.firstWhere((profile) => profile.id != profileId);
-        await _switchAccount(
-            profileId: replacement.id, withinSessionOperation: true);
-        _requireOpen();
-      }
-      if (db.profileId == profileId) {
-        throw StateError('Leave this profile before deleting it');
-      }
-      setGlobalLoading(true);
-      // Revalidate shared playback before retiring credentials or storage.
-      await PlaybackInstanceFallback.saveSharing(owner, false);
-      _requireOpen();
-      // If artwork cleanup fails, the profile still has its sign-ins and
-      // background mirror when it is selected again.
-      await _artworkCache.removeProfile(profileId);
-      _requireOpen();
-      for (final account in accounts) {
-        await service.logOutProtected(account);
-        _requireOpen();
-      }
-      // Retire background readers before removing the registry. If cleanup
-      // fails, the profile remains listed so deletion can be retried safely.
-      await _backgroundDatabase.deleteProfile(profileId);
-      _requireOpen();
-      await PlaybackCache.removeProfile(profileId);
-      _requireOpen();
-      await LocalMusicVideoPairings.forgetProfile(profileId);
-      _requireOpen();
-      await const WatchLocalSubtitles().removeProfile(profileId);
-      _requireOpen();
-      RecommendationService.forgetProfile(db, profileId);
-      await db.deleteProfile(profileId);
-      await PodcastLibraryService.reconcileRefreshSchedule();
+      await remove();
     } finally {
       if (!isClosed) setGlobalLoading(false);
       if (identical(_pendingServerSwitch, done.future)) {
@@ -758,6 +808,7 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
       final before = beforeAccountSwitch;
       final after = afterAccountSwitch;
       final navigate = resetNavigation;
+      var prepared = false;
       var reloadStarted = false;
       if (profileId != oldOwner.profileId || state.server != null) {
         _pendingExternalContent = null;
@@ -773,16 +824,18 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
           profileId: pending.profileId,
         );
       }
-      _sessionGeneration++;
       setGlobalLoading(true);
       try {
         await before?.call();
+        prepared = true;
+        _sessionGeneration++;
         _requireOpen();
         await RecommendationService.flushPending();
         RecommendationService.invalidateSession();
         await PlaybackCache.invalidate();
         _requireOpen();
         await db.useProfile(profileId);
+        MusicStartupMeasurements.refreshPrivacy();
         _requireOpen();
         if (saved != null) {
           final latest = owner.getAccount(saved.accountId);
@@ -816,6 +869,10 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
         service.syncHistory();
         return selected;
       } catch (error, stackTrace) {
+        // The download still owns its writer. Retrying the reload here would
+        // wait on the same writer a second time, before ownership has changed.
+        if (!prepared && error is DownloadStopPending) rethrow;
+        if (!prepared) _sessionGeneration++;
         _recoverySelection = oldSelection;
         try {
           await _restoreSession(oldSelection,
@@ -897,13 +954,29 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
         firstIndex: state.firstIndex, keepNavigation: true);
     onInstanceSwitched?.call();
     if (selected != null) {
-      unawaited(_checkSwitchedInstance(owner, selected, generation));
+      unawaited(_refreshSelectedInstance(owner, selected, generation,
+          syncHistory: true));
     }
     return selected;
   }
 
-  Future<void> _checkSwitchedInstance(
-      IDbClient owner, Server selected, int generation) async {
+  /// A slow subscriptions request must not delay the first Android frame.
+  /// The initial history sync is already started by onReady.
+  void scheduleStartupSessionCheck() {
+    final selected = state.server;
+    if (selected == null) return;
+    final generation = _sessionGeneration;
+    final owner = db.forProfile(selected.profileId);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (state.globalLoading || state.sessionRecoveryRequired) return;
+      unawaited(_refreshSelectedInstance(owner, selected, generation,
+          syncHistory: false));
+    });
+  }
+
+  Future<void> _refreshSelectedInstance(
+      IDbClient owner, Server selected, int generation,
+      {required bool syncHistory}) async {
     final api = service;
     bool current() =>
         !isClosed &&
@@ -912,12 +985,13 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
         state.server == selected &&
         db.profileId == owner.profileId;
     try {
+      if (!current()) return;
       await api.validateCurrentSessionSafely();
       if (!current()) return;
       final latest = await _selectedServer(owner);
       if (!current() || latest?.accountId != selected.accountId) return;
       if (selected != latest) emit(state.copyWith(server: latest));
-      await api.syncHistory();
+      if (syncHistory) await api.syncHistory();
     } catch (error, stackTrace) {
       log.warning('Unable to refresh the selected instance', error, stackTrace);
     }
@@ -994,6 +1068,7 @@ class AppCubit extends Cubit<AppState> with WidgetsBindingObserver {
       bool stopRuntime = false}) async {
     if (stopRuntime && !isClosed) await before?.call();
     await db.useProfile(selection.profileId);
+    MusicStartupMeasurements.refreshPrivacy();
     final owner = db.forProfile(selection.profileId);
     final latest = selection.accountId == null
         ? null

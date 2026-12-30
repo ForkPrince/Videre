@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import '../test_player_cubit.dart' show TestMusicRowSelection;
 import 'package:clipious/app/states/app.dart';
 import 'package:clipious/globals.dart';
@@ -8,17 +10,24 @@ import 'package:clipious/music/models/local_music_artist.dart';
 import 'package:clipious/music/models/local_music_browse.dart';
 import 'package:clipious/music/models/local_music_track.dart';
 import 'package:clipious/music/models/music_artist_identity.dart';
+import 'package:clipious/music/models/music_artist_page.dart';
+import 'package:clipious/music/models/music_collection.dart';
 import 'package:clipious/music/models/music_song_tap_queue_scope.dart';
+import 'package:clipious/music/models/music_track.dart';
 import 'package:clipious/music/models/on_device_music_entry.dart';
 import 'package:clipious/music/services/local_music_library.dart';
+import 'package:clipious/music/services/music_catalog_service.dart';
 import 'package:clipious/music/services/music_library_search.dart';
 import 'package:clipious/music/services/music_library_service.dart';
 import 'package:clipious/music/views/components/local_music_folder.dart';
+import 'package:clipious/music/views/components/local_music_detail_song_sort_menu.dart';
 import 'package:clipious/music/views/components/music_fast_scroll.dart';
 import 'package:clipious/music/views/components/music_playing_device_artists.dart';
+import 'package:clipious/music/views/screens/music_artist_search.dart';
 import 'package:clipious/music/views/screens/music_device_artist.dart';
 import 'package:clipious/player/models/local_music_playback.dart';
 import 'package:clipious/player/states/player.dart';
+import 'package:clipious/settings/models/db/server.dart';
 import 'package:clipious/settings/states/settings.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/ided_video.dart';
@@ -30,6 +39,31 @@ import 'package:flutter_test/flutter_test.dart';
 import '../test_settings_cubit.dart';
 
 const _fastScroll = ValueKey('music-fast-scroll');
+
+class _ArtistCatalog extends MusicCatalogService {
+  final requests = <(String, String, int)>[];
+
+  @override
+  Future<MusicArtistSongSearchPage> searchArtistSongs(
+      String artistId, String query, int page,
+      {Server? expectedServer, bool Function()? isCurrent}) async {
+    requests.add((artistId, query, page));
+    return const MusicArtistSongSearchPage();
+  }
+}
+
+class _CountingTitleOrder extends LocalMusicDetailSongOrder {
+  _CountingTitleOrder()
+      : super(field: LocalMusicDetailSongSort.title, descending: true);
+
+  int calls = 0;
+
+  @override
+  List<LocalMusicTrack> order(List<LocalMusicTrack> tracks) {
+    calls++;
+    return super.order(tracks);
+  }
+}
 
 class _App extends Cubit<AppState> implements AppCubit {
   _App() : super(AppState(0, null, HomeLayout(), profileId: db.profileId));
@@ -61,6 +95,8 @@ class _Player extends Cubit<PlayerState>
   bool? lastSongTap;
   bool? lastRetainQueueOrder;
   int playCalls = 0;
+  Completer<void>? holdPlayback;
+  String? admitted;
   final resultSongs = <String>[];
 
   @override
@@ -78,6 +114,9 @@ class _Player extends Cubit<PlayerState>
         isMini: false,
       ));
 
+  void tick(int seconds) =>
+      emit(state.copyWith(position: Duration(seconds: seconds)));
+
   @override
   Future<void> playOnDeviceMusic(List<OnDeviceMusicEntry> tracks,
       {int startIndex = 0,
@@ -88,6 +127,11 @@ class _Player extends Cubit<PlayerState>
       bool songTap = false}) async {
     if (isCurrent?.call() == false) return;
     playCalls++;
+    if (holdPlayback case final held?) {
+      await held.future;
+      if (isCurrent?.call() == false) return;
+      admitted = tracks[startIndex].title;
+    }
     queue = tracks;
     title = queueTitle;
     start = startIndex;
@@ -283,6 +327,170 @@ void main() {
     expect(find.text('Guest reprise'), findsOneWidget);
     expect(find.text('Unclassified releases'), findsOneWidget);
   });
+
+  testWidgets('device artist song typos keep membership and exact titles first',
+      (tester) async {
+    rows[2] =
+        song(3, 'Guest openings', 'Guest Band', 'The Ensemble', sharedAlbumKey);
+    rows[3] = song(4, 'Guest opening', 'Other', 'Other', unrelatedAlbumKey);
+    await show(tester,
+        MusicDeviceArtistIndexPage(selectionId: 'original', library: library));
+    await tester.tap(find.text('Guest Band'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('music-device-artist-search')));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('music-artist-search-query'));
+    await tester.enterText(field, 'Guest openings');
+    await tester.pumpAndSettle();
+    final exact = find.widgetWithText(ListTile, 'Guest openings');
+    final near = find.widgetWithText(ListTile, 'Guest opening');
+    expect(near, findsOneWidget);
+    expect(tester.getTopLeft(exact).dy, lessThan(tester.getTopLeft(near).dy));
+    await tester.enterText(field, 'guest opneing');
+    await tester.pumpAndSettle();
+    expect(player.playCalls, 0);
+    await tester.tap(near);
+    await tester.pumpAndSettle();
+    expect(player.resultSongs, ['Guest opening']);
+    expect(player.queue.single.deviceTrack?.uri, rows.first['uri']);
+    await tester.enterText(field, 'live sesisons');
+    await tester.pumpAndSettle();
+    expect(find.text('No results found.'), findsOneWidget);
+  });
+
+  testWidgets('catalog artist song typos stay local to cached song titles',
+      (tester) async {
+    final previous = musicCatalogService;
+    final catalog = _ArtistCatalog();
+    musicCatalogService = catalog;
+    addTearDown(() => musicCatalogService = previous);
+    const song = MusicTrack(videoId: 'cachedsong1', title: 'Opening');
+    final played = <MusicTrack>[];
+    await show(
+        tester,
+        MusicCatalogArtistSearch(
+          artistId: 'UCartist',
+          artistName: 'Guest Band',
+          server: null,
+          isSourceCurrent: () => true,
+          cachedSongs: const [
+            song,
+            song,
+            MusicTrack(videoId: 'cachedsong3', title: 'Openings'),
+            MusicTrack(
+                videoId: 'cachedsong2', title: 'Intro', albumTitle: 'Opening'),
+          ],
+          cachedReleases: const [
+            MusicCollection(id: 'release', title: 'Opening')
+          ],
+          releaseContinuation: null,
+          needsFirstReleasePage: false,
+          onPlay: (_, track, current) async {
+            if (current()) played.add(track);
+          },
+          onOpenRelease: (_, id) async => fail('Unexpected release'),
+        ));
+    final field = find.byKey(const ValueKey('music-artist-search-query'));
+    await tester.enterText(field, 'opneing');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(catalog.requests, [('UCartist', 'opneing', 1)]);
+    expect(find.text('Opening'), findsOneWidget);
+    expect(find.text('Intro'), findsNothing);
+    expect(played, isEmpty);
+    await tester.tap(find.widgetWithText(ListTile, 'Opening'));
+    await tester.pumpAndSettle();
+    expect(played, [song]);
+
+    await tester.enterText(field, 'Openings');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    final exact = find.widgetWithText(ListTile, 'Openings');
+    final near = find.widgetWithText(ListTile, 'Opening');
+    expect(tester.getTopLeft(exact).dy, lessThan(tester.getTopLeft(near).dy));
+    expect(catalog.requests,
+        [('UCartist', 'opneing', 1), ('UCartist', 'Openings', 1)]);
+  });
+
+  testWidgets('artist search reuses song order across edits and refreshes live',
+      (tester) async {
+    await show(tester,
+        MusicDeviceArtistIndexPage(selectionId: 'original', library: library));
+    await tester.tap(find.text('Guest Band'));
+    await tester.pumpAndSettle();
+    final sort = _CountingTitleOrder();
+    tester
+        .widget<LocalMusicDetailSongSortMenu>(
+            find.byType(LocalMusicDetailSongSortMenu))
+        .onChanged(sort);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('music-device-artist-search')));
+    await tester.pumpAndSettle();
+    final query = find.byKey(const ValueKey('music-artist-search-query'));
+    await tester.enterText(query, 'Guest');
+    await tester.pumpAndSettle();
+    final initialCalls = sort.calls;
+    expect(tester.getTopLeft(find.text('Guest opening')).dy,
+        greaterThan(tester.getTopLeft(find.text('Guest reprise')).dy));
+    for (final text in ['Guest r', 'Guest re', 'Guest rep']) {
+      await tester.enterText(query, text);
+      await tester.pumpAndSettle();
+      expect(find.text('Guest reprise'), findsOneWidget);
+    }
+    expect(sort.calls - initialCalls, 0);
+
+    final aliases = MusicLibraryService.forProfile(db, db.profileId);
+    await tester.runAsync(() => aliases.setArtistAlias(
+        MusicArtistIdentity.device('guest band'), 'Guest alias',
+        isCurrent: () => true));
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(AppBar, 'Guest alias'), findsOneWidget);
+    final reprise =
+        library.visibleTracks.singleWhere((t) => t.title == 'Guest reprise');
+    await tester.runAsync(() => library.hideTrack(reprise));
+    await tester.pumpAndSettle();
+    expect(find.text('Guest reprise'), findsNothing);
+    expect(find.text('No results found.'), findsOneWidget);
+  });
+
+  for (final hideFile in [false, true]) {
+    testWidgets(
+        'Back through artist search and detail keeps the selected file subject to visibility (hidden: $hideFile)',
+        (tester) async {
+      await show(
+          tester,
+          MusicDeviceArtistIndexPage(
+              selectionId: 'original', library: library));
+      await tester.tap(find.text('Guest Band'));
+      await tester.pumpAndSettle();
+      await tester
+          .tap(find.byKey(const ValueKey('music-device-artist-search')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+          find.byKey(const ValueKey('music-artist-search-query')), 'reprise');
+      await tester.pumpAndSettle();
+      player.holdPlayback = Completer<void>();
+      await tester.tap(find.widgetWithText(ListTile, 'Guest reprise'));
+      await tester.pump();
+      expect(player.playCalls, 1);
+      expect(player.admitted, isNull);
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('Guest Band').hitTestable(), findsOneWidget);
+      if (hideFile) {
+        final selected = library.visibleTracks
+            .singleWhere((track) => track.title == 'Guest reprise');
+        await tester.runAsync(() => library.hideTrack(selected));
+      }
+      player.holdPlayback!.complete();
+      await tester.pumpAndSettle();
+      expect(player.admitted, hideFile ? isNull : 'Guest reprise');
+      expect(find.text('Guest Band').hitTestable(), findsOneWidget);
+    });
+  }
 
   testWidgets('browse and play a guest contribution or open its exact release',
       (tester) async {
@@ -857,6 +1065,38 @@ void main() {
     await tester.pumpAndSettle();
     await tester.pageBack();
     await tester.pumpAndSettle();
-    expect(find.byTooltip('Open artist: Live Ensemble'), findsOneWidget);
+    final artist = find.byTooltip('Open artist: Live Ensemble');
+    expect(artist, findsOneWidget);
+
+    final track = source.tracks[1];
+    await show(
+        tester,
+        Scaffold(
+          body: MusicPlayingDeviceArtists(
+            byline: 'Unlinked artist',
+            occurrence: (db.profileId, 0, 0, player.state.currentQueueId),
+            television: false,
+          ),
+        ));
+    final tooltip = tester.widget<Tooltip>(artist);
+    for (final second in [1, 2, 3]) {
+      player.tick(second);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Tooltip>(artist), same(tooltip));
+    }
+    player.showTrack(guest);
+    await tester.pumpAndSettle();
+    expect(find.text('Unlinked artist'), findsOneWidget);
+    player.showTrack(track);
+    await tester.pumpAndSettle();
+    expect(artist, findsOneWidget);
+
+    rows[1] = song(2, track.title, 'Updated', 'Updated', sharedAlbumKey);
+    await source.refresh(force: true);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Open artist: Updated'), findsOneWidget);
+    app.switchSession();
+    await tester.pumpAndSettle();
+    expect(find.text('Unlinked artist'), findsOneWidget);
   });
 }

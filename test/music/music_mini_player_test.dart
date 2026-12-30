@@ -7,16 +7,27 @@ import 'package:clipious/downloads/models/downloaded_video.dart';
 import 'package:clipious/globals.dart';
 import 'package:clipious/home/models/db/home_layout.dart';
 import 'package:clipious/l10n/generated/app_localizations.dart';
+import 'package:clipious/music/models/music_alternate_upload.dart';
 import 'package:clipious/music/models/music_artist.dart';
 import 'package:clipious/music/models/music_artist_identity.dart';
 import 'package:clipious/music/models/music_library_entry.dart';
 import 'package:clipious/music/models/music_lyrics.dart';
+import 'package:clipious/music/models/music_lyrics_match.dart';
 import 'package:clipious/music/models/music_mini_player_preferences.dart';
+import 'package:clipious/music/services/local_music_library.dart';
+import 'package:clipious/music/services/local_music_lyrics_authoring.dart';
 import 'package:clipious/music/services/music_library_service.dart';
+import 'package:clipious/music/services/music_lyrics_corrections.dart';
+import 'package:clipious/music/services/music_lyrics_reader_preferences.dart';
+import 'package:clipious/music/services/music_offline_lyrics.dart';
 import 'package:clipious/music/views/components/music_mini_player.dart';
+import 'package:clipious/network/network_proxy.dart';
 import 'package:clipious/player/models/media_command.dart';
+import 'package:clipious/player/models/local_music_playback.dart';
 import 'package:clipious/player/models/media_event.dart';
 import 'package:clipious/player/models/music_selection_feedback.dart';
+import 'package:clipious/player/models/playback_recovery.dart';
+import 'package:clipious/player/models/recording_playback_failure.dart';
 import 'package:clipious/player/models/backend_playback.dart';
 import 'package:clipious/player/models/backend_recovery.dart';
 import 'package:clipious/player/states/player.dart';
@@ -56,6 +67,11 @@ class _Player extends TestPlayerCubit {
   Duration? sought;
   bool loadingMoreSongs = false;
   IdedVideo? opening;
+  String? automaticHandoff;
+
+  @override
+  bool isAutomaticMusicHandoffTo(String queueId) =>
+      queueId == automaticHandoff || super.isAutomaticMusicHandoffTo(queueId);
 
   @override
   IdedVideo? get openingMusicEntry => opening ?? super.openingMusicEntry;
@@ -158,6 +174,84 @@ void main() {
   }
 
   Finder key(String value) => find.byKey(ValueKey(value));
+
+  Future<void> androidBack(WidgetTester tester) async {
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      SystemChannels.navigation.name,
+      SystemChannels.navigation.codec
+          .encodeMethodCall(const MethodCall('popRoute')),
+      null,
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('Android Back dismisses Details before Music recovery',
+      (tester) async {
+    await pump(tester);
+    const occurrence = MusicSelectionOccurrence(
+        source: 'queue', id: 'next#2', title: 'Next', entry: next);
+    player.musicSelectionFeedback.value = const MusicSelectionStatus(occurrence,
+        failed: true,
+        failure: RecordingPlaybackFailure(
+            error: null, instance: null, stage: RecordingFailureStage.audio));
+    var playerBacks = 0;
+    bool playerBack(bool stopped, RouteInfo info) {
+      playerBacks++;
+      return true;
+    }
+
+    BackButtonInterceptor.add(playerBack, zIndex: 2, ifNotYetIntercepted: true);
+    addTearDown(() => BackButtonInterceptor.remove(playerBack));
+    await tester.pump();
+    await tester.tap(key('music-mini-selection-retry'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Details'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNWidgets(2));
+    await androidBack(tester);
+    expect(playerBacks, 0);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await androidBack(tester);
+    expect(playerBacks, 0);
+    expect(find.byType(AlertDialog), findsNothing);
+  });
+
+  testWidgets('web player cannot open after the failed selection is replaced',
+      (tester) async {
+    const account = Server(url: 'https://instance.example');
+    const channel = MethodChannel('videre/instance_player');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var launches = 0;
+    messenger.setMockMethodCallHandler(channel, (_) async {
+      launches++;
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.runAsync(() => db.useServer(account));
+    await NetworkProxy.instance.initialize(saved: '{}', configureNative: false);
+    await pump(tester);
+    const occurrence = MusicSelectionOccurrence(
+        source: 'queue', id: 'next#2', title: 'Next', entry: next);
+    player.musicSelectionFeedback.value = const MusicSelectionStatus(occurrence,
+        failed: true,
+        failure: RecordingPlaybackFailure(
+            error: null,
+            instance: account,
+            stage: RecordingFailureStage.audio,
+            webPlayerVideoId: 'next0000001'));
+    await tester.pump();
+    await tester.tap(key('music-mini-selection-retry'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Web player'));
+    await tester.pumpAndSettle();
+    expect(find.text('Open once'), findsOneWidget);
+    player.musicSelectionFeedback.value = null;
+    await tester.pump();
+    await tester.tap(find.text('Open once'));
+    await tester.pumpAndSettle();
+    expect(launches, 0);
+    expect(find.text('Web player'), findsNothing);
+  });
 
   testWidgets(
       'pending selection identifies the song while mini transport works',
@@ -538,6 +632,192 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('overlapping scrubs share the current device lyric read',
+      (tester) async {
+    const channel = MethodChannel('com.github.dvbeckwitt.videre/local_music');
+    const tree =
+        'content://com.android.externalstorage.documents/tree/primary%3AMusic';
+    final library = LocalMusicLibrary.instance;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final responses = <Completer<Object?>>[];
+    Map<String, String>? folder;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getFolder':
+          return folder;
+        case 'pickFolder':
+          return folder = {'uri': tree, 'name': 'Music'};
+        case 'checkFolderAccess':
+          return folder != null;
+        case 'listTracks':
+          return [
+            {
+              'uri': '$tree/document/primary%3AMusic%2Ftest.ogg',
+              'title': 'Test',
+              'artist': 'Example',
+              'durationMs': 180000
+            }
+          ];
+        case 'readTrackLyrics':
+          final response = Completer<Object?>();
+          responses.add(response);
+          return response.future;
+        case 'forgetFolder':
+          folder = null;
+      }
+      return null;
+    });
+    addTearDown(() async {
+      await library.disable();
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    expect(await tester.runAsync(library.chooseFolder), isTrue);
+    final track = library.tracks.single;
+    final file = localMusicPlaybackEntry(track, db.profileId);
+    await player.seed(player.state.copyWith(
+        currentlyPlaying: null,
+        offlineVideos: [file],
+        offlineCurrentlyPlaying: file));
+    final authoring = LocalMusicLyricsAuthoring.forTrack(
+        database: db, track: track, isCurrent: () => true)!;
+    const draft = '[00:01.00]Edited during read';
+    const at = Duration(seconds: 2);
+
+    final first = player.prepareMusicSeekLyrics();
+    final second = player.prepareMusicSeekLyrics();
+    await tester.pump();
+    final overlapping = responses.length;
+    expect(
+        await tester.runAsync(() => authoring.save(draft, previousDraft: null)),
+        isTrue);
+    // The audio is readable with no native lyrics. Authored words still apply.
+    for (final response in responses) {
+      response.complete(<String, String>{});
+    }
+    await Future.wait([first, second]);
+    expect(overlapping, 1);
+    expect(player.musicLyricAt(at), 'Edited during read');
+
+    final unreadable = player.prepareMusicSeekLyrics();
+    await tester.pump();
+    expect(responses.length, 2);
+    responses.last.complete(null);
+    await unreadable;
+    expect(player.musicLyricAt(at), isNull);
+    expect(await tester.runAsync(() => authoring.remove(previousDraft: draft)),
+        isTrue);
+
+    final old = player.prepareMusicSeekLyrics();
+    await tester.pump();
+    final oldRead = responses.last;
+    app.changeSession();
+    final current = player.prepareMusicSeekLyrics();
+    await tester.pump();
+    expect(responses.length, 4);
+    responses.last.complete({'sidecar': '[00:01.00]Current session'});
+    await current;
+    oldRead.complete({'sidecar': '[00:01.00]Retired session'});
+    await old;
+    expect(player.musicLyricAt(at), 'Current session');
+
+    final malformed = player.prepareMusicSeekLyrics();
+    await tester.pump();
+    responses.last.complete({'sidecar': 55});
+    await malformed;
+    expect(player.musicLyricAt(at), isNull);
+    expect(player.sought, isNull);
+
+    final revoked = player.prepareMusicSeekLyrics();
+    await tester.pump();
+    await tester.runAsync(library.disable);
+    responses.last.complete({'sidecar': '[00:01.00]Revoked'});
+    await revoked;
+    expect(player.musicLyricAt(at), isNull);
+  });
+
+  testWidgets('seek lyrics use saved timings without advancing the live lyric',
+      (tester) async {
+    final owner = db.forProfile(db.profileId);
+    const lyrics = MusicLyrics.synced([
+      (start: Duration(seconds: 1), text: '試験'),
+      (start: Duration(seconds: 4), text: 'Delta'),
+    ], breakStarts: [
+      Duration(seconds: 2)
+    ], displayTextByCue: {
+      0: '試験\nBeta'
+    });
+    await tester.runAsync(() async {
+      await MusicOfflineLyrics(owner).save(song.videoId, lyrics,
+          track: song.musicMetadata!, durationSeconds: song.lengthSeconds);
+      await MusicLyricsTimingPreference(owner, song.videoId).save(300);
+    });
+    await player.prepareMusicSeekLyrics();
+    expect(player.musicLyricAt(const Duration(milliseconds: 1299)), isNull);
+    expect(player.musicLyricAt(const Duration(milliseconds: 1300)), '試験\nBeta');
+    expect(player.musicLyricAt(const Duration(milliseconds: 2300)), isNull);
+    expect(player.musicLyricAt(const Duration(milliseconds: 4300)), 'Delta');
+    expect(player.currentMusicLyric.value, isNull);
+    expect(player.sought, isNull);
+    app.changeSession();
+    expect(player.musicLyricAt(const Duration(seconds: 5)), isNull);
+
+    final edited = DownloadedVideo(
+        videoId: song.videoId,
+        title: 'Edited download',
+        quality: 'Audio',
+        lengthSeconds: song.lengthSeconds!,
+        musicMetadata: song.musicMetadata,
+        sponsorEditSignature: 'removed-segment');
+    await player.seed(player.state
+        .copyWith(currentlyPlaying: null, offlineCurrentlyPlaying: edited));
+    await player.prepareMusicSeekLyrics();
+    expect(player.musicLyricAt(const Duration(seconds: 5)), isNull);
+
+    // The same queue row can switch to a different audible performance.
+    await player.seed(player.state.copyWith(
+        offlineCurrentlyPlaying: null,
+        currentlyPlaying: const MusicAlternateUpload(next, sameRecording: false)
+            .playbackFor(song)));
+    expect(player.musicLyricAt(const Duration(seconds: 5)), isNull);
+    await player.prepareMusicSeekLyrics();
+    expect(player.musicLyricAt(const Duration(seconds: 5)), isNull);
+    await player.seed(player.state.copyWith(
+        currentlyPlaying: const MusicAlternateUpload(next).playbackFor(song)));
+    await player.prepareMusicSeekLyrics();
+    expect(player.musicLyricAt(const Duration(seconds: 5)), 'Delta');
+
+    await tester.runAsync(() => MusicLyricsCorrections(owner).save(
+        song.videoId, const MusicLyricsCorrection(MusicLyrics.unavailable())));
+    await player.prepareMusicSeekLyrics();
+    expect(player.musicLyricAt(const Duration(seconds: 5)), isNull);
+  });
+
+  testWidgets('seek lyrics honor a resolved cue end, access and occurrence',
+      (tester) async {
+    var permitted = true;
+    player.publishResolvedMusicLyrics(
+        const MusicLyrics.synced([
+          (start: Duration(seconds: 2), text: 'Overlap'),
+          (start: Duration(seconds: 3), text: 'Brief'),
+        ], metadataByCue: {
+          0: MusicLyricCueMetadata(end: Duration(seconds: 6)),
+          1: MusicLyricCueMetadata(end: Duration(seconds: 4)),
+        }),
+        const Duration(seconds: -1),
+        mayRead: () => permitted,
+        sourceChanges: Listenable.merge(const []));
+    await player.prepareMusicSeekLyrics();
+    expect(player.musicLyricAt(const Duration(seconds: 2)), 'Brief');
+    expect(player.musicLyricAt(const Duration(seconds: 3)), 'Overlap');
+    expect(player.musicLyricAt(const Duration(seconds: 5)), isNull);
+    expect(player.currentMusicLyric.value, isNull);
+    permitted = false;
+    expect(player.musicLyricAt(const Duration(seconds: 2)), isNull);
+    permitted = true;
+    await player.seed(player.state.copyWith(currentlyPlaying: next));
+    expect(player.musicLyricAt(const Duration(seconds: 2)), isNull);
+  });
+
   testWidgets('an overflowing lyric keeps its place without Song details',
       (tester) async {
     const lyric = 'This lyric is longer than the space in the compact subtitle';
@@ -720,26 +1000,17 @@ void main() {
 
     BackButtonInterceptor.add(pageBack, zIndex: 1, ifNotYetIntercepted: true);
     addTearDown(() => BackButtonInterceptor.remove(pageBack));
-    Future<void> back() async {
-      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
-        SystemChannels.navigation.name,
-        SystemChannels.navigation.codec
-            .encodeMethodCall(const MethodCall('popRoute')),
-        null,
-      );
-      await tester.pumpAndSettle();
-    }
 
     await tester.tap(key('music-mini-more'));
     await tester.pumpAndSettle();
     expect(key('music-mini-next'), findsOneWidget);
-    await back();
+    await androidBack(tester);
     expect(key('music-mini-next'), findsNothing);
     expect(pageBacks, 0);
     expect(
         tester.widget<IconButton>(key('music-mini-more')).focusNode!.hasFocus,
         isTrue);
-    await back();
+    await androidBack(tester);
     expect(pageBacks, 1);
     expect(player.closeCalls, 0);
   });
@@ -773,6 +1044,20 @@ void main() {
       expect(player.closeCalls, 0);
     });
   }
+
+  testWidgets('a fresh compact action works after the server is renamed',
+      (tester) async {
+    const server = Server(url: 'https://instance.example');
+    app.setServer(server);
+    await pump(tester);
+    app.setServer(server.copyWith(name: 'Renamed'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('music-mini-more'));
+    await tester.pumpAndSettle();
+    await tester.tap(key('music-mini-next'));
+    await tester.pumpAndSettle();
+    expect(player.nextCalls, 1);
+  });
 
   testWidgets('deferred Next does not skip after the queue changes',
       (tester) async {
@@ -911,6 +1196,62 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('mini progress advances without repainting the song and controls',
+      (tester) async {
+    await player.seed(player.state.copyWith(
+        isPlaying: true,
+        mediaEvent: const MediaEvent(state: MediaState.playing)));
+    await pump(tester);
+    await tester.pumpAndSettle();
+    final bar = tester.renderObject(key('music-mini-player'));
+    final page = tester.renderObject<RenderRepaintBoundary>(find
+        .ancestor(
+            of: find.byType(Scaffold), matching: find.byType(RepaintBoundary))
+        .first);
+    page.debugResetMetrics();
+    await player
+        .seed(player.state.copyWith(position: const Duration(seconds: 90)));
+    await tester.pump(Duration.zero, EnginePhase.layout);
+    final repaint = bar.debugNeedsPaint;
+    tester.binding.scheduleFrame();
+    await tester.pump();
+    expect(
+        tester
+            .widget<LinearProgressIndicator>(key('music-mini-progress'))
+            .value,
+        0.5);
+    expect(repaint, isFalse);
+    expect(page.debugAsymmetricPaintCount + page.debugSymmetricPaintCount, 0);
+  });
+
+  testWidgets('a buffered next song does not inherit the last song position',
+      (tester) async {
+    await player
+        .seed(player.state.copyWith(position: const Duration(seconds: 162)));
+    await pump(tester);
+    double? progress() => tester
+        .widget<LinearProgressIndicator>(key('music-mini-progress'))
+        .value;
+    expect(progress(), 0.9);
+
+    player.opening = next;
+    player.automaticHandoff = next.videoId;
+    player.isMusicStandbyBuffered = (_) => true;
+    await player
+        .seed(player.state.copyWith(position: const Duration(seconds: 171)));
+    await tester.pump();
+    expect(find.text('Next'), findsOneWidget);
+    expect(player.state.currentlyPlaying, song);
+    expect(player.isMusicPlaybackLoading, isFalse);
+    expect(progress(), 0.0);
+
+    player.opening = null;
+    await player.seed(player.state.copyWith(
+        currentlyPlaying: next, position: const Duration(seconds: 18)));
+    await tester.pump();
+    expect(progress(), 0.1);
+  });
 
   testWidgets('single-song playback leaves room instead of a dead next button',
       (tester) async {

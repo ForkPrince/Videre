@@ -2,6 +2,7 @@ import 'package:clipious/music/models/music_card_origin.dart';
 import 'package:clipious/music/models/music_track.dart';
 import 'package:clipious/music/views/components/music_card_playback.dart';
 import 'package:clipious/music/views/components/music_selection_row.dart';
+import 'package:clipious/music/views/components/music_song_artists.dart';
 import 'package:clipious/music/views/components/music_song_hold.dart';
 import 'package:clipious/music/views/components/community_music_artwork.dart';
 import 'package:clipious/utils/models/image_object.dart';
@@ -15,11 +16,13 @@ class MusicCatalogCard extends StatefulWidget {
   final String? subtitle;
   final List<ImageObject> thumbnails;
   final MusicTrack? song;
+  final bool Function()? canOpenArtists;
   final VoidCallback onOpen;
   final VoidCallback? onLongPress;
   final VoidCallback? onSelect;
   final bool? selected;
   final bool artist;
+  final bool compact;
   final Widget? badge;
   final bool showPlayIndicator;
   final MusicCardOrigin? cardOrigin;
@@ -29,12 +32,14 @@ class MusicCatalogCard extends StatefulWidget {
     required this.title,
     this.thumbnails = const [],
     this.song,
+    this.canOpenArtists,
     required this.onOpen,
     this.onLongPress,
     this.onSelect,
     this.selected,
     this.subtitle,
     this.artist = false,
+    this.compact = false,
     this.badge,
     this.showPlayIndicator = false,
     this.cardOrigin,
@@ -42,6 +47,17 @@ class MusicCatalogCard extends StatefulWidget {
 
   @override
   State<MusicCatalogCard> createState() => _MusicCatalogCardState();
+
+  /// Square artwork, two title lines and one artist line, with room for
+  /// text rounding at non-integer accessibility scales.
+  static double compactHeight(BuildContext context, double width) {
+    final text = Theme.of(context).textTheme;
+    final scaler = MediaQuery.textScalerOf(context);
+    return width +
+        12 +
+        scaler.scale(text.bodyMedium!.fontSize!) * 1.3 * 2 +
+        scaler.scale(text.bodySmall!.fontSize!) * 1.3;
+  }
 }
 
 class _MusicCatalogCardState extends State<MusicCatalogCard> {
@@ -51,6 +67,11 @@ class _MusicCatalogCardState extends State<MusicCatalogCard> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
+    final compact = widget.compact;
+    final title =
+        compact ? theme.textTheme.bodyMedium : theme.textTheme.bodyLarge;
+    final subtitle =
+        compact ? theme.textTheme.bodySmall : theme.textTheme.bodyMedium;
     final radius = BorderRadius.circular(widget.artist ? 1000 : 6);
     final origin = widget.cardOrigin;
     final playing = origin == null || widget.selected != null
@@ -81,14 +102,14 @@ class _MusicCatalogCardState extends State<MusicCatalogCard> {
               );
     final playbackIcon = ExcludeSemantics(
       child: CircleAvatar(
-        radius: 18,
+        radius: compact ? 14 : 18,
         backgroundColor:
             playing == null ? Colors.black54 : colors.primaryContainer,
         foregroundColor:
             playing == null ? Colors.white : colors.onPrimaryContainer,
         child: Icon(
             playing == true ? Icons.pause_rounded : Icons.play_arrow_rounded,
-            size: 22),
+            size: compact ? 18 : 22),
       ),
     );
     final content = Semantics(
@@ -107,7 +128,9 @@ class _MusicCatalogCardState extends State<MusicCatalogCard> {
           onLongPress: widget.onLongPress,
           onFocusChange: (focused) {
             setState(() => _focused = focused);
-            if (focused) {
+            // The grid's focus traversal already keeps the active cell in
+            // view. Centering a cell horizontally would unalign its page.
+            if (focused && !compact) {
               Scrollable.ensureVisible(context, alignment: 0.5);
             }
           },
@@ -138,8 +161,9 @@ class _MusicCatalogCardState extends State<MusicCatalogCard> {
                     if (widget.selected == null &&
                         (widget.showPlayIndicator || playing != null))
                       PositionedDirectional(
-                        end: 8,
-                        bottom: 8,
+                        start: compact ? 5 : null,
+                        end: compact ? null : 8,
+                        bottom: compact ? 5 : 8,
                         child: song != null && origin?.entryId != null
                             ? MusicSelectionRowIndicator(
                                 occurrence:
@@ -153,20 +177,31 @@ class _MusicCatalogCardState extends State<MusicCatalogCard> {
                 const SizedBox(height: 6),
                 Text(
                   widget.title,
-                  style: theme.textTheme.bodyLarge
-                      ?.copyWith(height: 1.3, fontWeight: FontWeight.w700),
+                  style:
+                      title?.copyWith(height: 1.3, fontWeight: FontWeight.w700),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
                 if (widget.subtitle?.isNotEmpty == true) ...[
                   const SizedBox(height: 2),
-                  Text(
-                    widget.subtitle!,
-                    style: theme.textTheme.bodyMedium
-                        ?.copyWith(color: colors.onSurfaceVariant, height: 1.3),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
+                  if (song != null &&
+                      widget.selected == null &&
+                      widget.canOpenArtists != null &&
+                      song.artistCredits.isNotEmpty)
+                    MusicSongArtists(
+                      credits: song.artistCredits,
+                      isCurrent: widget.canOpenArtists!,
+                      style: subtitle?.copyWith(
+                          color: colors.onSurfaceVariant, height: 1.3),
+                    )
+                  else
+                    Text(
+                      widget.subtitle!,
+                      style: subtitle?.copyWith(
+                          color: colors.onSurfaceVariant, height: 1.3),
+                      maxLines: compact ? 1 : 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                 ],
               ],
             ),
@@ -180,14 +215,17 @@ class _MusicCatalogCardState extends State<MusicCatalogCard> {
         children: [
           card,
           PositionedDirectional(
-            top: 8,
-            start: 8,
-            end: 8,
+            top: compact ? 0 : 8,
+            start: compact ? 0 : 8,
+            end: compact ? 0 : 8,
             child: Align(
               alignment: AlignmentDirectional.topEnd,
               child: IconButtonTheme(
                 data: IconButtonThemeData(
                     style: IconButton.styleFrom(
+                        iconSize: compact ? 20 : null,
+                        minimumSize: compact ? const Size.square(32) : null,
+                        padding: compact ? const EdgeInsets.all(6) : null,
                         backgroundColor: colors.surfaceContainerHigh,
                         foregroundColor: colors.onSurface)),
                 child: badge,
@@ -205,8 +243,16 @@ class MusicCatalogShelf extends StatelessWidget {
   final int itemCount;
   final IndexedWidgetBuilder itemBuilder;
 
+  final bool compact;
+  final int maxRows;
+
   const MusicCatalogShelf(
-      {super.key, required this.itemCount, required this.itemBuilder});
+      {super.key,
+      required this.itemCount,
+      required this.itemBuilder,
+      this.compact = false,
+      this.maxRows = 1})
+      : assert(maxRows > 0);
 
   @override
   Widget build(BuildContext context) {
@@ -214,12 +260,35 @@ class MusicCatalogShelf extends StatelessWidget {
       final width = constraints.maxWidth < 600 ? 128.0 : 160.0;
       final scaler = MediaQuery.textScalerOf(context);
       final text = Theme.of(context).textTheme;
-      final height = width +
-          16 +
-          scaler.scale(text.bodyLarge!.fontSize!) * 1.3 * 2 +
-          scaler.scale(text.bodyMedium!.fontSize!) * 1.3 * 2;
+      final height = compact
+          ? MusicCatalogCard.compactHeight(context, width)
+          : width +
+              16 +
+              scaler.scale(text.bodyLarge!.fontSize!) * 1.3 * 2 +
+              scaler.scale(text.bodyMedium!.fontSize!) * 1.3 * 2;
       // A real nested horizontal scrollable owns shelf drags, including at its
       // ends, so a gesture on artwork cannot switch the enclosing app page.
+      if (maxRows > 1) {
+        final rows = itemCount.clamp(1, maxRows);
+        final gap = compact ? 12.0 : 24.0;
+        return SizedBox(
+          height: rows * height + (rows - 1) * gap,
+          child: GridView.builder(
+            primary: false,
+            scrollDirection: Axis.horizontal,
+            padding: EdgeInsets.zero,
+            physics: const AlwaysScrollableScrollPhysics(),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: rows,
+              mainAxisExtent: width,
+              mainAxisSpacing: gap,
+              crossAxisSpacing: gap,
+            ),
+            itemCount: itemCount,
+            itemBuilder: itemBuilder,
+          ),
+        );
+      }
       return SizedBox(
         height: height,
         child: ListView.separated(
@@ -227,7 +296,7 @@ class MusicCatalogShelf extends StatelessWidget {
           scrollDirection: Axis.horizontal,
           physics: const AlwaysScrollableScrollPhysics(),
           itemCount: itemCount,
-          separatorBuilder: (_, __) => const SizedBox(width: 24),
+          separatorBuilder: (_, __) => SizedBox(width: compact ? 12 : 24),
           itemBuilder: (context, index) => SizedBox(
             width: width,
             child: itemBuilder(context, index),

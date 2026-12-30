@@ -3,7 +3,10 @@ import 'dart:async';
 import 'package:clipious/globals.dart';
 import 'package:clipious/music/models/music_track.dart';
 import 'package:clipious/music/services/music_catalog_service.dart';
+import 'package:clipious/music/services/music_recommendation_playability.dart';
 import 'package:clipious/music/services/music_song_radio.dart';
+import 'package:clipious/network/http_request_cancellation.dart';
+import 'package:clipious/player/models/music_startup_priority.dart';
 import 'package:clipious/player/models/playback_instance_fallback.dart';
 import 'package:clipious/settings/models/db/video_filter.dart';
 import 'package:clipious/settings/models/errors/invidious_service_error.dart';
@@ -11,6 +14,8 @@ import 'package:clipious/settings/models/errors/no_server_selected.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/videos/models/video.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'music_recommendation_playability_fixture.dart';
 
 const _artist = 'UC0123456789012345678901';
 const _relatedArtist = 'UCabcdefghijklmnopqrstuv';
@@ -52,12 +57,38 @@ class _Catalog extends MusicCatalogService {
   }
 }
 
+class _ProgressiveCatalog extends _Catalog {
+  final Future<void> releaseFinal;
+
+  final Future<void>? nextSnapshot;
+
+  _ProgressiveCatalog(this.releaseFinal, {this.nextSnapshot});
+
+  @override
+  Future<List<MusicTrack>> getRelatedToSong(Video seed,
+      {required bool Function() isCurrent,
+      bool includePlaybackWindow = false,
+      Set<String> excludeVideoIds = const {},
+      void Function()? onInstanceFailure,
+      void Function(List<MusicTrack>)? onPartialResults,
+      void Function()? onProgress}) async {
+    if (nextSnapshot case final next?) {
+      onPartialResults?.call(related.take(1).toList());
+      await next;
+    }
+    onPartialResults?.call(related);
+    await releaseFinal;
+    return related;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late _Catalog catalog;
 
   setUp(() async {
     db = await SembastSqfDb.createInMemory();
+    usePlayableMusicFixtures(db);
     catalog = _Catalog();
   });
   tearDown(() async => db.close());
@@ -82,13 +113,17 @@ void main() {
     Video? seed,
     Iterable<MusicTrack> Function(Iterable<MusicTrack>)? eligible,
     void Function()? onInstanceFailure,
+    void Function(List<Video>)? onPartialResults,
+    void Function()? onProgress,
   }) =>
       loadMusicSongRadioCandidates(seed ?? _track(0, artist: _artist).toVideo(),
           catalog: catalog,
           excludeVideoIds: excluded,
           isCurrent: () => true,
           eligible: eligible ?? (tracks) => tracks,
-          onInstanceFailure: onInstanceFailure);
+          onInstanceFailure: onInstanceFailure,
+          onPartialResults: onPartialResults,
+          onProgress: onProgress);
 
   test('a refill excludes the entire queue before its admission budget',
       () async {
@@ -100,6 +135,28 @@ void main() {
     expect(catalog.artistRequests, isEmpty);
   });
 
+  test('upcoming and restricted rows cannot consume a limited radio lane',
+      () async {
+    const upcoming = MusicTrack(
+        videoId: 'upcoming001',
+        title: 'Upcoming',
+        durationSeconds: 0,
+        isUpcoming: true,
+        premiereTimestamp: 1900000000);
+    const private =
+        MusicTrack(videoId: 'private0001', title: 'Private', isListed: false);
+    const premium =
+        MusicTrack(videoId: 'premium0001', title: 'Premium', premium: true);
+    expect(upcoming.toVideo().isUpcoming, isTrue);
+    expect(upcoming.toVideo().premiereTimestamp, upcoming.premiereTimestamp);
+    expect(premium.toVideo().premium, isTrue);
+    catalog.related
+        .addAll([upcoming, private, premium, _track(1), _track(2), _track(3)]);
+    expect(ids(await refill(eligible: (rows) => rows.take(3))),
+        trackIds([1, 2, 3]));
+    expect(catalog.artistRequests, isEmpty);
+  });
+
   test('queued rows leave room for the artist fallback', () async {
     catalog.related.addAll([_track(1), _track(2), _track(3)]);
     catalog.artistSongs.addAll([_track(0), _track(1), _track(3), _track(4)]);
@@ -108,6 +165,153 @@ void main() {
     expect(catalog.artistRequests, [
       [_artist]
     ]);
+  });
+
+  test('metadata-only related songs leave room for verified substitutes',
+      () async {
+    usePlayableMusicFixtures(db,
+        verify: (song) async => !trackIds([1, 2, 3]).contains(song.videoId));
+    catalog.related.addAll([_track(1), _track(2), _track(3)]);
+    catalog.artistSongs.addAll([_track(4), _track(5), _track(6)]);
+    expect(ids(await refill()), trackIds([4, 5, 6]));
+    expect(catalog.artistRequests, [
+      [_artist]
+    ]);
+  });
+
+  for (final separateSnapshots in [false, true]) {
+    test(
+        'radio publishes a ready song during a slower probe (separate snapshots: $separateSnapshots)',
+        () async {
+      final firstStarted = Completer<void>();
+      final releaseFirst = Completer<bool?>();
+      final ready = Completer<void>();
+      final releaseFinal = Completer<void>();
+      catalog = _ProgressiveCatalog(releaseFinal.future,
+          nextSnapshot: separateSnapshots ? firstStarted.future : null)
+        ..related.addAll([_track(1), _track(2)]);
+      final attempts = <String>[];
+      usePlayableMusicFixtures(db, verify: (song) async {
+        attempts.add(song.videoId);
+        if (song.videoId == _track(1).videoId) {
+          firstStarted.complete();
+          return releaseFirst.future;
+        }
+        return true;
+      });
+      final published = <Video>[];
+      final loading = refill(
+          seed: _track(0).toVideo(),
+          onPartialResults: (songs) {
+            published.addAll(songs);
+            if (!ready.isCompleted) ready.complete();
+          });
+      try {
+        await ready.future.timeout(const Duration(seconds: 2));
+        expect(ids(published), trackIds([2]));
+      } finally {
+        releaseFirst.complete(true);
+        releaseFinal.complete();
+      }
+      expect(ids(await loading), trackIds([2, 1]));
+      expect(ids(published), trackIds([2, 1]));
+      expect(attempts, trackIds([1, 2]));
+    });
+  }
+
+  test('the final radio phase probes songs skipped by a partial deadline',
+      () async {
+    final bothProbesStarted = Completer<void>();
+    catalog = _ProgressiveCatalog(bothProbesStarted.future)
+      ..related.addAll([_track(1), _track(2), _track(3)]);
+    final stalled = Completer<bool?>();
+    final attempts = <String>[];
+    final offered = <Video>[];
+    usePlayableMusicFixtures(db, verify: (song) {
+      attempts.add(song.videoId);
+      if (attempts.length == 2) bothProbesStarted.complete();
+      return song.videoId == _track(3).videoId
+          ? Future.value(true)
+          : stalled.future;
+    });
+
+    // The cumulative final page is already waiting while both probe slots
+    // stay occupied to the partial phase's production deadline.
+    final finalRows = await refill(
+        seed: _track(0).toVideo(), onPartialResults: offered.addAll);
+    expect(ids(finalRows), trackIds([3]));
+    expect(ids(offered), trackIds([3]));
+    expect(attempts, trackIds([1, 2, 3]));
+  });
+
+  test('the final radio phase retries a probe preempted by selected playback',
+      () async {
+    final releaseFinal = Completer<void>();
+    catalog = _ProgressiveCatalog(releaseFinal.future)
+      ..related.addAll([_track(1), _track(2)]);
+    final owner = Object();
+    final request = Object();
+    addTearDown(() => MusicStartupPriority.end(owner, request));
+    var probeCount = 0;
+    var cancelled = false;
+    final offered = <Video>[];
+    void resumeWhenReady() {
+      if (cancelled && offered.isNotEmpty && !releaseFinal.isCompleted) {
+        expect(ids(offered), trackIds([2]));
+        expect(MusicStartupPriority.active.value, isTrue);
+        releaseFinal.complete();
+        scheduleMicrotask(() => MusicStartupPriority.end(owner, request));
+      }
+    }
+
+    final policy = MusicRecommendationPlayability.installForTesting(db,
+        preflight: (song, server, current) async {
+      if (song.videoId == _track(2).videoId) return true;
+      if (++probeCount > 1) {
+        expect(MusicStartupPriority.active.value, isFalse);
+        return true;
+      }
+      final aborted = Completer<bool?>();
+      final detach = HttpRequestCancellation.current!.onCancel(() {
+        cancelled = true;
+        aborted.complete(null);
+        resumeWhenReady();
+      });
+      try {
+        MusicStartupPriority.begin(owner, request);
+        return await aborted.future;
+      } finally {
+        detach();
+      }
+    });
+    await policy.filter([_track(2).toVideo()], toVideo: (song) => song);
+
+    final finalRows = await refill(
+        seed: _track(0).toVideo(),
+        onPartialResults: (rows) {
+          offered.addAll(rows);
+          resumeWhenReady();
+        });
+    expect(ids(finalRows), trackIds([2, 1]));
+    expect(ids(offered), trackIds([2, 1]));
+    expect(probeCount, 2);
+  });
+
+  test('repeated cumulative rows report settled cache evidence only once',
+      () async {
+    final releaseFinal = Completer<void>();
+    catalog = _ProgressiveCatalog(releaseFinal.future)..related.add(_track(1));
+    final policy = MusicRecommendationPlayability.forProfile(db, db.profileId);
+    await policy.filter([_track(1).toVideo()], toVideo: (song) => song);
+    var advances = 0;
+    final finalRows = await refill(
+        seed: _track(0).toVideo(),
+        onPartialResults: (rows) => releaseFinal.complete(),
+        onProgress: () => advances++);
+    expect(ids(finalRows), trackIds([1]));
+    // One cached recording and one completed catalog read. Its final
+    // cumulative snapshot contains no new verification evidence.
+    expect(advances, 2);
   });
 
   for (final filterSeed in [true, false]) {

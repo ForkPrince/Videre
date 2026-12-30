@@ -6,6 +6,7 @@
   "profiles": "Profiles",
   "downloadSignInRequired": "Sign in to this download’s account, then retry.",
   "profileRecoveryRequired": "Your library could not be reopened. Retry to safely restore your profile.",
+  "startupRecoveryRequired": "Videre could not finish starting.",
   "addProfile": "Add profile",
   "renameProfile": "Rename profile",
   "deleteProfile": "Delete profile",
@@ -674,6 +675,27 @@
   "@audio": {
     "description": "Name TV ui audio settings"
   },
+  "audioLanguage": "Audio language",
+  "audioPlayingNow": "Playing now · {track}",
+  "@audioPlayingNow": {
+    "placeholders": {"track": {"type": "String"}}
+  },
+  "audioOriginal": "Original audio",
+  "audioLanguageScope": "Your choice applies to future videos when available.",
+  "audioThisVideoOnly": "Only for this video",
+  "audioLanguageUnavailable": "Preferred audio unavailable · Playing video default",
+  "audioNamedLanguageUnavailable": "{language} unavailable · Playing video default",
+  "@audioNamedLanguageUnavailable": {
+    "placeholders": {"language": {"type": "String"}}
+  },
+  "audioSwitching": "Switching audio…",
+  "audioChecking": "Checking audio languages…",
+  "audioCheckOther": "Check other audio tracks",
+  "audioCheckFailed": "Could not check other audio tracks",
+  "audioSingleTrack": "Only one audio track is available.",
+  "audioTracksUnknown": "Audio language information is unavailable.",
+  "audioRetry": "Retry",
+  "audioLanguageDefault": "Video default",
   "subtitles": "Subtitles",
   "@subtitles": {
     "description": "Name of TV ui subtitles settings"
@@ -765,7 +787,7 @@
       }
     }
   },
-  "returnYoutubeUrlValidation": "Url must start with http:// or https://",
+  "returnYoutubeUrlValidation": "Enter an HTTP or HTTPS server URL without a query or fragment.",
   "@returnYoutubeUrlValidation": {
     "description": "error message for invalid custom url for return to youtube"
   },
@@ -941,6 +963,25 @@
   "@appLogsDescription": {
     "description": "Description of the app log settings"
   },
+  "musicStartupMeasurements": "Music startup measurements",
+  "musicStartupMeasurementsHelp": "Timing starts at selection and counts songs that went on to play. Ready measures when the app first sees that the decoder can play. Progress checks can lag the sound by a few seconds. P95 is the time within which 95% of samples reached that stage. Measurements stay in memory for this session.",
+  "musicStartupMeasurementsPaused": "Measurements are unavailable while Music history is paused.",
+  "musicStartupMeasurementsStart": "Start measuring",
+  "musicStartupMeasurementsStop": "Stop and clear",
+  "musicStartupMeasurementsRecent": "Recent attempts · up to 120",
+  "musicStartupMeasurementsOutcomes": "{completed} completed · {failed} failed · {abandoned} abandoned · {ended} ended before progress",
+  "@musicStartupMeasurementsOutcomes": {"placeholders": {"completed": {"type": "int"}, "failed": {"type": "int"}, "abandoned": {"type": "int"}, "ended": {"type": "int"}}},
+  "musicStartupMeasurementsLatency": "{label} · {count, plural, =1 {1 sample} other {{count} samples}}\nAverage {average} ms · Median {median} ms · P95 {p95} ms",
+  "@musicStartupMeasurementsLatency": {"placeholders": {"label": {"type": "String"}, "count": {"type": "int"}, "average": {"type": "String"}, "median": {"type": "String"}, "p95": {"type": "String"}}},
+  "musicStartupMeasurementsReady": "First decoder ready",
+  "musicStartupMeasurementsProgress": "First playback progress",
+  "musicStartupMeasurementsStandby": "Standby source",
+  "musicStartupMeasurementsPrewarmed": "Prewarmed decoder",
+  "musicStartupMeasurementsFresh": "Fresh decoder",
+  "musicStartupMeasurementsUnknown": "Decoder state unknown",
+  "musicStartupMeasurementsPreloads": "Metadata preloads · this session",
+  "musicStartupMeasurementsPreloadCounts": "{started} started · {readyUsed} used when ready · {joined} joined while loading · {joinedUsed} used after joining · {unused} unused · {pending} pending",
+  "@musicStartupMeasurementsPreloadCounts": {"placeholders": {"started": {"type": "int"}, "readyUsed": {"type": "int"}, "joined": {"type": "int"}, "joinedUsed": {"type": "int"}, "unused": {"type": "int"}, "pending": {"type": "int"}}},
   "copyToClipBoard": "Copy to clipboard",
   "@copyToClipBoard": {
     "description": "Text to copy something to clipboard"
@@ -995,6 +1036,8 @@
   "@videoFilterValue": {
     "description": "Label for filter value"
   },
+  "videoFilterInvalidPattern": "Enter a valid regular expression.",
+  "videoFilterInvalidLength": "Enter a whole number of seconds.",
   "save": "Save",
   "@save": {
     "description": "Text for save action"
@@ -1277,6 +1320,10 @@
   "@distractionFreeModeDescription": {
     "description": "Description for distraction free mode"
   },
+  "hideSuggestedVideos": "Hide suggested videos",
+  "hideSuggestedVideosDescription": "Keep comments available. Hide related videos and stop adding them to the queue.",
+  "hideSuggestedVideosTvDescription": "Hide related videos and stop adding them to the queue.",
+  "hideSuggestedVideosOverride": "Turn off Distraction free mode to choose this separately.",
   "hideCommentsByDefault": "Hide comments by default",
   "@hideCommentsByDefault": {
     "description": "Title for the setting that blurs comment previews"
@@ -1742,6 +1789,7 @@
   "downloadCheckSpace": "Check space and resume",
   "downloadFreeSpaceToResume": "Free up storage space, then try again.",
   "downloadPaused": "Paused",
+  "downloadStopPending": "Still waiting for the current operation to stop. Try again in a moment.",
   "downloadRetryWaiting": "Waiting to retry automatically…",
   "downloadRetryWithoutSponsorBlock": "Retry without SponsorBlock",
   "downloadExistingSponsorChoice": "{count, plural, one{An existing download uses a different SponsorBlock choice.} other{{count} existing downloads use a different SponsorBlock choice.}} To change a download, turn off Keep offline for any playlists holding it, then remove it from Downloads and download it again.",
@@ -1784,6 +1832,7 @@
   "fullBackupUnsupported": "This full backup format is unavailable in this version of Videre.",
   "fullBackupTooLarge": "This encrypted backup exceeds the 10 MiB file limit.",
   "fullBackupRestored": "Profiles and instance settings restored.",
+  "fullBackupOpenLater": "Once the download stops, select a restored profile from the profile picker.",
   "fullBackupSignInIncomplete": "Profiles restored. Some protected instances may need a fresh sign-in.",
   "importBackup": "Restore or import subscriptions",
   "backupDescription": "Save your local subscriptions, playlists, history, filters and preferences. Logins and downloaded files are excluded.",
@@ -1811,6 +1860,8 @@
   "connectionHelpDescription": "Check your internet connection, then test your instance. If it is unavailable, choose another saved instance or add one.",
   "instanceAccountSeparation": "Accounts belong to individual instances. Switching does not move your account or sign you in elsewhere.",
   "instanceReachable": "The video API responded. Return and retry playback; the stream or video may still be unavailable.",
+  "instanceMissingStreams": "The server returned video details without usable streams. Try another instance. If you run this server, check that Invidious Companion is configured and responding.",
+  "instanceIncompleteStreams": "The API reported zero duration and no audio or video formats. The DASH link may still work. If playback fails on several videos, try another instance or ask the operator to check Invidious Companion and its proxy.",
   "instanceProbeStatsFailed": "The instance statistics check failed.",
   "instanceProbeMetadataFailed": "The statistics check passed. The video metadata check failed.",
   "instanceProbeStatsHtml": "The instance returned a browser page instead of Invidious statistics.",
@@ -1826,6 +1877,10 @@
   "instanceBrowserChallengeHelp": "This instance returned a browser page instead of video data. Try opening it in your browser, or choose another instance.",
   "instanceInvalidResponseHelp": "This instance returned empty or invalid video data. Retry, or choose another instance.",
   "openInBrowser": "Open in browser",
+  "instanceWebPlayer": "Web player",
+  "instanceWebPlayerWarning": "Videre’s privacy controls don’t apply in this tab. Your browser uses its own connection and cookies. The instance, Google or other sites you haven’t approved may see your IP address and video ID. Videre won’t send your saved login.",
+  "instanceWebPlayerOnce": "Open once",
+  "instanceWebPlayerUnavailable": "Videre could not open a browser tab.",
   "externalLinkTitle": "External link",
   "externalLinkBlocked": "This link cannot be opened from Videre. Direct YouTube connections and unsupported link types are disabled.",
   "contentLinkUnavailable": "[Link unavailable]",
@@ -1847,6 +1902,16 @@
   "setupAddressDescription": "Paste a public address or enter your own server. We will test it before saving.",
   "setupInstanceAvailability": "Public instances can be busy or unavailable. You can switch later in Settings → Instances → Manage saved accounts. Accounts stay with the instance where you created them.",
   "setupTvDescription": "Videre uses an Invidious instance to find and play videos. No account is required. Enter a public instance address or your own server below.",
+  "watchOutputPicker": "Playback output",
+  "watchOutputThisDevice": "This device",
+  "watchCastFcastAddress": "FCast receiver IP address",
+  "watchCastLooking": "Looking for receivers on this network…",
+  "watchCastDiscoveryUnavailable": "Receiver discovery is unavailable on this network.",
+  "watchCastUnsupportedVideo": "This video has no compatible H.264 and AAC streams for this receiver.",
+  "watchCastUnsupportedRoute": "This video’s connection requires phone-only access. Choose an instance that supports casting.",
+  "watchCastUnsupportedReceiver": "This receiver requires a different FCast protocol version or network connection.",
+  "watchCastNoProgress": "The receiver could not start video. Playback stays on this device.",
+  "watchCastConnectionLost": "The receiver disconnected.",
   "remoteControlTitle": "Send to TV / remote control",
   "remoteInstructions": "Use Videre on both devices, on a trusted local Wi-Fi network. Commands use unencrypted local HTTP. Keep Videre in the foreground.",
   "remoteReceiveHere": "Receive on this device",
@@ -1885,7 +1950,7 @@
   "musicHistoryPauseRecording": "Pause Music history",
   "musicHistoryPauseRecordingHelp": "Control whether this profile stores new Music plays on this device.",
   "musicHistoryRecommendationLearning": "Learn from Music activity",
-  "musicHistoryRecommendationLearningHelp": "Use Music activity to personalize recommendations on this device.",
+  "musicHistoryRecommendationLearningHelp": "Use your Music listens, saves, playlist adds, and repeated early skips to personalize recommendations on this device. Repeated searches can also help when Search history is on.",
   "combinedDeviceHistory": "All history on this device",
   "combinedServerHistory": "All history on your server",
   "clearVideoPlaybackHistory": "Remove all entries from this profile’s Video history on this device?",
@@ -1966,6 +2031,7 @@
   "backendReadyPaused": "Backend ready · Paused",
   "backendPlaybackResumed": "Playback resumed",
   "backendRecoveryFailed": "Couldn’t resume playback",
+  "playbackNetworkOffline": "Network connection lost. Reconnect and retry playback.",
   "playbackUnnamedInstance": "This instance",
   "playbackRecordingLoadFailed": "{instance} couldn’t load this recording.",
   "@playbackRecordingLoadFailed": {"placeholders": {"instance": {"type": "String"}}},
@@ -2172,6 +2238,7 @@
   "nerdVpnKeySetupSteps": "Open NerdVPN in your browser, sign in, and enable API access in preferences once approved. Paste the key here.",
   "nerdVpnKeySetupHelp": "Videre tests the key before saving it for browsing and playback. To sync your library later, choose Sign in to NerdVPN in this account’s settings. Your browser uses its own network and privacy settings.",
   "subtitlesUnavailable": "Subtitles unavailable. Retry or choose another track or instance.",
+  "subtitlesUnavailableCompact": "Subtitles unavailable",
   "music": "Music",
   "musicSongs": "Songs",
   "musicCollectionDetailsPane": "Collection details",
@@ -2240,6 +2307,7 @@
   "musicArtistSongsLoadFailed": "Couldn’t load this artist’s songs on {instance}.",
   "@musicArtistSongsLoadFailed": {"placeholders": {"instance": {"type": "String"}}},
   "musicTopicUploadsUnavailable": "This instance has no uploads available for this Topic channel.",
+  "musicSearchAllVideosForArtist": "Search all videos for this artist",
   "musicTopicSearchSongs": "Search music by artist name",
   "musicSaveToPlaylist": "Save to playlist",
   "musicDownloadAudio": "Download audio",
@@ -2364,6 +2432,10 @@
   "musicTransitionFade": "Fade out then in",
   "musicTransitionCrossfade": "Crossfade",
   "musicTransitionCrossfadeHelp": "Fade in the next song while the current song fades out.",
+  "musicManualReadyCrossfade": "Crossfade when the song you choose is ready",
+  "musicManualReadyCrossfadeHelp": "Choose how long the songs overlap when your selection is already loaded and ready to play.",
+  "musicManualLoadingCrossfade": "Crossfade when the song you choose needs to load",
+  "musicManualLoadingCrossfadeHelp": "The current song keeps playing while your selection is loading. Choose how long the songs overlap once it is ready.",
   "musicTransitionDuration": "Transition duration",
   "musicTransitionSeconds": "{seconds, plural, =1{1 second} other{{seconds} seconds}}",
   "@musicTransitionSeconds": {"placeholders": {"seconds": {"type": "int"}}},
@@ -2372,6 +2444,10 @@
   "musicCommunityCoverSetting": "Use MusicBrainz and Cover Art Archive for album covers",
   "musicCommunityCoverSettingHelp": "Look up album covers in Now Playing using song details. Uses your configured proxy.",
   "watchVideo": "Video",
+  "watchPlayVideo": "Play video",
+  "watchPlayAudio": "Play audio",
+  "watchRestartVideo": "Restart video",
+  "watchRestartAudio": "Restart as audio",
   "watchRepeatOne": "Repeat one",
   "musicEqualizer": "Equalizer",
   "musicEqualizerUnavailable": "Equalizer is unavailable on this device. Speed and pitch controls remain available.",
@@ -2387,22 +2463,53 @@
   "musicStatusSaved": "Saved",
   "musicStatusPlayableOffline": "Playable offline",
   "musicDiscover": "Discover music",
-  "musicDiscoverHint": "Videos categorized as Music by your instance.",
+  "musicDiscoverIncomplete": "This instance returned incomplete song details, so Videre paused audio checks.",
+  "musicDiscoverHint": "Music from your instance. Audio checks continue as you browse.",
   "musicDiscoverByArtist": "Explore by saved artist",
   "musicDiscoverAllMusic": "All music",
   "musicSavedArtistReleases": "Releases from saved artists",
   "musicRegionalChart": "From your regional chart",
   "musicWorldwideChart": "From the worldwide chart",
   "musicTopCharts": "Top charts",
+  "musicChartSource": "Chart source",
+  "musicChartGenre": "Chart genre",
+  "musicChartMarket": "Chart market",
+  "musicChartAllGenres": "All genres",
+  "musicChartFilteredTitle": "{genre} in {provider}",
+  "@musicChartFilteredTitle": {
+    "placeholders": {
+      "genre": {"type": "String"},
+      "provider": {"type": "String"}
+    }
+  },
+  "musicChartGenreUnavailable": "Couldn’t check all genre matches for this chart.",
+  "musicOpenChart": "Open chart",
+  "musicChartViewSource": "View chart source",
+  "musicChartResolvingRecording": "Finding a recording…",
+  "musicChartFindRecording": "Find a recording",
+  "musicChartPreparedSource": "YouTube Music",
+  "musicChartOfficialAudio": "Official audio",
+  "musicChartVersions": "Versions",
+  "musicChartAlternateRecording": "May differ from the chart version",
+  "musicChartInstanceUnavailable": "Music instance unavailable",
+  "musicChartIncomplete": "This instance returned incomplete song details. Retry or choose another Music instance.",
+  "musicChartPartialSpotify": "Spotify returned only part of the Top 50.",
+  "musicChartNoMatchingRecording": "No matching recording",
+  "musicChartAudioUnconfirmed": "Found the song, but couldn’t confirm playback.",
+  "musicChartRecordingUnavailable": "Couldn’t load a matching recording. You can search your Music instance for another version.",
+  "musicChartSearchCatalog": "Search Music catalog",
   "musicChartWorldwide": "Worldwide",
   "musicChartTopSongs": "Top 100 songs",
   "musicChartTopVideos": "Top 100 music videos",
+  "musicChartGenreVideos": "Top 50 music videos",
   "musicDiscoverLoading": "Finding music…",
   "musicDiscoverEmpty": "No music found in this selection. Try refreshing later.",
+  "musicDiscoverNoNewSongs": "No new songs found. Keeping your current selection.",
   "musicDiscoverRefreshFailed": "Could not refresh. Showing the previously loaded selection.",
   "musicBrowseLibrary": "Browse library",
   "musicExplore": "Explore music",
   "musicExploreHint": "Search your instance for a style you enjoy.",
+  "musicManageGenres": "Manage genres",
   "musicGenrePop": "Pop",
   "musicGenreJazz": "Jazz",
   "musicGenreClassical": "Classical",
@@ -2444,16 +2551,20 @@
   "musicInvidiousSearchHint": "Search songs, albums, artists, or playlists",
   "musicSearchMusicOnly": "Music only",
   "musicSearchInvidiousSource": "Invidious search",
+  "musicSearchNoAlbumsOnPage": "No albums on this page.",
   "musicSearchNoMatchesOnPage": "No matches categorized as Music on this page.",
+  "musicSearchSomeUnverified": "Some songs couldn’t be verified. Retry to check the rest.",
   "musicSearchOnlineSource": "Online",
   "musicSearchLibraryHint": "Search your music library",
   "musicVoiceSearch": "Search by voice",
   "musicVoiceSearchPrivacy": "Your Android speech provider may send your audio over the internet. You can review the recognized text before submitting an online search.",
-  "musicVoiceCollectionPrivacy": "Your Android speech provider may send your audio over the internet. You can edit the recognized text in this collection’s Find field.",
+  "musicVoiceCollectionPrivacy": "Your Android speech provider may send your audio over the internet. The recognized text filters this collection on your device.",
   "musicVoiceSearchStart": "Use microphone",
   "musicVoiceSearchFailed": "Voice input failed. Try again or type your search.",
   "musicSearchAll": "All",
   "musicSearchTopResult": "Top result",
+  "musicSearchCloseMatches": "Close matches for “{query}”",
+  "@musicSearchCloseMatches": {"placeholders": {"query": {"type": "String"}}},
   "musicSearchLoadingMore": "Loading more music results…",
   "musicSearchRecentTitle": "Remember Music searches",
   "musicSearchOnInstance": "Search on {instance}",
@@ -2610,6 +2721,8 @@
   "playlistLoadingMore": "Loading more playlist videos…",
   "playlistLoadingFailed": "Could not load the rest of this playlist.",
   "playlistResume": "Resume playlist",
+  "playlistResumeFinding": "Finding where you left off…",
+  "playlistResumeLoadFailed": "Couldn’t load your saved place.",
   "playlistPlayFromBeginning": "Play from beginning",
   "playlistContinueNext": "Continue with next available",
   "playlistResumeUnavailable": "The video you last played is no longer available in this playlist.",
@@ -2735,6 +2848,21 @@
   "podcastNoDownloads": "Download an episode to play offline.",
   "podcastUnsubscribe": "Unsubscribe",
   "podcastActions": "Podcast actions",
+  "podcastSearchShows": "Search shows",
+  "podcastPasteRss": "Paste RSS link",
+  "podcastImportOpml": "Import OPML",
+  "podcastDirectoryDisclosure": "Search terms are sent to Apple Podcasts.",
+  "podcastShowName": "Show name",
+  "podcastSearchEmpty": "No matching shows with supported RSS feeds.",
+  "podcastSearchFailed": "Could not search Apple Podcasts. Try again.",
+  "podcastUnknownPublisher": "Publisher unavailable",
+  "podcastOpmlEmpty": "This OPML file contains no feeds.",
+  "podcastOpmlFailed": "Could not import this file. Choose a UTF-8 OPML file up to 1 MiB with up to 1,000 feeds.",
+  "podcastAlreadySubscribed": "Already subscribed",
+  "podcastImported": "Imported",
+  "podcastImportSelected": "Import selected",
+  "podcastInvalidLink": "Invalid or unsupported RSS link",
+  "podcastRetryFeed": "Retry feed",
   "podcastAddFailed": "Could not add this feed. Check the RSS link. Google and YouTube links are not supported.",
   "podcastRefreshFailed": "Could not refresh this feed. Saved episodes are still available.",
   "podcastActionFailed": "Could not update this podcast. Please try again.",
@@ -2790,7 +2918,16 @@
   "recommendationLearning": "Learn from my activity",
   "recommendationLearningHint": "Learning and ranking stay on this device. New suggestions come through your Invidious instance.",
   "recommendationReset": "Reset learned preferences",
-  "recommendationResetHint": "Clear this mode’s learned preferences and feedback. Your library and history stay saved.",
+  "recommendationResetHint": "Clear this mode’s saved keywords, learned preferences and feedback. Your library and history stay saved.",
+  "musicIgnoreForRecommendations": "Ignore for recommendations",
+  "musicUndoIgnoreRecommendation": "Undo",
+  "musicRestoreRecommendationLearning": "Learn from this song again",
+  "musicSongIgnoredForRecommendations": "Listens to this song are ignored for recommendations.",
+  "musicIgnoredSongs": "Ignored songs",
+  "musicIgnoredSongsEmpty": "No ignored songs",
+  "musicIgnoredSongsExactSince": "Exact changes to learned listens are available from {date} at {time}. Earlier learning is kept.",
+  "@musicIgnoredSongsExactSince": {"placeholders":{"date":{"type":"String"},"time":{"type":"String"}}},
+  "musicIgnoredSongsNoReplay": "Earlier learning is kept. New listens can be removed from recommendations after they are learned.",
   "recommendationResetConfirm": "Reset preferences?",
   "recommendationUnavailable": "Local recommendations are unavailable on this device.",
   "recommendationWhy": "Why this?",
@@ -2803,6 +2940,33 @@
   "recommendationLearningPaused": "Learning paused",
   "recommendationResetDone": "Preferences reset",
   "recommendationError": "Could not update recommendations. Try again.",
+  "recommendationInterests": "Recommendation interests",
+  "videoInterestsTitle": "Video interests",
+  "musicInterestsTitle": "Music interests",
+  "musicKeywordExample": "Afrobeat\nJazz piano",
+  "musicInterestsHint": "Choose artists and genres for your music recommendations.",
+  "musicSubscriptionKeywordsHint": "Find artists from the music channels you follow. Review and edit them before saving.",
+  "videoInterestsHint": "Choose topics for your For You feed.",
+  "recommendationPersonalKeywords": "Your keywords",
+  "recommendationKeywordInstructions": "Enter one keyword or phrase per line.",
+  "recommendationKeywordDiscoveryHint": "Videre may use these keywords to search your selected instance.",
+  "recommendationImportFull": "There is room for {count} subscription keywords. Remove some to add others.",
+  "@recommendationImportFull": {"placeholders": {"count": {"type": "int"}}},
+  "recommendationClearKeywords": "Clear {field}",
+  "@recommendationClearKeywords": {"placeholders": {"field": {"type": "String"}}},
+  "videoKeywordExample": "Backyard astronomy\nBird photography",
+  "recommendationUseSubscriptions": "Use my subscriptions",
+  "recommendationSubscriptionKeywords": "Keywords from subscriptions",
+  "videoSubscriptionKeywordsHint": "Find topics from the channels you follow. Review and edit them before saving.",
+  "recommendationNoSubscriptionKeywords": "No topics found in your subscriptions. You can still add your own keywords.",
+  "recommendationSubscriptionKeywordsUnavailable": "Couldn’t load topics from your subscriptions. Try again.",
+  "recommendationSubscriptionKeywordsCurrent": "These suggestions are already in your keywords.",
+  "recommendationInterestsChanged": "These preferences changed while you were editing. Reopen this editor to load them.",
+  "recommendationInterestsPausedHint": "Your interests will apply when learning is on.",
+  "recommendationKeywordLimit": "Use up to {count} different keywords in this field.",
+  "@recommendationKeywordLimit": {"placeholders": {"count": {"type": "int"}}},
+  "recommendationKeywordLengthLimit": "Each keyword can have up to {count} characters.",
+  "@recommendationKeywordLengthLimit": {"placeholders": {"count": {"type": "int"}}},
   "playbackCache": "Playback cache",
   "playbackCacheHint": "Keep recently played audio and video on this device for faster seeking. Saved downloads are separate.",
   "playbackCacheSize": "Cache limit",
@@ -2858,6 +3022,25 @@
   "musicQueueReorder": "Reorder queue",
   "musicQueueSortUpcoming": "Sort upcoming",
   "musicQueueOptions": "Queue options",
+  "musicQueueShare": "Share queue",
+  "musicQueueShareEnd": "End session",
+  "musicQueueShareNoNetwork": "No local IPv4 network is available.",
+  "musicQueueShareNetworkHint": "Guests join from a browser on this local network.",
+  "musicQueueSharePickNetwork": "Select local network",
+  "musicQueueShareStartFailed": "Could not start queue sharing.",
+  "musicQueueShareStart": "Start sharing",
+  "musicQueueShareExpired": "Invitation expired. End the session to start a new one.",
+  "musicQueueShareJoinHint": "Scan the QR code or open the address and enter the code.",
+  "musicQueueShareQr": "Queue invitation QR code",
+  "musicQueueShareCopy": "Copy address and code",
+  "musicQueueShareNoGuests": "No guests connected.",
+  "musicQueueShareGuest": "Guest {number}",
+  "@musicQueueShareGuest": {
+    "placeholders": {
+      "number": {"type": "int"}
+    }
+  },
+  "musicQueueShareRevoke": "Revoke",
   "musicQueueDownloadUpcoming": "Download upcoming songs",
   "musicQueueUpcomingOffline": "{available} of {total, plural, =1{1 upcoming song} other{{total} upcoming songs}} available offline",
   "@musicQueueUpcomingOffline": {"placeholders": {"available": {"type": "int"}, "total": {"type": "int"}}},
@@ -2883,6 +3066,21 @@
   "musicQueuePrefetchSetting": "Buffer upcoming songs",
   "musicQueuePrefetchHelp": "Choose how many song openings to buffer ahead in the Music queue. For full songs you can play offline, use Download audio.",
   "musicQueuePrefetchOff": "Off",
+  "musicBrowsePreloadSetting": "Preload song details while browsing",
+  "musicBrowsePreloadHelp": "To start songs faster, send a few visible song IDs to your Music instance before you tap. Follows Download on Wi-Fi only and pauses when Music history is paused.",
+  "musicBrowsePreloadPaused": "Paused because Buffer upcoming songs is off.",
+  "musicBrowseOpeningsPreloadSetting": "Preload song openings while browsing",
+  "musicBrowseOpeningsPreloadHelp": "On unmetered Wi-Fi, buffers up to 256 KiB each for up to two visible songs, one at a time. If a selected song receives no audio data for 4 seconds while opening, it can try another format in the background, also up to 256 KiB. Requires Preload song details while browsing and Buffer upcoming songs. Pauses when Music history is paused.",
+  "musicBrowseOpeningsPreloadPaused": "Paused until both required settings are on.",
+  "musicBrowseCompanionOpeningsPreloadSetting": "Preload from approved media hosts",
+  "musicBrowseCompanionOpeningsPreloadHelp": "On unmetered Wi-Fi, lets approved media hosts serve up to 256 KiB of a song before you select it. A host can see which song was requested and the connection’s IP address. Videre keeps these bytes only in memory.",
+  "musicBrowseCompanionOpeningsPreloadPaused": "Paused until Preload song openings while browsing and its required settings are on.",
+  "preloadPausedMusicSetting": "Preload song playback while browsing",
+  "preloadPausedMusicHelp": "On unmetered Wi-Fi, briefly prepares a paused player for one visible public song using audio already buffered. Your Music instance and any media host you allow for song preloads can see the song and your connection’s IP address before you select it. This uses an extra decoder.",
+  "preloadPausedMusicPrerequisites": "Requires Preload song openings while browsing and its required settings. Pauses when Music history is paused.",
+  "preloadPausedVideoSetting": "Preload video playback while browsing",
+  "preloadPausedVideoHelp": "On unmetered Wi-Fi, briefly prepares a paused player for one visible public video. Your Video instance and any approved media host that serves the video can see which video was requested and your connection’s IP address before you select it. This uses an extra decoder.",
+  "preloadPausedVideoPrerequisites": "Requires Automatically play video on load and a signed-out first-choice Video instance.",
   "musicQueuePrepare": "Prepare upcoming songs",
   "musicQueuePrepareRetry": "Retry preparation",
   "musicQueuePreparationQueued": "Waiting to prepare",
@@ -2933,6 +3131,18 @@
   "musicDownloadExportSponsorEditFailed": "Could not create a verified SponsorBlock edit.",
   "downloadFolderDefault": "Default locations",
   "releaseNotes": "Release notes",
+  "appUpdates": "App updates",
+  "appUpdatesSummary": "Check GitHub for new versions of Videre",
+  "appUpdatesAutomatic": "Check automatically",
+  "appUpdatesAutomaticHint": "Check GitHub once a day while Videre is open and idle. A dot on Settings marks a new version. Nothing installs automatically.",
+  "appUpdatesAvailable": "Videre {version} is available",
+  "@appUpdatesAvailable": {"placeholders": {"version": {"type": "String"}}},
+  "appUpdatesCheck": "Check now",
+  "appUpdatesCurrent": "No newer release found",
+  "appUpdatesFailed": "Couldn’t check for updates. Try again later.",
+  "appUpdatesCopy": "Copy release link",
+  "appUpdatesBeta": "Includes beta and stable releases.",
+  "appUpdatesStable": "Checks stable releases only.",
   "releaseNotesInstalledVersion": "{version} (installed)",
   "@releaseNotesInstalledVersion": {"placeholders": {"version": {"type": "String"}}},
   "releaseNotesUnavailable": "Release notes for this version aren’t included in this app.",
@@ -3178,6 +3388,8 @@
   "musicReconnectSetting": "After a stream disconnects",
   "musicReconnectAuto": "Retry automatically",
   "musicReconnectManual": "Retry manually",
+  "musicSimilarRadioSetting": "Mix similar songs into radio",
+  "musicSimilarRadioHelp": "Look up the artist and song title with ListenBrainz or, when available, Last.fm. Radio can add one playable suggestion after every three regular songs.",
   "musicUnavailableSongSetting": "When a song can’t play",
   "musicUnavailableSongHelp": "If there’s no matching version, playback moves to the next song. You can return to a skipped song to look for another version.",
   "musicFindAndPlayAnotherVersion": "Find and play another version",
@@ -3441,6 +3653,16 @@
   "musicDiscoveryOfflineUpdate": "Update offline selection",
   "musicDiscoveryOfflinePlay": "Play offline",
   "musicDiscoveryOfflineHint": "Uses your download settings and the playback cache limit for discovery audio.",
+  "musicDiscoveryAutomaticRefresh": "Refresh automatically on Wi-Fi",
+  "musicDiscoveryStorageLimit": "Storage limit: {size} MiB",
+  "@musicDiscoveryStorageLimit": {"placeholders": {"size": {"type": "String"}}},
+  "musicDiscoveryLastRefresh": "Last successful refresh: {date} at {time}",
+  "@musicDiscoveryLastRefresh": {"placeholders": {"date": {"type": "String"}, "time": {"type": "String"}}},
+  "musicDiscoveryNeverRefreshed": "Last successful refresh: never",
+  "musicDiscoveryRefreshSpaceNeeded": "Increase the storage limit by at least {size} MiB to stage a replacement.",
+  "@musicDiscoveryRefreshSpaceNeeded": {"placeholders": {"size": {"type": "String"}}},
+  "musicDiscoveryRefreshing": "Preparing the next offline selection…",
+  "musicDiscoveryRefreshFailed": "No playable replacement was saved.",
   "musicDiscoveryOfflineChecking": "Checking offline availability…",
   "musicDiscoveryOfflineAvailable": "{available} of {total} songs available offline",
   "@musicDiscoveryOfflineAvailable": {"placeholders": {"available": {"type": "int"}, "total": {"type": "int"}}},
@@ -3627,6 +3849,7 @@
   "settingsSearchNoResults": "No matching settings",
   "settingsSearchReplayGainKeywords": "volume normalization loudness levelling consistent volume",
   "settingsSearchPreampKeywords": "gain offset volume boost decibels",
+  "settingsSearchManualCrossfadeKeywords": "manual selection tap switch songs",
   "settingsSearchAudioFocusKeywords": "resume music after a call notification or interruption",
   "settingsSearchZeroVolumeKeywords": "pause when muted or silent",
   "settingsSearchReconnectKeywords": "resume after connection loss network outage",
@@ -3658,6 +3881,43 @@
   "subscriptionGroupsAll": "All",
   "subscriptionGroupsUngrouped": "Ungrouped",
   "subscriptionGroupEdit": "Edit group",
+  "subscriptionGroupCreate": "Create group",
+  "subscriptionGroupChannelCount": "{count, plural, one{1 channel} other{{count} channels}}",
+  "@subscriptionGroupChannelCount": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "subscriptionGroupLoadOlder": "Load older videos",
+  "subscriptionGroupLoadingOlder": "Loading older videos…",
+  "subscriptionGroupFromChannels": "{count, plural, one{From one channel in {group}.} =2{From both channels in {group}.} other{From {count} channels in {group}.}}",
+  "@subscriptionGroupFromChannels": {
+    "placeholders": {
+      "group": {"type": "String"},
+      "count": {"type": "int"}
+    }
+  },
+  "subscriptionGroupCheckVideos": "Check for videos in {group}",
+  "@subscriptionGroupCheckVideos": {
+    "placeholders": {"group": {"type": "String"}}
+  },
+  "subscriptionGroupCaughtUp": "You’re caught up with {group}.",
+  "@subscriptionGroupCaughtUp": {
+    "placeholders": {"group": {"type": "String"}}
+  },
+  "subscriptionGroupFailedChannels": "{count, plural, one{Couldn’t load one channel} other{Couldn’t load {count} channels}}",
+  "@subscriptionGroupFailedChannels": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "subscriptionGroupStalledChannels": "{count, plural, one{Older uploads stopped progressing for one channel} other{Older uploads stopped progressing for {count} channels}}",
+  "@subscriptionGroupStalledChannels": {
+    "placeholders": {"count": {"type": "int"}}
+  },
+  "subscriptionGroupHiddenVideos": "Some videos are hidden by your filters.",
+  "subscriptionGroupAccountFailed": "Couldn’t load the subscription account feed.",
+  "subscriptionGroupNoNewVideos": "No new videos found.",
+  "subscriptionGroupVideosAdded": "{count, plural, one{1 video added} other{{count} videos added}}",
+  "@subscriptionGroupVideosAdded": {
+    "placeholders": {"count": {"type": "int"}}
+  },
   "subscriptionGroupName": "Group name",
   "subscriptionGroupDelete": "Delete group",
   "subscriptionGroupDeleteConfirmation": "Remove the group {name} from the feed filters? Its channels will stay subscribed.",
@@ -3905,9 +4165,11 @@
   "flowHomeOnlineRefresh": "Back online. Refresh",
   "flowHomeDownloadUnavailable": "This download is no longer available.",
   "musicPlayingAnotherUpload": "Playing another upload",
+  "musicOtherPerformances": "Other versions",
   "musicChooseAnotherVersion": "Choose another version",
   "musicHomeListenNow": "Listen now",
   "musicHomeDiscover": "Discover",
+  "musicHomeFamiliar": "Familiar music",
   "musicHomeForYou": "For you",
   "musicHomeGenres": "Genres",
   "musicHomeCharts": "Charts",
@@ -3936,5 +4198,252 @@
   "tvPlaybackInstanceHint": "Hold Select for playback options",
   "playbackChooseInstanceHelp": "Use a saved instance for this item only.",
   "playbackNoSavedInstances": "No saved instances are available for this item.",
-  "playbackInstanceChangeFailed": "Could not use this instance. Reopen the picker and try again."
+  "playlistExportImport": "Import playlist",
+  "playlistExportSpotifyHelp": "Spotify: Request Account data in your privacy settings, unzip the download, then choose a Playlist JSON file.",
+  "playlistExportSpotifyGuide": "Spotify export guide",
+  "playlistExportAppleHelp": "Apple Music on Mac: Select the playlist, then choose File \u2192 Library \u2192 Export Playlist and save it as XML.",
+  "playlistExportAppleGuide": "Apple Music export guide",
+  "playlistExportPick": "Choose export file",
+  "playlistExportReadFailed": "Could not read a Spotify playlist JSON or Apple Music playlist XML file.",
+  "playlistExportRouteChanged": "The music connection changed. Reopen playlist import to continue.",
+  "playlistExportSaveFailed": "Could not save the playlist. Try again.",
+  "playlistExportSourcePlaylist": "Playlist from export",
+  "playlistExportUntitled": "Imported playlist",
+  "playlistExportFindMatches": "Find matches",
+  "playlistExportSave": "Save playlist",
+  "playlistExportTrackCount": "{count, plural, one{1 track} other{{count} tracks}}",
+  "@playlistExportTrackCount": {"placeholders":{"count":{"type":"int"}}},
+  "playlistExportCounts": "{matched} matched \u00b7 {review} need review \u00b7 {unavailable} unavailable \u00b7 {skipped} skipped",
+  "@playlistExportCounts": {"placeholders":{"matched":{"type":"int"},"review":{"type":"int"},"unavailable":{"type":"int"},"skipped":{"type":"int"}}},
+  "playlistExportProgress": "Checked {checked} of {total} tracks",
+  "@playlistExportProgress": {"placeholders":{"checked":{"type":"int"},"total":{"type":"int"}}},
+  "playlistExportUnknownTrack": "Unknown track",
+  "playlistExportMatched": "Matched",
+  "playlistExportNeedsReview": "Needs review",
+  "playlistExportUnavailable": "Unavailable",
+  "playlistExportSkipped": "Skipped",
+  "playlistExportChooseAlternate": "Choose an alternate",
+  "playlistExportAlternateFailed": "This upload could not play on the active music connection.",
+  "playlistExportRetry": "Retry",
+  "playlistExportSkip": "Skip",
+  "playlistExportSelected": "Selected: {title} \u00b7 {artist}",
+  "@playlistExportSelected": {"placeholders":{"title":{"type":"String"},"artist":{"type":"String"}}},
+  "playbackInstanceChangeFailed": "Could not use this instance. Reopen the picker and try again.",
+  "playbackSyncTitle": "Sync playback position",
+  "playbackSyncInvalidSetup": "Check the HTTPS folder URL and pairing key.",
+  "playbackSyncConnectionError": "Could not reach the WebDAV folder. Check the URL and credentials.",
+  "playbackSyncPreconditionsError": "This WebDAV folder did not honor ETags and conditional writes.",
+  "playbackSyncReadError": "Could not read the encrypted playback positions with this key.",
+  "playbackSyncBusy": "The sync data changed during this operation. Try again.",
+  "playbackSyncUnavailable": "Playback sync is unavailable.",
+  "playbackSyncPairDevice": "Pair another device",
+  "playbackSyncPairHelp": "On the other device, choose Join existing sync and enter the same WebDAV folder and this private key.",
+  "playbackSyncCompleted": "Completed",
+  "playbackSyncReset": "Reset to start",
+  "playbackSyncWrongProfile": "Switch back to this profile to manage its playback sync.",
+  "playbackSyncEnabledHelp": "Playback positions for this profile are encrypted and synced through WebDAV.",
+  "playbackSyncNow": "Sync now",
+  "playbackSyncSynced": "Playback positions synced.",
+  "playbackSyncDisconnect": "Disconnect this device",
+  "playbackSyncDisconnectHelp": "Other paired devices can continue syncing.",
+  "playbackSyncDisconnected": "Playback sync disconnected.",
+  "playbackSyncConflict": "Choose a resume position",
+  "playbackSyncConflictHelp": "This choice is used the next time the item opens.",
+  "playbackSyncResolved": "Resume position saved.",
+  "playbackSyncSetupHelp": "Use an existing HTTPS WebDAV folder to resume videos and subscribed podcast episodes across devices.",
+  "playbackSyncJoin": "Join existing sync",
+  "playbackSyncUrl": "HTTPS WebDAV folder",
+  "playbackSyncUsername": "WebDAV username",
+  "playbackSyncPassword": "WebDAV password",
+  "playbackSyncPairingKey": "Pairing key",
+  "playbackSyncConnectionPassed": "WebDAV connection passed.",
+  "playbackSyncTestConnection": "Test connection",
+  "playbackSyncEnabled": "Playback sync enabled.",
+  "playbackSyncEnable": "Enable sync",
+  "playbackSyncVideoId": "Video {id}",
+  "@playbackSyncVideoId": {
+    "placeholders": {
+      "id": {
+        "type": "String"
+      }
+    }
+  },
+  "playbackSyncEpisodeId": "Podcast episode {id}",
+  "@playbackSyncEpisodeId": {
+    "placeholders": {
+      "id": {
+        "type": "String"
+      }
+    }
+  },
+  "musicStartupRescues": "Starts recovered by backup instances",
+  "musicStartupRescuesHelp": "Only confirmed playback counts. Times include earlier attempts on other instances.",
+  "musicStartupNoRescues": "No confirmed backup starts yet.",
+  "musicStartupBackupNumber": "Backup {number}",
+  "@musicStartupBackupNumber": {
+    "placeholders": {
+      "number": {
+        "type": "int"
+      }
+    }
+  },
+  "musicStartupOtherBackup": "Other backup",
+  "musicStartupFailureReasons": "Why playback failed",
+  "musicStartupReasonCount": "{reason} · {count}",
+  "@musicStartupReasonCount": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      },
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "musicStartupMissing": "Recording unavailable",
+  "musicStartupNotFound": "Not found, cause unknown",
+  "musicStartupAccess": "Access denied",
+  "musicStartupCooldown": "Instance requested a pause",
+  "musicStartupRoute": "Server or connection unavailable",
+  "musicStartupInvalidDetails": "Invalid recording details",
+  "musicStartupNoAudio": "No playable audio format",
+  "musicStartupBlocked": "Media host blocked",
+  "musicStartupOpenTimeout": "Audio took too long to open",
+  "musicStartupNoProgress": "Playback did not advance",
+  "musicStartupBudget": "Startup limit reached",
+  "musicStartupVersion": "Version choice needed",
+  "musicStartupPlayer": "Audio player error",
+  "musicStartupOther": "Unknown cause",
+  "musicStartupCooldownCount": "Attempts that encountered a cooldown · {count}",
+  "@musicStartupCooldownCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "musicStartupCooldownSnapshot": "Music instance cooldowns at last check",
+  "musicStartupNoCooldown": "No active cooldowns",
+  "musicStartupCooldownRemaining": "{instance} · {seconds} s remaining",
+  "@musicStartupCooldownRemaining": {
+    "placeholders": {
+      "instance": {
+        "type": "String"
+      },
+      "seconds": {
+        "type": "int"
+      }
+    }
+  },
+  "musicStartupCooldownUnknown": "Cooldown information unavailable",
+  "instancesTestBackups": "Test all backups",
+  "instancesTestBackupsHelp": "Checks the details and opening audio of a public sample on each eligible backup. Nothing plays. Video playback is not tested.",
+  "instancesTestBackupsSave": "Save your changes before testing backups.",
+  "instancesTestBackupsEmpty": "No eligible backups to test.",
+  "instancesTestBackupsChanged": "Settings or access changed. Run the test again.",
+  "instancesTestBackupsElapsed": "{result} · {milliseconds} ms",
+  "@instancesTestBackupsElapsed": {
+    "placeholders": {
+      "result": {
+        "type": "String"
+      },
+      "milliseconds": {
+        "type": "int"
+      }
+    }
+  },
+  "instancesTestBackupsAudio": "Sample audio decoded",
+  "instancesTestBackupsInconclusive": "Details loaded. Couldn’t verify the audio.",
+  "instancesTestBackupsAudioFailed": "Details loaded. Audio request failed.",
+  "instancesTestBackupsMetadataFailed": "Couldn’t load sample details",
+  "instancesTestBackupsMissing": "Sample recording unavailable",
+  "instancesTestBackupsCooldown": "Skipped during cooldown",
+  "instancesTestBackupsAccess": "Access required",
+  "instancesTestBackupsTimeout": "Timed out",
+  "instancesRankedBackups": "Try multiple saved instances",
+  "instancesRankedBackupsHelp": "For public playback, try eligible instances in this profile in order of reliability, within the retry limit. Each instance tried receives the recording ID.",
+  "musicPlaylistRepair": "Repair unavailable songs",
+  "musicPlaylistRepairScanning": "Checking public songs · {checked} of {total}",
+  "@musicPlaylistRepairScanning": {
+    "placeholders": {
+      "checked": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "musicPlaylistRepairReview": "Select the replacements to save. Unchecked songs will stay as they are.",
+  "musicPlaylistRepairPosition": "Position {position} · {title}",
+  "@musicPlaylistRepairPosition": {
+    "placeholders": {
+      "position": {
+        "type": "int"
+      },
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "musicPlaylistRepairNone": "No unavailable public songs found.",
+  "musicPlaylistRepairChanged": "The playlist or connection changed. Scan again before saving.",
+  "musicPlaylistRepairFailed": "Couldn’t verify all recordings. No changes were made. Try again later.",
+  "musicPlaylistRepairApply": "Replace selected ({count})",
+  "@musicPlaylistRepairApply": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "musicPlaylistRepairSaving": "Rechecking selected recordings…",
+  "musicPlaylistRepairSaved": "{count, plural, one{{count} recording replaced.} other{{count} recordings replaced.}}",
+  "@musicPlaylistRepairSaved": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "musicPlaylistRepairCopy": "Save a repaired copy ({count})",
+  "@musicPlaylistRepairCopy": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "musicPlaylistRepairCopyReview": "Select replacements for a new playlist on this device. The original playlist will stay as it is.",
+  "musicPlaylistRepairCopyName": "{title} (repaired)",
+  "@musicPlaylistRepairCopyName": {
+    "placeholders": {
+      "title": {
+        "type": "String"
+      }
+    }
+  },
+  "musicPlaylistRepairCopySaved": "Saved “{name}” on this device.",
+  "@musicPlaylistRepairCopySaved": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "recommendationsRefreshShelf": "Refresh {name}",
+  "@recommendationsRefreshShelf": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "musicSkippedUnplayable": "Skipped a song because it couldn’t play.",
+  "musicSkippedStalled": "Skipped a song because playback stalled.",
+  "musicDiscoveryVariety": "Discovery variety",
+  "musicDiscoveryVarietyHint": "Choose which artists to favor when Music suggests songs.",
+  "musicDiscoveryVarietyFamiliar": "Familiar artists",
+  "musicDiscoveryVarietyBalanced": "Balanced mix",
+  "musicDiscoveryVarietyNew": "New artists"
 }

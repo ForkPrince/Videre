@@ -102,9 +102,7 @@ class _HistoryViewState extends State<HistoryView> {
         BlocProvider(
             create: (BuildContext context) => ItemListCubit<String>(
                 ItemListState<String>(
-                    itemList: HistoryPages(
-                        getItemsFunc: (page, size) =>
-                            source.page(page, size, account: session.$3))))),
+                    itemList: HistoryPages(source, account: session.$3)))),
         BlocProvider(
           create: (context) => HistoryCubit(
               null, context.read<ItemListCubit<String>>(),
@@ -152,6 +150,10 @@ class _HistoryViewState extends State<HistoryView> {
             return listCubit.refreshItems();
           }
 
+          // Keep server rows and their metadata requests when a refresh moves them.
+          late final serverRowIndices = {
+            for (final (index, id) in state.items.indexed) id: index,
+          };
           final list = Stack(
             children: [
               if (!state.loading && state.items.isEmpty && error == null)
@@ -183,6 +185,11 @@ class _HistoryViewState extends State<HistoryView> {
                       primary: widget.nestedScroll ? true : null,
                       padding: const EdgeInsets.only(top: 3, bottom: 70),
                       itemCount: state.items.length + extraRows,
+                      findChildIndexCallback: source == HistorySource.server
+                          ? (key) => key is ValueKey<String>
+                              ? serverRowIndices[key.value]
+                              : null
+                          : null,
                       itemBuilder: (context, index) {
                         if (index < state.items.length) {
                           final id = state.items[index];

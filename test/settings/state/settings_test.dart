@@ -24,6 +24,7 @@ import 'package:clipious/music/models/music_background_playback.dart';
 import 'package:clipious/music/models/music_cover_corners.dart';
 import 'package:clipious/music/models/music_download_order.dart';
 import 'package:clipious/music/models/music_mini_player_preferences.dart';
+import 'package:clipious/music/models/music_similar_radio_preferences.dart';
 import 'package:clipious/music/models/music_song_row_swipe_action.dart';
 import 'package:clipious/music/models/song_transition.dart';
 import 'package:clipious/music/services/music_community_cover_preferences.dart';
@@ -42,6 +43,7 @@ import 'package:clipious/settings/views/screens/settings.dart';
 import 'package:clipious/settings/views/screens/appearance.dart';
 import 'package:clipious/settings/views/screens/video_player.dart';
 import 'package:clipious/settings/views/tv/screens/settings.dart';
+import 'package:clipious/settings/views/tv/screens/search_history_settings.dart';
 import 'package:clipious/utils/sembast_sqflite_database.dart';
 import 'package:clipious/utils/backup.dart';
 import 'package:clipious/utils/interfaces/db.dart';
@@ -69,6 +71,9 @@ Future<void> main() async {
   setUp(() async {
     originalIsTv = app.isTv;
     app.isTv = false;
+    // Android installs its native scheduler on first access. Do that before
+    // replacing it so even the first test stays off the real task queue.
+    Workmanager();
     originalWorkmanager = WorkmanagerPlatform.instance;
     workmanager = _Workmanager();
     WorkmanagerPlatform.instance = workmanager;
@@ -187,7 +192,8 @@ Future<void> main() async {
     await tester.pumpAndSettle();
 
     final setting = find.byKey(const ValueKey('video-left-hold-settings'));
-    await tester.ensureVisible(setting);
+    await tester.scrollUntilVisible(setting, 350,
+        scrollable: find.byType(Scrollable).first);
     await tester.pumpAndSettle();
     expect(find.descendant(of: setting, matching: find.text('Rewind 2×')),
         findsOneWidget);
@@ -260,6 +266,54 @@ Future<void> main() async {
         SettingsState.init().songTransitionMode, SongTransitionMode.seamless);
     expect(SettingsState.init().songTransitionSeconds, 3);
     expect(SettingsState.init().preserveAlbumTransitions, isFalse);
+  });
+
+  test('manual crossfade durations are independent and portable per profile',
+      () async {
+    final other = await db.createProfile('Other listener');
+    (int, int) durations(SettingsState state) => (
+          state.manualReadyCrossfadeSeconds,
+          state.manualLoadingCrossfadeSeconds
+        );
+    expect(durations(SettingsState.init()), (0, 0));
+
+    await settingsCubit.setManualLoadingCrossfadeSeconds(1);
+    expect(durations(settingsCubit.state), (0, 1));
+    await settingsCubit.setManualReadyCrossfadeSeconds(10);
+    expect(durations(settingsCubit.state), (10, 1));
+    await settingsCubit.setManualLoadingCrossfadeSeconds(0);
+    expect(durations(SettingsState.init()), (10, 0));
+
+    for (final save in [
+      settingsCubit.setManualReadyCrossfadeSeconds,
+      settingsCubit.setManualLoadingCrossfadeSeconds,
+    ]) {
+      expect(() => save(-1), throwsRangeError);
+      expect(() => save(maxSongTransitionSeconds + 1), throwsRangeError);
+    }
+
+    await settingsCubit.setManualLoadingCrossfadeSeconds(5);
+    final backup = UserBackup.parse((await db.exportBackup()).encode());
+    await db.useProfile(other.id);
+    expect(durations(SettingsState.init()), (0, 0));
+    await db.restoreBackup(backup, replace: true);
+    expect(durations(SettingsState.init()), (10, 5));
+    expect(
+        SettingsState.init().songTransitionMode, SongTransitionMode.seamless);
+    expect(SettingsState.init().songTransitionSeconds,
+        defaultSongTransitionSeconds);
+
+    for (final name in [
+      manualReadyCrossfadeSecondsSettingName,
+      manualLoadingCrossfadeSecondsSettingName,
+    ]) {
+      for (final value in ['-1', '11', 'NaN']) {
+        final invalid = SettingsValue(name, value);
+        expect(UserBackup.validSetting(invalid), isFalse);
+        await db.saveSetting(invalid);
+      }
+    }
+    expect(durations(SettingsState.init()), (0, 0));
   });
 
   test('Bluetooth reconnect resume is opt-in and portable per profile',
@@ -789,6 +843,33 @@ Future<void> main() async {
     expect(SettingsState.init().homeTabsLayout.encode(), layout.encode());
   });
 
+  testWidgets('settings controllers share one background restart timer',
+      (tester) async {
+    final first =
+        _BackgroundSettingsCubit(SettingsState.init(), appCubit, tester);
+    addTearDown(first.close);
+    await first
+        .saveSetting(SettingsValue(backgroundNotificationsSettingName, 'true'));
+    final other =
+        _BackgroundSettingsCubit(SettingsState.init(), appCubit, tester);
+    addTearDown(other.close);
+
+    await first.setBackgroundCheckFrequency(2);
+    await tester.pump(const Duration(seconds: 1));
+    await other.setBackgroundCheckFrequency(3);
+    await tester.pump(const Duration(seconds: 1));
+    expect(workmanager.cancelUniqueCalls, 0);
+    await tester.pump(const Duration(seconds: 1));
+    expect(workmanager.registrations, 1);
+
+    await first.setBackgroundCheckFrequency(4);
+    await other.setBackgroundNotifications(false);
+    expect(workmanager.cancelUniqueCalls, 2);
+    await tester.pump(const Duration(seconds: 2));
+    expect(workmanager.cancelUniqueCalls, 2);
+    expect(workmanager.registrations, 1);
+  });
+
   test('disabling notifications cancels a pending frequency restart', () async {
     await settingsCubit
         .saveSetting(SettingsValue(backgroundNotificationsSettingName, 'true'));
@@ -801,6 +882,55 @@ Future<void> main() async {
     expect(workmanager.cancelAllCalls, 0);
     expect(workmanager.registrations, 0);
     expect(settingsCubit.state.backgroundNotifications, isFalse);
+  });
+
+  test('subscription alerts follow the foreground profile during mirror repair',
+      () async {
+    final other = await db.createProfile('Other');
+    await db.useProfile(other.id);
+    // The background file can still point at the previous profile.
+    await settingsCubit.setSubscriptionsNotifications(true);
+    expect(await fileDb.forProfile('default').getSubscriptionNotifications(),
+        isFalse);
+    expect(await fileDb.forProfile(other.id).getSubscriptionNotifications(),
+        isTrue);
+    expect(settingsCubit.state.subscriptionNotifications, isTrue);
+    await db.useProfile('default');
+    await settingsCubit.reloadForProfile();
+    expect(settingsCubit.state.subscriptionNotifications, isFalse);
+    await db.useProfile(other.id);
+    await settingsCubit.reloadForProfile();
+    expect(settingsCubit.state.subscriptionNotifications, isTrue);
+  });
+
+  test('subscription alerts cannot publish a write into a later session',
+      () async {
+    final pending = settingsCubit.setSubscriptionsNotifications(true);
+    appCubit.advanceSession();
+    await pending;
+    expect(await fileDb.getSubscriptionNotifications(), isTrue);
+    expect(settingsCubit.state.subscriptionNotifications, isFalse);
+    await settingsCubit.reloadForProfile();
+    expect(settingsCubit.state.subscriptionNotifications, isTrue);
+  });
+
+  test('subscription alerts discard a read from a previous session', () async {
+    await fileDb.setSubscriptionNotifications(true);
+    final reload = settingsCubit.reloadForProfile();
+    appCubit.advanceSession();
+    await reload;
+    expect(settingsCubit.state.subscriptionNotifications, isFalse);
+    expect(workmanager.cancelUniqueCalls, 0);
+    await settingsCubit.reloadForProfile();
+    expect(settingsCubit.state.subscriptionNotifications, isTrue);
+    expect(workmanager.cancelUniqueCalls, 1);
+  });
+
+  test('subscription alerts ignore taps during a profile switch', () async {
+    appCubit.setGlobalLoading(true);
+    await settingsCubit.setSubscriptionsNotifications(true);
+    expect(await fileDb.getSubscriptionNotifications(), isFalse);
+    expect(settingsCubit.state.subscriptionNotifications, isFalse);
   });
 
   test('profile reload replaces notification work with the selected preference',
@@ -1376,6 +1506,24 @@ Future<void> main() async {
     expect(isLrclibEnabled(), isTrue);
   });
 
+  test('similar-song radio requires a local opt-in for each profile', () async {
+    final first = db.profileId;
+    final other = await db.createProfile('Other');
+    expect(MusicSimilarRadioPreferences.enabled(db), isFalse);
+    await MusicSimilarRadioPreferences.setEnabled(db, true);
+    final backup = jsonDecode((await db.exportBackup()).encode()) as Map;
+    expect((backup['settings'] as List).map((row) => row['name']),
+        isNot(contains(musicSimilarRadioSettingName)));
+    backup['settings'] = [
+      SettingsValue(musicSimilarRadioSettingName, 'true').toJson()
+    ];
+    expect(() => UserBackup.parse(jsonEncode(backup)), throwsFormatException);
+    await db.useProfile(other.id);
+    expect(MusicSimilarRadioPreferences.enabled(db), isFalse);
+    await db.useProfile(first);
+    expect(MusicSimilarRadioPreferences.enabled(db), isTrue);
+  });
+
   for (final (provider, read, write, revision) in [
     ('lyrics', isLrclibEnabled, setLrclibEnabled, lrclibPreferenceRevision),
     (
@@ -1519,7 +1667,8 @@ Future<void> main() async {
 
     for (final width in name == 'TV' ? [1280.0] : [360.0, 800.0]) {
       final surface = width == 800 ? 'tablet' : name;
-      testWidgets('$surface edits automatic song transitions in Music',
+      testWidgets(
+          '$surface edits automatic song transitions and manual crossfades in Music',
           (tester) async {
         final tv = name == 'TV';
         app.isTv = tv;
@@ -1621,6 +1770,30 @@ Future<void> main() async {
         expect(duration, findsNothing);
         expect(preserveAlbum, findsNothing);
         expect(SettingsState.init().preserveAlbumTransitions, isTrue);
+
+        // Manual choices stay available even with automatic transitions off.
+        for (final (kind, length) in [('ready', 2), ('loading', 4)]) {
+          final id = 'music-manual-$kind-crossfade';
+          final manual = keyed('$id-setting');
+          expect(find.descendant(of: manual, matching: find.text('Off')),
+              findsOneWidget);
+          await open(manual);
+          for (var value = 0; value <= maxSongTransitionSeconds; value++) {
+            expect(keyed('$id-$value'), findsOneWidget);
+          }
+          await choose('$id-$length', length);
+          expect(
+              find.descendant(
+                  of: manual, matching: find.text('$length seconds')),
+              findsOneWidget);
+        }
+        await open(keyed('music-manual-ready-crossfade-setting'));
+        await choose('music-manual-ready-crossfade-0', -2);
+        expect(settingsCubit.state.manualReadyCrossfadeSeconds, 0);
+        expect(settingsCubit.state.manualLoadingCrossfadeSeconds, 4);
+        expect(settingsCubit.state.songTransitionMode,
+            SongTransitionMode.seamless);
+        expect(settingsCubit.state.songTransitionSeconds, seconds);
       });
     }
 
@@ -1886,6 +2059,8 @@ Future<void> main() async {
 
     expect(settingsCubit.state.country.code, 'FR');
     expect(SettingsState.init().country.code, 'FR');
+    await settingsCubit.selectCountry('No matching country');
+    expect(SettingsState.init().country.code, 'FR');
   });
 
   test('TV defaults include History without changing phone sections', () {
@@ -1901,6 +2076,37 @@ Future<void> main() async {
     ]);
     app.isTv = false;
     expect(settingsCubit.state.appLayout, phoneLayout);
+  });
+
+  test(
+      'legacy Home sections skip unknown and repeated pages without rewriting preferences',
+      () async {
+    const raw = 'history,old-section,home,history,,downloads';
+    await settingsCubit.saveSetting(SettingsValue(appLayoutSettingName, raw));
+    expect(settingsCubit.state.appLayout, [
+      HomeDataSource.history,
+      HomeDataSource.home,
+      HomeDataSource.downloads
+    ]);
+    expect(settingsCubit.state.phoneNavigation.startup.source,
+        HomeDataSource.history);
+    settingsCubit.state.appLayout.clear();
+    expect(settingsCubit.state.appLayout, hasLength(3));
+    app.isTv = true;
+    expect(settingsCubit.state.appLayout, [HomeDataSource.history]);
+    expect(db.getSettings(appLayoutSettingName)?.value, raw);
+  });
+
+  test(
+      'legacy Home sections recover a wholly unknown phone layout and respect an empty layout',
+      () async {
+    await settingsCubit
+        .saveSetting(SettingsValue(appLayoutSettingName, 'retired'));
+    expect(settingsCubit.state.appLayout, HomeDataSource.defaultSettings());
+    await settingsCubit.setAppLayout([]);
+    expect(settingsCubit.state.appLayout, isEmpty);
+    expect(settingsCubit.state.phoneNavigation.startup.source,
+        HomeDataSource.home);
   });
 
   test('legacy TV sections gain History and preserve later opt-outs', () async {
@@ -2095,6 +2301,18 @@ Future<void> main() async {
         [PhoneNavigationItem.home, PhoneNavigationItem.search]);
     expect(available.startup, PhoneNavigationItem.home);
     expect(layout.startup, PhoneNavigationItem.music);
+  });
+
+  test('video autoplay defaults on and explicit choices persist', () async {
+    expect(db.getSettings(playerAutoplayOnLoad), isNull);
+    expect(settingsCubit.state.autoplayVideoOnLoad, isTrue);
+    expect(SettingsState.init().autoplayVideoOnLoad, isTrue);
+    await settingsCubit.setAutoplayVideoOnLoad(false);
+    expect(settingsCubit.state.autoplayVideoOnLoad, isFalse);
+    expect(SettingsState.init().autoplayVideoOnLoad, isFalse);
+    expect(SettingsState.init().autoplayQueue, isTrue);
+    await settingsCubit.setAutoplayVideoOnLoad(true);
+    expect(SettingsState.init().autoplayVideoOnLoad, isTrue);
   });
 
   test('queue autoplay defaults on and its opt-out persists independently',
@@ -2301,6 +2519,103 @@ Future<void> main() async {
     expect(SettingsState.init().hideWatchedSubscriptions, isFalse);
   });
 
+  testWidgets('TV history limit follows Left and Right without losing focus',
+      (tester) async {
+    app.isTv = true;
+    await tester
+        .runAsync(() async => await settingsCubit.setUseSearchHistory(true));
+    await tester.pumpWidget(BlocProvider<SettingsCubit>.value(
+      value: settingsCubit,
+      child: const MaterialApp(
+        localizationsDelegates: AppLocalizations.localizationsDelegates,
+        supportedLocales: AppLocalizations.supportedLocales,
+        home: TvSearchHistorySettingsScreen(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final row = find.byType(AdjustmentSettingTile);
+    final tile = find.descendant(of: row, matching: find.byType(ListTile));
+    final focus = Focus.of(tester.element(tile))..requestFocus();
+    await tester.pumpAndSettle();
+    expect(focus.hasFocus, isTrue);
+    for (final (key, limit) in [
+      (LogicalKeyboardKey.arrowLeft, 11),
+      (LogicalKeyboardKey.arrowRight, 12),
+    ]) {
+      await tester.sendKeyEvent(key);
+      await tester.pumpAndSettle();
+      expect(settingsCubit.state.searchHistoryLimit, limit);
+      expect(SettingsState.init().searchHistoryLimit, limit);
+      expect(focus.hasFocus, isTrue);
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  test('rapid history and skip adjustments count every step', () async {
+    final start = settingsCubit.state.searchHistoryLimit;
+    await Future.wait([
+      settingsCubit.changeSearchHistoryLimit(increase: false),
+      settingsCubit.changeSearchHistoryLimit(increase: false),
+      settingsCubit.changeSkipStep(increase: true),
+      settingsCubit.changeSkipStep(increase: true),
+    ]);
+    final saved = SettingsState.init();
+    expect((saved.searchHistoryLimit, saved.skipStep), (start - 2, 20));
+  });
+
+  test('legacy limits can step down without discarding a whole history',
+      () async {
+    await settingsCubit
+        .saveSetting(SettingsValue(searchHistoryLimitSettingName, '35'));
+    for (var index = 0; index < 35; index++) {
+      await db.addToSearchHistory(SearchHistoryItem('query $index', index));
+    }
+    await settingsCubit.changeSearchHistoryLimit(increase: true);
+    expect(settingsCubit.state.searchHistoryLimit, 35);
+    await settingsCubit.changeSearchHistoryLimit(increase: false);
+    expect(settingsCubit.state.searchHistoryLimit, 34);
+    expect(db.getSearchHistory(), hasLength(34));
+    await settingsCubit.setHistoryLimit(30);
+    await settingsCubit.changeSearchHistoryLimit(increase: true);
+    expect(settingsCubit.state.searchHistoryLimit, 30);
+  });
+
+  test('skip adjustments start from the nearest interval on either side',
+      () async {
+    await settingsCubit.setSkipStep(12);
+    await settingsCubit.changeSkipStep(increase: true);
+    expect(settingsCubit.state.skipStep, 15);
+    await settingsCubit.setSkipStep(12);
+    await settingsCubit.changeSkipStep(increase: false);
+    expect(settingsCubit.state.skipStep, 10);
+  });
+
+  test('corrupted history limit cannot erase searches or throw on submit',
+      () async {
+    await settingsCubit.setHistoryLimit(20);
+    for (var i = 0; i < 15; i++) {
+      await db.addToSearchHistory(SearchHistoryItem('query $i', i));
+    }
+    await settingsCubit.saveSetting(
+        SettingsValue(searchHistoryLimitSettingName, 'not a number'));
+    await db.addToSearchHistory(SearchHistoryItem('new', 16));
+    await db.clearExcessSearchHistory();
+    expect(db.getSearchHistory(), hasLength(15));
+    expect(settingsCubit.state.searchHistoryLimit, 12);
+    expect(
+        db.getSettings(searchHistoryLimitSettingName)?.value, 'not a number');
+    await settingsCubit.setHistoryLimit(12);
+    expect(db.getSearchHistory(), hasLength(12));
+    await db.addToSearchHistory(SearchHistoryItem('after repair', 17));
+    expect(db.getSearchHistory().first, 'after repair');
+  });
+
+  test('history retention zero still removes all searches', () async {
+    await db.addToSearchHistory(SearchHistoryItem('old', 0));
+    await db.saveSetting(SettingsValue(searchHistoryLimitSettingName, '0'));
+    await db.addToSearchHistory(SearchHistoryItem('new', 1));
+    expect(db.getSearchHistory(), isEmpty);
+  });
+
   test('reducing the history limit immediately trims existing history',
       () async {
     for (var index = 0; index < 5; index++) {
@@ -2356,6 +2671,15 @@ Future<void> main() async {
     await saving;
 
     expect(SettingsState.init().skipStep, 30);
+  });
+
+  test('closing settings after another saved step keeps the next adjustment',
+      () async {
+    await settingsCubit.changeSkipStep(increase: true);
+    final saving = settingsCubit.changeSkipStep(increase: true);
+    await settingsCubit.close();
+    await saving;
+    expect(SettingsState.init().skipStep, 20);
   });
 
   test('optional video services default off for new profiles', () async {
@@ -2567,6 +2891,64 @@ Future<void> main() async {
         PlayerRepeat.repeatAll.index.toString());
   });
 
+  test('subtitle controls keep full backups restorable at the largest size',
+      () async {
+    await settingsCubit
+        .saveSetting(SettingsValue(subtitleSizeSettingName, '199.5'));
+    await settingsCubit.changeSubtitleSize(increase: true);
+    await settingsCubit.changeSubtitleSize(increase: true);
+    final source = db as SembastSqfDb;
+    final target = await SembastSqfDb.createInMemory();
+    addTearDown(target.close);
+    final restored =
+        await target.restoreFullBackup(await source.exportFullBackup());
+    final owner = target.forProfile(restored.activeProfileId);
+    expect(owner.getSettings(subtitleSizeSettingName)?.value, '200.0');
+    await settingsCubit.setSubtitleSize(999);
+    expect(SettingsState.init().subtitleSize, 200);
+    await settingsCubit.changeSubtitleSize(increase: false);
+    expect(SettingsState.init().subtitleSize, 199);
+  });
+
+  test('malformed numeric preferences fall back without overwriting storage',
+      () async {
+    for (final value in [
+      'garbage',
+      '-1',
+      'NaN',
+      'Infinity',
+      '999999999999999999999'
+    ]) {
+      for (final name in [
+        playerRepeat,
+        subtitleSizeSettingName,
+        skipStepSettingName,
+        backgroundCheckFrequency
+      ]) {
+        await db.saveSetting(SettingsValue(name, value));
+      }
+      final saved = SettingsState.init();
+      expect(saved.playerRepeatMode, PlayerRepeat.noRepeat);
+      expect(saved.subtitleSize, 14);
+      expect(saved.skipStep, 10);
+      expect(saved.backgroundNotificationFrequency, 1);
+      expect(db.getSettings(subtitleSizeSettingName)?.value, value);
+    }
+  });
+
+  test('legacy numeric settings keep valid values outside the current pickers',
+      () async {
+    await db.saveSetting(SettingsValue(playerRepeat, '3'));
+    await db.saveSetting(SettingsValue(subtitleSizeSettingName, '23.25'));
+    await db.saveSetting(SettingsValue(skipStepSettingName, '600'));
+    await db.saveSetting(SettingsValue(backgroundCheckFrequency, '48'));
+    final saved = SettingsState.init();
+    expect(saved.playerRepeatMode, PlayerRepeat.noRepeat);
+    expect(saved.subtitleSize, 23.25);
+    expect(saved.skipStep, 600);
+    expect(saved.backgroundNotificationFrequency, 48);
+  });
+
   test('subtitle size changes from separate controls save in order', () async {
     final database = db;
     final pending = Completer<void>();
@@ -2666,6 +3048,19 @@ class _SessionAppCubit extends TestAppCubit {
 
   void advanceSession() =>
       emit(state.copyWith(sessionRevision: state.sessionRevision + 1));
+}
+
+class _BackgroundSettingsCubit extends TestSettingsCubit {
+  _BackgroundSettingsCubit(super.initialState, super.appCubit, this.tester);
+
+  final WidgetTester tester;
+
+  // Let the database finish its writes on real time while the test advances
+  // the timer that settings starts after each write.
+  @override
+  Future<void> saveSetting(SettingsValue setting) async {
+    await tester.runAsync(() => super.saveSetting(setting));
+  }
 }
 
 class _DelayedSettingsDb implements IDbClient {

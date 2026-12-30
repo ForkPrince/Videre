@@ -4,6 +4,26 @@ class MediaEvent<T> {
   final T? value;
 
   const MediaEvent({this.type, required this.state, this.value});
+
+  // Range and metadata updates can report playing or ready while buffering.
+  bool get reportsPlaybackStatus =>
+      type != MediaEventType.fullScreenChanged &&
+      (type == null ||
+          state.isWaiting ||
+          state == MediaState.error ||
+          state == MediaState.completed);
+
+  Duration bufferedPositionAfter(Duration previous) {
+    if (state == MediaState.loading ||
+        state == MediaState.idle ||
+        state == MediaState.error ||
+        state == MediaState.completed) {
+      return Duration.zero;
+    }
+    if (type != MediaEventType.bufferChanged) return previous;
+    final end = value;
+    return end is Duration && !end.isNegative ? end : Duration.zero;
+  }
 }
 
 /// A seek performed by the decoder without a corresponding player command.
@@ -23,6 +43,7 @@ enum PlaybackFailureReason {
   chooseMusicUpload,
   instanceUnavailable,
   rateLimited,
+  networkOffline,
 }
 
 enum MediaEventType {
@@ -54,4 +75,6 @@ enum MediaState {
   ready,
   error,
   completed;
+
+  bool get isWaiting => this == loading || this == buffering;
 }
