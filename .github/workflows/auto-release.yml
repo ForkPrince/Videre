@@ -68,6 +68,18 @@ jobs:
       - run: ./submodules/flutter/bin/flutter pub get
       - name: Build Linux release bundle
         run: ./submodules/flutter/bin/flutter build linux --release
+      - name: Install Linux app icons
+        run: |
+          bundle=build/linux/x64/release/bundle
+          install -D -m 644 assets/icon.svg "$bundle/share/icons/hicolor/scalable/apps/videre.svg"
+          install -D -m 644 assets/icon.png "$bundle/share/icons/hicolor/512x512/apps/videre.png"
+      - name: Verify Linux bundle icons
+        run: |
+          bundle=build/linux/x64/release/bundle
+          test -s "$bundle/share/icons/hicolor/scalable/apps/videre.svg"
+          test -s "$bundle/share/icons/hicolor/512x512/apps/videre.png"
+          grep -q '<svg' "$bundle/share/icons/hicolor/scalable/apps/videre.svg"
+          file "$bundle/share/icons/hicolor/512x512/apps/videre.png" | grep -q 'PNG image data'
       - uses: actions/upload-artifact@v4
         with:
           name: linux-desktop
@@ -84,6 +96,10 @@ jobs:
           path: artifacts
       - name: Pack Linux bundle
         run: tar -C artifacts/linux-desktop -czf artifacts/videre-linux-x64.tar.gz .
+      - name: Verify icons in Linux tarball
+        run: |
+          tar -tzf artifacts/videre-linux-x64.tar.gz | grep -Fx './share/icons/hicolor/scalable/apps/videre.svg'
+          tar -tzf artifacts/videre-linux-x64.tar.gz | grep -Fx './share/icons/hicolor/512x512/apps/videre.png'
       - name: Name the release
         id: release
         run: |
